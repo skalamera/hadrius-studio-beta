@@ -11,14 +11,14 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ALLOWED_MODULES, canonicalModule, inferModuleFromScript, claudeEnv, extractJson, GROUNDING_CONTRACT, assessGrounding, CLAUDE_NOT_CONNECTED_MSG, CLAUDE_MISSING_MSG, isClaudeAuthError, claudeConnectionError, runCodex, runAgy } from './coverage-scan.mjs';
+import { ALLOWED_MODULES, canonicalModule, inferModuleFromScript, claudeEnv, extractJson, GROUNDING_CONTRACT, assessGrounding, CLAUDE_NOT_CONNECTED_MSG, CLAUDE_MISSING_MSG, isClaudeAuthError, claudeConnectionError, runCodex, runAgy, runClaude, chatModel, chatEffort } from './coverage-scan.mjs';
 import { claudeThenCodex } from './model-fallback.mjs';
 import { pylonGetArticle, pylonUpdateArticleBody, pylonUploadAttachment, pylonCreateArticle, pylonCollectionForModule, pylonListArticles, pylonArticleUrl, PYLON_MODULE_COLLECTION_MAP, PYLON_KNOWLEDGE_BASE_ID, PYLON_COLLECTION_ID, PYLON_OTHER_COLLECTION_ID, checkPylon } from './pylon.mjs';
 import { runPrWatch, FRONTEND_REPO } from './pr-watch.mjs';
 import { googleDriveAuthorizedFetch, googleDriveConfigured, googleDriveUploadVideo, checkGoogleDrive, googleDriveProcessingStatus, googleDriveUploadRecording, googleDriveDownloadRecording, googleDriveUploadDeck, googleDriveListDeckFiles, googleDriveFetchFile, googleDriveDeleteDeck, SLIDE_DECKS_FOLDER_ID } from './gdrive.mjs';
 import { getAcademyLessons, recordAcademyVideoLink } from './academy-lessons.mjs';
 import { createDeckStudio } from './deck-studio.mjs';
-import { createMotionStudio } from './motion-studio.mjs';
+import { createMotionStudio, freshElevenLabsCredits } from './motion-studio.mjs';
 import { createJobsClient, serviceUrlFrom } from './drift/jobs.mjs';
 import { createSlackClient, submitDriftJob as submitDriftJobCore } from './drift/slack.mjs';
 import { executeJob as executeDriftJob, pollOnce as pollDriftJobsOnce, rollbackJob as rollbackDriftJob, localJobState as driftLocalJobState } from './drift/executor.mjs';
@@ -1115,7 +1115,7 @@ function driftExecDeps() {
   const slack = repoEnv('SLACK_STUDIO_BOT_TOKEN') ? createSlackClient({ getToken: () => repoEnv('SLACK_STUDIO_BOT_TOKEN') }) : null;
   return {
     jobs: driftJobs, whoami: WHOAMI, repo: REPO_ROOT, log: (m) => console.log(m),
-    isBusy: () => !!render.running || motionStudio.rendering(),
+    isBusy: () => !!render.running || motionStudio.busy(),   // a Motion render or draft build
     publishDeps: {
       drive: createDriftDriveClient({ fetchAuthorized: googleDriveAuthorizedFetch }),
       pylon: createDriftPylonClient({ getArticle: pylonGetArticle, uploadAttachment: pylonUploadAttachment, updateBody: pylonUpdateArticleBody, articleUrl: pylonArticleUrl }),
@@ -2231,7 +2231,27 @@ const deckStudio = createDeckStudio({
 
 // Motion (behind KBS_STUDIO_V2=1; off, every /motion request answers { enabled: false }): tools/motion-studio.mjs.
 // The one instance whose per-project gate every Motion writer shares (main plan §10.2).
-const motionStudio = createMotionStudio({ REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', classicRenderRunning: () => !!render.running });
+// Studio v2 (decision E, main plan 10.1 item 8): Claude calls made for a Motion draft run the Claude CLI only, pinned to
+// chatModel()/chatEffort(), with no Codex/Agy fallback (runClaude strict). The prompt, reply parser and clean-up are the
+// ones "Stop & draft narration" uses; the classic /narrate and /translate paths keep runClaudeCli unchanged.
+const MOTION_CLAUDE_TOOLS = ['search_code', 'read_file', 'file_tree', 'list_directory', 'list_repos', 'get_framework', 'get_policy', 'search_by_tag'].map((tool) => `mcp__hadrius-codebase__${tool}`).join(',');
+const motionClaude = (prompt, { signal } = {}) => runClaude(prompt, { strict: true, signal, model: chatModel(), effort: chatEffort(), allowedTools: MOTION_CLAUDE_TOOLS, maxTurns: 40, timeout: 300000 });
+async function writeMotionNarration(script, { signal } = {}) {
+  const reply = await motionClaude(buildPrompt(script.steps, script.title || script.name), { signal });
+  return sanitizeNarrationLines(parseNarrationLines(reply, script.steps.length, narrationStepLines(script.steps)));
+}
+const motionStudio = createMotionStudio({
+  REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', classicRenderRunning: () => !!render.running,
+  drafts: {
+    safeName, formatHumanTitle, narrate: writeMotionNarration, claude: motionClaude, fetchRecording: fetchRecordingFromDrive,
+    hasElevenLabsKey: () => !!repoEnv('ELEVENLABS_API_KEY'), defaultVoice: () => DEFAULT_NARRATION_VOICE,
+    acceptVoice: async (v) => { await refreshCustomVoices(); return narrationVoiceValue(v); },   // a teammate may have just added it
+    lookupVoice: lookupElevenLabsVoice,
+    credits: () => freshElevenLabsCredits({ key: repoEnv('ELEVENLABS_API_KEY') }),          // fresh or unknown, never a cached number
+    pickedModule: explicitModule,
+    resolveModule: async (name, script) => { try { return (await resolveScriptModule(name, script)).module || ''; } catch { return ''; } },
+  },
+});
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -3974,6 +3994,7 @@ const server = http.createServer(async (req, res) => {
         if (!script.environment.startUrl && !recipe) throw new Error('script has no start URL — re-record so the first step captures the page it was on');
         if (render.running) throw new Error('a render is already running');
         if (motionStudio.rendering()) throw new Error('a Motion render is running');
+        if (motionStudio.building()) throw new Error('a Motion draft is being built');
         render.uploadToDrive = uploadToDrive !== false;
         // No pick: Josh when this machine has an ElevenLabs key, else the .env provider chain.
         await refreshCustomVoices(); // a teammate may have just added the picked voice
@@ -4166,6 +4187,8 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
+        // Checked again right before the render is claimed: a Motion job may have started during the awaits above.
+        if (motionStudio.busy()) throw new Error('a Motion render or draft build is running');
         Object.assign(render, {
           running: true,
           name: renderName,

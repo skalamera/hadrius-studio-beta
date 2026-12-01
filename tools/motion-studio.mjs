@@ -6,15 +6,36 @@
 // project at a time; persistSpec writes only under the live reservation for that project. For a version 2 project
 // the review service (M3) is the only writer, so this module's spec-edit route refuses it, and a render never
 // voices an edited line of it (the review voices lines; the render waits for a stable revision).
+//
+// M2 adds drafts: POST /motion/drafts builds a project straight from a recording (tools/motion-build.mjs) into
+// out/_motion/_drafts/<draftId>/. One job at a time per bridge: a draft build, a Motion render and a classic render
+// (classicRenderRunning) exclude each other.
+//
+// Instance shape (M2 plan 3.8, reconciled with main plan 10.1 item 3, which wins): the instance returns
+// { handle, reserve, held, persistSpec, read, readSpec, writeSpec, dirOf, lookup, rendering, building, busy, cancel, store }.
+// 3.8 asks for `writeSpec(id, spec)` and `store.write = writeSpec`; here there is no unguarded writer. writeSpec(id, spec,
+// reservation) and store.write(id, spec, reservation) write only under the caller's live reservation for that same id
+// (from reserve(id, kind)), exactly like persistSpec; without one they throw and write nothing.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { buildSpecForVideo, adoptAssets, validateSpecEdit, specVersion, narrationEdits } from './motion-spec.mjs';
 import { buildPageSpec, playerHtml } from './motion-page.mjs';
+import { buildDraft, newDraftId, DRAFT_ID, draftsDir, recoverStaging, validateBuildRequest } from './motion-build.mjs';
 
 const FONT = /^Satoshi-(Regular|Medium|Bold)\.otf$/;
 const SAFE_NAME = /^[\w.-]+$/;
 const safeName = (name) => typeof name === 'string' && SAFE_NAME.test(name) && !name.startsWith('.');
+// Contract 3.3: a draft id (^d[0-9a-f]{12}$) or a saved name; neither starts with '.' or '_' (those are Studio's own folders).
+const validId = (id) => typeof id === 'string' && SAFE_NAME.test(id) && !/^[._]/.test(id);
+const EL_VOICE = /^el:[A-Za-z0-9]{20}$/;
+const BUILD_FIELDS = new Set(['script', 'voice', 'language', 'output', 'module', 'narrate', 'operationId']);
+const KEEP_BUILD_MS = 30 * 60e3;
+const SHARED_MUSIC = 'assets/music_upbeat.wav';
+const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
+const hashOf = (body) => crypto.createHash('sha256').update(JSON.stringify(canon(body))).digest('hex');
+const damaged = (message) => Object.assign(new Error(message), { statusCode: 409 });
 const send = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const readBody = (req) => new Promise((resolve, reject) => {
   let data = '';
@@ -56,6 +77,20 @@ export function videoStatus(root, name) {
   return { name, title: rep.title || name.replace(/-/g, ' '), module: rep.module || '', steps: slides.length, eligible: !reason, reason };
 }
 
+// The ElevenLabs balance a draft build may rely on: read now, or unknown (null). Unlike the bridge's cached
+// elevenLabsCredits, a failed read never falls back to an older number (3.1: unknown or stale refuses).
+export async function freshElevenLabsCredits({ key, fetchImpl = fetch, timeoutMs = 8000 } = {}) {
+  if (!key) return null;
+  try {
+    const r = await fetchImpl('https://api.elevenlabs.io/v1/user/subscription', { headers: { 'xi-api-key': key }, signal: AbortSignal.timeout(timeoutMs) });
+    if (!r?.ok) return null;
+    const d = await r.json();
+    const limit = Number(d?.character_limit), used = Number(d?.character_count);
+    if (!Number.isSafeInteger(limit) || !Number.isSafeInteger(used) || limit < 0 || used < 0) return null;
+    return { remaining: Math.max(0, limit - used), limit, used, resetsAt: d.next_character_count_reset_unix ? new Date(d.next_character_count_reset_unix * 1000).toISOString() : null };
+  } catch { return null; }
+}
+
 function pythonVoiceCheck(root) {
   return (request) => new Promise((resolve) => {
     const venv = path.join(root, '.venv', 'bin', 'python');
@@ -73,16 +108,54 @@ export function createMotionStudio(deps) {
   const { REPO_ROOT, enabled = () => true, classicRenderRunning = () => false, buildSpecFor = buildSpecForVideo, adopt = adoptAssets, exec } = deps;
   const voiceCheck = deps.voiceCheck || pythonVoiceCheck(REPO_ROOT);
   const spawnRender = deps.spawnRender || ((file, maxCharacters) => spawn(process.execPath, [path.join(REPO_ROOT, 'tools', 'motion-render.mjs'), file, '--max-characters', String(maxCharacters)], { cwd: REPO_ROOT }));
-  const dirOf = (name) => path.join(REPO_ROOT, 'out', '_motion', name);
-  const specFile = (name) => path.join(dirOf(name), 'spec.json');
+  const nowMs = deps.now || Date.now;
+  const D = deps.drafts || {};
+  // 3.3: a draft id opens out/_motion/_drafts/<id>/, a saved name out/_motion/<name>/; anything else throws.
+  const dirOf = (id) => {
+    if (!validId(id)) throw new Error('No video was opened: the project id is invalid.');
+    return DRAFT_ID.test(id) ? path.join(draftsDir(REPO_ROOT), id) : path.join(REPO_ROOT, 'out', '_motion', id);
+  };
+  const specFile = (id) => path.join(dirOf(id), 'spec.json');
   const abs = (p) => (path.isAbsolute(p) ? p : path.resolve(REPO_ROOT, p));
-  const inside = (p) => { const r = path.relative(REPO_ROOT, p); return !r.startsWith('..') && !path.isAbsolute(r); };
-  const read = (name) => { if (!safeName(name)) return null; try { const text = fs.readFileSync(specFile(name), 'utf8'); return { text, spec: JSON.parse(text), version: specVersion(text) }; } catch { return null; } };
+  const inside = (p, base = REPO_ROOT) => { const r = path.relative(base, p); return !r.startsWith('..') && !path.isAbsolute(r); };
+  // A project is valid when its spec parses, has scenes, and every asset it names stays in the repo; a draft's assets
+  // (made only by the builder) stay inside the draft, apart from the shared music bed.
+  function validProject(id, spec) {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec) || !Array.isArray(spec.scenes) || spec.scenes.some((s) => !s || typeof s !== 'object')) return false;
+    const refs = [...spec.scenes.flatMap((s) => [s.image, s.audio]), ...(spec.bumpers?.pre || []), ...(spec.bumpers?.post || [])].filter((r) => r != null);
+    if (spec.music != null) { if (typeof spec.music !== 'string' || !inside(abs(spec.music))) return false; if (DRAFT_ID.test(id) && spec.music !== SHARED_MUSIC) return false; }
+    return refs.every((r) => typeof r === 'string' && !path.isAbsolute(r) && inside(abs(r)) && (!DRAFT_ID.test(id) || inside(abs(r), dirOf(id))));
+  }
+  // null when the project has no spec.json; a spec that is there but unreadable or invalid is damage (409), never "none".
+  function readSpec(id) {
+    if (!validId(id)) return null;
+    let text;
+    try { text = fs.readFileSync(specFile(id), 'utf8'); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null; throw damaged('No video was opened: its Motion project could not be read.'); }
+    let spec;
+    try { spec = JSON.parse(text); } catch { spec = null; }
+    if (!validProject(id, spec)) throw damaged('No video was opened: its Motion project is damaged. Restore it before converting or rebuilding.');
+    return { text, spec, version: specVersion(text) };
+  }
+  const read = readSpec;
+  // The committed ledger (3.6), read without changing it: null only for a project that has none; unreadable refuses.
+  function readCosts(id) {
+    const file = path.join(dirOf(id), 'costs.json');
+    if (!fs.existsSync(file)) return null;
+    try { const c = JSON.parse(fs.readFileSync(file, 'utf8')); if (c && Number.isSafeInteger(c.characters) && Array.isArray(c.entries)) return c; } catch { /* below */ }
+    throw damaged('No video was opened: its narration costs could not be read. Check costs.json before using it.');
+  }
+  // main plan 10.1 item 2: the monotonic project revision lives in review.json (M3 writes it); none before the review has one.
+  function readRevision(id) {
+    const file = path.join(dirOf(id), 'review.json');
+    if (!fs.existsSync(file)) return null;
+    try { const r = JSON.parse(fs.readFileSync(file, 'utf8')); if (Number.isSafeInteger(r?.revision) && r.revision >= 0) return r.revision; } catch { /* below */ }
+    throw damaged('No video was opened: its review history could not be read.');
+  }
 
   // ---- the per-project gate ----
   const holders = new Map();   // name -> live reservation object
   function reserve(name, kind) {
-    if (!safeName(name)) throw Object.assign(new Error('That is not a video name Studio uses.'), { code: 'BAD_NAME' });
+    if (!validId(name)) throw Object.assign(new Error('That is not a video name Studio uses.'), { code: 'BAD_NAME' });
     const cur = holders.get(name);
     if (cur) throw Object.assign(new Error(`This video is busy (${cur.owner}). Try again when that finishes.`), { code: 'BUSY', held: cur.owner });
     const r = Object.freeze({ id: name, owner: String(kind), release: () => { if (holders.get(name) === r) holders.delete(name); } });
@@ -99,17 +172,26 @@ export function createMotionStudio(deps) {
     fs.writeFileSync(`${p}.tmp`, text); fs.renameSync(`${p}.tmp`, p);
     return specVersion(text);
   }
+  // The low-level store write (3.8's writeSpec), gated: the reservation must be live and for this same project.
+  function writeSpec(id, spec, reservation) {
+    if (!live(reservation) || reservation.id !== id) throw new Error('This write has no live reservation for the video, so nothing was written.');
+    return persistSpec(reservation, spec);
+  }
   const withReservation = (name, kind, fn) => { const r = reserve(name, kind); try { return fn(r); } finally { r.release(); } };
 
-  const renderInfo = (name, version) => {
+  // The renderer names its output after the video (spec.name), which for a draft is not the folder name (M2 section 8
+  // item 2). A name that is not a plain file name is never followed out of the project folder.
+  const mp4Of = (id, spec) => { const n = spec?.name ?? id; return safeName(n) ? path.join(dirOf(id), `${n}.motion.mp4`) : null; };
+  const renderInfo = (id, cur) => {
     try {
-      if (!fs.existsSync(path.join(dirOf(name), `${name}.motion.mp4`))) return null;
-      const r = JSON.parse(fs.readFileSync(path.join(dirOf(name), 'render.json'), 'utf8'));
-      return { ...r, stale: r.specVersion !== version };
+      const mp4 = mp4Of(id, cur.spec);
+      if (!mp4 || !fs.existsSync(mp4)) return null;
+      const r = JSON.parse(fs.readFileSync(path.join(dirOf(id), 'render.json'), 'utf8'));
+      return { ...r, stale: r.specVersion !== cur.version };
     } catch { return null; }
   };
   const statusCache = new Map();
-  const status = (name) => {
+  const classicStatus = (name) => {
     let stamp = 0;
     try { stamp = fs.statSync(path.join(REPO_ROOT, 'out', name, 'assembly.json')).mtimeMs; } catch { return null; }
     const hit = statusCache.get(name);
@@ -118,11 +200,25 @@ export function createMotionStudio(deps) {
     statusCache.set(name, { stamp, value });
     return value;
   };
+  // 3.3: a project exists when it has a valid spec.json (draft or saved); a classic video can be converted when it has an
+  // assembly.json. An id that is neither is unknown (null). A damaged project throws 409.
+  function lookup(id) {
+    if (!validId(id)) return null;
+    const draft = DRAFT_ID.test(id), cur = readSpec(id);
+    const classic = draft ? null : classicStatus(id);
+    if (!cur && !classic) return null;
+    return { cur, classic, video: {
+      id, name: cur?.spec.name || id, kind: !cur ? 'classic' : draft ? 'draft' : 'motion',
+      title: cur?.spec.scenes.find((s) => s.type === 'title')?.title || classic?.title || id.replace(/-/g, ' '),
+      module: cur?.spec.module ?? classic?.module ?? '', language: cur?.spec.language || 'en',
+      steps: cur ? cur.spec.scenes.filter((s) => s.type === 'step').length : classic.steps,
+      eligible: !!classic?.eligible, convertible: !!classic?.eligible, reason: classic?.reason || null } };
+  }
 
   // ---- one render at a time, holding its project's reservation until it ends ----
   let job = { name: null, status: 'idle' }, child = null;
   const publicJob = (name) => (name && job.name !== name ? { name, status: 'idle' } : { name: job.name, status: job.status, phase: job.phase || null, frames: job.frames || null, startedAt: job.startedAt || null, finishedAt: job.finishedAt || null, error: job.error || null });
-  const rendering = () => job.status === 'rendering';
+  const rendering = (id) => job.status === 'rendering' && (!id || job.name === id);
 
   function start(reservation, maxCharacters) {
     const name = reservation.id;
@@ -147,31 +243,187 @@ export function createMotionStudio(deps) {
     });
   }
 
+  // ---- drafts: one build at a time. Progress lives in memory; the folder appears only when the build has finished. ----
+  // Nothing touches disk at construction (the flag may be off). The first enabled request recovers stopped work folders
+  // (recoverStaging keeps any whose accounting is unresolved or unreadable); each build does the same for its recording.
+  const builds = new Map();
+  const ops = new Map();                                                    // operationId -> { hash, id, pending }
+  const opsDir = path.join(REPO_ROOT, 'out', '_motion', '_operations');
+  let running = null, recovered = false;
+  const building = (id) => !!running && running.status === 'building' && (!id || running.id === id);
+  const busy = () => rendering() || building();
+  const publicBuild = (b) => (b && b.id && b.status !== 'checking' ? { id: b.id, status: b.status, phase: b.phase, slides: b.slides, lines: b.lines, characters: b.characters, creditsLeft: b.creditsLeft,
+    spent: b.spent, unresolvedCharges: b.unresolvedCharges, notices: b.notices, error: b.error, startedAt: b.startedAt, finishedAt: b.finishedAt } : null);
+  const prune = () => { for (const [k, b] of builds) if (b.finishedAt && nowMs() - b.finishedAt > KEEP_BUILD_MS) builds.delete(k); };
+  function recoverOnce() {
+    if (recovered) return;
+    recovered = true;
+    try { recoverStaging(REPO_ROOT, D.alive ? { alive: D.alive } : {}); } catch (e) { console.warn(`[motion] stopped builds were not recovered: ${e.message}`); }
+  }
+  // The build request id is persisted before a worker starts, so a retry after a bridge restart finds the same draft
+  // id instead of paying for a second build.
+  const opFile = (opId) => path.join(opsDir, `${opId}.json`);
+  function readOp(opId) {
+    if (ops.has(opId)) return ops.get(opId);
+    if (!fs.existsSync(opFile(opId))) return null;
+    try {
+      const r = JSON.parse(fs.readFileSync(opFile(opId), 'utf8'));
+      if (r?.operationId === opId && typeof r.hash === 'string' && DRAFT_ID.test(r.id)) { const op = { hash: r.hash, id: r.id, pending: null }; ops.set(opId, op); return op; }
+    } catch { /* below */ }
+    throw damaged('No draft was made: the record of that build request could not be read.');
+  }
+  function writeOp(opId, record) {
+    fs.mkdirSync(opsDir, { recursive: true });
+    if (fs.existsSync(opFile(opId))) throw new Error('that build request is already recorded');
+    const tmp = `${opFile(opId)}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try { fs.writeFileSync(tmp, JSON.stringify(record, null, 1), { flag: 'wx' }); fs.renameSync(tmp, opFile(opId)); } finally { fs.rmSync(tmp, { force: true }); }
+  }
+  function cancel(id) {
+    const b = builds.get(id);
+    if (b?.status === 'building') { b.abort.abort(); return true; }       // status stays 'building' until the worker has stopped
+    if (rendering(id) && child) { job.status = 'cancelled'; job.phase = 'Cancelled'; child.kill('SIGTERM'); return true; }
+    return !!b;
+  }
+
+  async function startBuild(body, res) {
+    const no = (code, error) => send(res, code, { ok: false, error });
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return no(400, 'No draft was made: the request is not a build request.');
+    const unknown = Object.keys(body).filter((k) => !BUILD_FIELDS.has(k));
+    if (unknown.length) return no(400, `No draft was made: the request has fields Studio does not use (${unknown.join(', ')}).`);
+    try { validateBuildRequest(body); } catch (e) { return no(400, e.message); }
+    const opId = body.operationId.toLowerCase(), hash = hashOf({ ...body, operationId: opId });
+    let prior;
+    try { prior = readOp(opId); } catch (e) { return no(409, e.message); }
+    if (prior) {
+      if (prior.hash !== hash) return no(409, 'No draft was made: that build request id was already used for a different request.');
+      if (prior.pending) { const r = await prior.pending; return send(res, r.code, r.code === 200 ? { ...r.body, build: publicBuild(builds.get(r.body.id)) } : r.body); }
+      return send(res, 200, { ok: true, id: prior.id, build: publicBuild(builds.get(prior.id)) });
+    }
+    if (running) return no(409, 'Another video is being built. No draft was made; try again when that one is ready.');
+    const renderBusy = () => rendering() || classicRenderRunning();
+    if (renderBusy()) return no(409, 'No draft was made: Studio is rendering a video. Try again when it finishes.');
+
+    let id = newDraftId();
+    while (fs.existsSync(path.join(draftsDir(REPO_ROOT), id)) || fs.existsSync(path.join(draftsDir(REPO_ROOT), `.${id}.building`)) || builds.has(id)) id = newDraftId();
+    let settle;
+    const op = { hash, id, pending: new Promise((r) => { settle = r; }) };
+    ops.set(opId, op);
+    running = { id, status: 'checking' };                                     // claimed before the first await: two requests cannot both start
+    const refuse = (code, error) => { ops.delete(opId); running = null; const out = { ok: false, error }; settle({ code, body: out }); return send(res, code, out); };
+    try {
+      if (!D.hasElevenLabsKey?.()) return refuse(400, 'No draft was made: this Mac has no ElevenLabs key (ELEVENLABS_API_KEY in .env), and Motion videos are narrated by ElevenLabs only.');
+      const asked = body.voice ?? D.defaultVoice?.();
+      const pickVoice = 'No draft was made: pick an ElevenLabs voice. Motion videos are not narrated by any other voice.';
+      let voice = '';
+      try { voice = String((await D.acceptVoice?.(asked)) || ''); } catch { voice = ''; }
+      if (!EL_VOICE.test(voice) || voice !== asked) return refuse(400, pickVoice);   // the chosen voice, exactly; never a substitute
+      let known;
+      try { known = await D.lookupVoice(voice.slice(3)); } catch (e) { return refuse(400, `No draft was made: the voice could not be checked with ElevenLabs (${String(e?.message || e).slice(0, 200)}).`); }
+      if (known?.error) return refuse(400, `No draft was made: ${known.error}`);
+      if (!known || typeof known !== 'object') return refuse(400, 'No draft was made: the voice could not be checked with ElevenLabs.');
+      let module = '';
+      if (body.module !== undefined && body.module.trim()) {
+        module = D.pickedModule ? D.pickedModule(body.module) : null;
+        if (!module) return refuse(400, 'No draft was made: that module is not one Studio uses. Pick one from the list, or leave it empty.');
+      }
+      let credits = null;
+      try { credits = await D.credits?.(); } catch { credits = null; }
+      if (!credits || !Number.isSafeInteger(credits.remaining) || credits.remaining < 0) return refuse(409, 'No draft was made: the ElevenLabs balance could not be checked. Try again when it can be read.');
+      if (credits.remaining === 0) return refuse(409, 'No draft was made: ElevenLabs has no characters left this month, so the narration cannot be voiced.');
+      if (!enabled()) return refuse(409, 'No draft was made: the video builder was switched off.');
+      if (renderBusy()) return refuse(409, 'No draft was made: Studio is rendering a video. Try again when it finishes.');
+      try { writeOp(opId, { operationId: opId, hash, id, at: new Date(nowMs()).toISOString() }); }
+      catch (e) { return refuse(500, `No draft was made: the build request could not be recorded (${e.message}).`); }
+
+      const abort = new AbortController();
+      const b = { id, status: 'building', phase: 'Starting', slides: null, lines: null, characters: null, creditsLeft: credits.remaining, spent: 0, unresolvedCharges: 0, notices: [], error: null,
+        startedAt: nowMs(), finishedAt: null, abort };
+      let reservation = null;
+      try { reservation = reserve(id, 'build'); } catch { /* a fresh id is never held */ }
+      prune(); running = b; builds.set(id, b);
+      const out = { ok: true, id, build: publicBuild(b) };
+      settle({ code: 200, body: out }); op.pending = null;
+      send(res, 200, out);
+      const progress = (p) => {
+        if (b.status !== 'building' || !p || typeof p !== 'object') return;
+        for (const k of ['phase', 'slides', 'lines', 'characters', 'creditsLeft', 'spent', 'unresolvedCharges']) if (k in p) b[k] = p[k];
+        try { D.onProgress?.(id, p); } catch { /* an observer cannot stop a build */ }
+      };
+      (async () => {
+        try {
+          const r = await buildDraft({ script: body.script, voice, language: body.language, output: body.output, module, narrate: body.narrate, operationId: body.operationId },
+            { root: REPO_ROOT, id, signal: abort.signal, onProgress: progress, narrate: D.narrate, claude: D.claude, fetchRecording: D.fetchRecording, resolveModule: D.resolveModule,
+              safeName: D.safeName, formatHumanTitle: D.formatHumanTitle, runPython: D.runPython, ...(D.alive ? { alive: D.alive } : {}) });
+          // Promotion is the atomic rename inside buildDraft: once it resolved, the draft is ready even if a cancel came late.
+          Object.assign(b, { status: 'ready', phase: 'Ready', spent: r.costs.characters, unresolvedCharges: 0, notices: r.notices, error: null });
+        } catch (e) {
+          Object.assign(b, { status: e?.cancelled || abort.signal.aborted ? 'cancelled' : 'failed', phase: null, error: String(e?.message || e),
+            ...(e?.unresolved ? { unresolvedCharges: Math.max(1, b.unresolvedCharges || 0) } : {}) });
+        } finally {
+          b.finishedAt = nowMs(); reservation?.release();
+          if (running === b) running = null;
+        }
+      })();
+      return null;
+    } catch (e) { return refuse(500, `No draft was made: ${String(e?.message || e)}`); }
+  }
+
   async function handle(req, res, u) {
     try {
       if (!enabled()) return send(res, 200, { ok: true, enabled: false, items: [] });
+      recoverOnce(); prune();
       const parts = u.pathname.replace(/\/+$/, '').split('/').slice(2).map((p) => decodeURIComponent(p));
       if (req.method === 'GET' && !parts.length) {
-        const items = fs.readdirSync(path.join(REPO_ROOT, 'out')).filter((d) => !d.startsWith('_') && safeName(d)).map(status).filter(Boolean)
-          .map((v) => { const cur = read(v.name); return { ...v, hasSpec: !!cur, render: cur ? renderInfo(v.name, cur.version) : null }; });
-        return send(res, 200, { ok: true, enabled: true, items, job: publicJob() });
+        const names = (dir) => { try { return fs.readdirSync(dir).filter((d) => validId(d) && !DRAFT_ID.test(d)); } catch { return []; } };
+        const saved = [...new Set([...names(path.join(REPO_ROOT, 'out')), ...names(path.join(REPO_ROOT, 'out', '_motion'))])].sort();
+        const row = (id) => {
+          try { const f = lookup(id); return f && { ...f.video, hasSpec: !!f.cur, render: f.cur ? renderInfo(id, f.cur) : null }; }
+          catch (e) { return { id, name: id, kind: 'motion', damaged: true, title: id.replace(/-/g, ' '), module: '', language: 'en', steps: 0, eligible: false, convertible: false, reason: e.message, hasSpec: true, render: null }; }
+        };
+        let draftIds = [];
+        try { draftIds = fs.readdirSync(draftsDir(REPO_ROOT)).filter((d) => DRAFT_ID.test(d)).sort(); } catch { /* none yet */ }
+        return send(res, 200, { ok: true, enabled: true, items: saved.map(row).filter(Boolean), drafts: draftIds.map(row).filter(Boolean), job: publicJob(), build: publicBuild(building() ? running : null) });
       }
       if (req.method === 'GET' && parts[0] === 'fonts') {
         if (parts.length !== 2 || !FONT.test(parts[1])) return send(res, 404, { ok: false, error: 'not found' });
         return sendFile(req, res, path.join(REPO_ROOT, 'assets', 'fonts', parts[1]), 'font/otf');
       }
       const [name, action = '', arg = ''] = parts;
-      const video = safeName(name) ? status(name) : null;
-      if (!video) return send(res, 404, { ok: false, error: 'No rendered video with that name on this Mac.' });
+      if (name === 'drafts') {
+        if (req.method !== 'POST' || action) return send(res, 404, { ok: false, error: 'not found' });
+        let body;
+        try { body = await readBody(req); } catch { return send(res, 400, { ok: false, error: 'No draft was made: the request is not valid JSON.' }); }
+        return startBuild(body, res);
+      }
+      const build = builds.get(name) || null;
+      const pending = { ok: true, id: name, video: null, spec: null, version: null, revision: null, render: null, costs: null, job: publicJob(name), build: publicBuild(build) };
+      if (build?.status === 'building') {
+        // A draft still being built has no folder yet: only its progress can be read, or the build cancelled.
+        if (req.method === 'GET' && !action) return send(res, 200, pending);
+        if (req.method === 'POST' && action === 'cancel') { cancel(name); return send(res, 200, { ok: true }); }
+        return send(res, 409, { ok: false, error: 'This video is still being built. Try again when it is ready.' });
+      }
+      const found = lookup(name);
+      if (!found) {
+        if (build && req.method === 'GET' && !action) return send(res, 200, pending);   // a build that stopped: its record, for 30 minutes
+        if (build && req.method === 'POST' && action === 'cancel') return send(res, 200, { ok: true });
+        return send(res, 404, { ok: false, error: DRAFT_ID.test(String(name)) ? 'There is no draft with that id on this Mac. It may have been dismissed, or its build did not finish.' : 'No rendered video with that name on this Mac.' });
+      }
+      const { cur, classic, video } = found;
       const busyError = (e) => { if (e?.code !== 'BUSY') return false; send(res, 409, { ok: false, busy: e.held, error: e.message }); return true; };
-      const cur = read(name);
 
-      if (req.method === 'GET' && !action) return send(res, 200, { ok: true, video, spec: cur?.spec || null, version: cur?.version || null, held: held(name), render: cur ? renderInfo(name, cur.version) : null, job: publicJob(name) });
+      if (req.method === 'GET' && !action) {
+        return send(res, 200, { ok: true, id: name, video, spec: cur?.spec || null, version: cur?.version || null, revision: cur ? readRevision(name) : null, held: held(name),
+          render: cur ? renderInfo(name, cur) : null, job: publicJob(name), build: publicBuild(build), costs: cur ? readCosts(name) : null });
+      }
 
       if (req.method === 'POST' && !action) {
+        let b = {};
+        try { b = await readBody(req); } catch { b = {}; }
+        // Conversion is idempotent: an existing project is never rebuilt implicitly, and a draft or a Motion-only project
+        // is never rebuilt here at all. M1's explicit rebuild stays only for a version 1 project made from a classic render.
+        if (cur && (!b.rebuild || !classic || DRAFT_ID.test(name))) return send(res, 200, { ok: true, version: cur.version, created: false });
         if (!video.eligible) return send(res, 409, { ok: false, error: video.reason });
-        const b = await readBody(req);
-        if (cur && !b.rebuild) return send(res, 200, { ok: true, version: cur.version, created: false });
         if (cur && isV2(cur.spec)) return send(res, 409, { ok: false, error: 'This video is edited in the review, so it cannot be rebuilt from its old render here.' });
         const spec = buildSpecFor(name);
         if (!spec) return send(res, 404, { ok: false, error: 'This video has not been rendered on this Mac.' });
@@ -184,13 +436,14 @@ export function createMotionStudio(deps) {
         } catch (e) { if (!busyError(e)) throw e; return undefined; }
       }
       if (!cur) return send(res, 404, { ok: false, error: 'There is no Motion version of this video yet.' });
+      if (build && req.method === 'POST' && action === 'cancel' && !rendering(name)) return send(res, 200, { ok: true });   // a cancel after ready changes nothing
 
       if (req.method === 'POST' && action === 'spec') {
         if (isV2(cur.spec)) return send(res, 409, { ok: false, error: 'This video is edited in the review. Nothing was saved here.' });
         const b = await readBody(req);
         try {
           return withReservation(name, 'edit', (r) => {
-            const now = read(name);   // re-read under the reservation: the version check and the write see the same file
+            const now = readSpec(name);   // re-read under the reservation: the version check and the write see the same file
             if (b.version !== now?.version) return send(res, 409, { ok: false, conflict: true, error: 'This video was changed somewhere else. Reload it to see the latest version.' });
             const v = validateSpecEdit(now.spec, b.spec);
             if (!v.ok) return send(res, 400, { ok: false, error: v.error });
@@ -209,7 +462,7 @@ export function createMotionStudio(deps) {
         if (!ref || !inside(abs(ref))) return send(res, 404, { ok: false, error: 'not found' });
         return sendFile(req, res, abs(ref), action === 'img' ? 'image/png' : 'audio/mpeg');
       }
-      if (req.method === 'GET' && action === 'video.mp4') return sendFile(req, res, path.join(dirOf(name), `${name}.motion.mp4`), 'video/mp4');
+      if (req.method === 'GET' && action === 'video.mp4') { const mp4 = mp4Of(name, cur.spec); return mp4 ? sendFile(req, res, mp4, 'video/mp4') : send(res, 404, { ok: false, error: 'not found' }); }
 
       const edits = narrationEdits(cur.spec);
       const unvoiced = isV2(cur.spec) && (edits.revoice.length || edits.drop.length);
@@ -223,6 +476,7 @@ export function createMotionStudio(deps) {
       if (req.method === 'POST' && action === 'render') {
         if (rendering()) return send(res, 409, { ok: false, error: `A Motion render of ${job.name} is already running.` });
         if (classicRenderRunning()) return send(res, 409, { ok: false, error: 'Studio is rendering another video. Try again when it finishes.' });
+        if (running) return send(res, 409, { ok: false, error: 'A video is being built. Nothing was rendered; try again when the build is ready.' });
         const b = await readBody(req);
         if (b.version !== cur.version) return send(res, 409, { ok: false, conflict: true, error: 'This video was changed after you opened it. Reload it and try again.' });
         if (unvoiced) return send(res, 409, { ok: false, error: 'Some edited lines of this video have not been voiced in the review yet, so nothing was rendered.' });
@@ -235,18 +489,21 @@ export function createMotionStudio(deps) {
         }
         let r;
         try { r = reserve(name, 'render'); } catch (e) { if (!busyError(e)) throw e; return undefined; }
-        if (read(name)?.version !== cur.version) { r.release(); return send(res, 409, { ok: false, conflict: true, error: 'This video was changed after you opened it. Reload it and try again.' }); }
+        if (readSpec(name)?.version !== cur.version) { r.release(); return send(res, 409, { ok: false, conflict: true, error: 'This video was changed after you opened it. Reload it and try again.' }); }
         start(r, need);
         return send(res, 200, { ok: true });
       }
       if (req.method === 'POST' && action === 'cancel') {
-        if (rendering() && job.name === name && child) { job.status = 'cancelled'; job.phase = 'Cancelled'; child.kill('SIGTERM'); }
+        cancel(name);
         return send(res, 200, { ok: true });
       }
       return send(res, 404, { ok: false, error: 'not found' });
     } catch (e) {
-      return send(res, 500, { ok: false, error: String(e?.message || e) });
+      return send(res, e?.statusCode || 500, { ok: false, error: String(e?.message || e) });
     }
   }
-  return { handle, reserve, held, persistSpec, read, dirOf, rendering };
+  return {
+    handle, reserve, held, persistSpec, read, readSpec, writeSpec, dirOf, lookup, rendering, building, busy, cancel,
+    store: { dir: dirOf, read: readSpec, write: writeSpec },
+  };
 }

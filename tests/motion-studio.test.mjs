@@ -198,3 +198,40 @@ test('a version 2 project cannot be edited or re-voiced through this module', as
   assert.match(refused.body.error, /review/);
   assert.equal(renders.length, 1);
 });
+
+// M2 Phase 4: the rendered file follows spec.name, the instance exposes its read helpers, and one job runs at a time.
+test('the rendered file and its route follow the name in the spec', async (t) => {
+  const { call, s, root, base } = await studio(t);
+  await call('POST', '/motion/Demo');
+  const r = s.reserve('Demo', 'edit');
+  s.store.write('Demo', { ...s.readSpec('Demo').spec, name: 'Demo-video' }, r); r.release();
+  fs.writeFileSync(path.join(root, 'out/_motion/Demo/Demo.motion.mp4'), 'old name');
+  assert.equal((await call('GET', '/motion/Demo')).body.render, null);
+  fs.writeFileSync(path.join(root, 'out/_motion/Demo/Demo-video.motion.mp4'), 'mp4');
+  fs.writeFileSync(path.join(root, 'out/_motion/Demo/render.json'), JSON.stringify({ specVersion: s.readSpec('Demo').version }));
+  assert.equal((await call('GET', '/motion/Demo')).body.render.stale, false);
+  assert.equal(await (await fetch(`${base}/motion/Demo/video.mp4`)).text(), 'mp4');
+});
+
+test('a render makes the bridge busy, and the instance reads without writing', async (t) => {
+  const { call, s, renders } = await studio(t);
+  const { version } = (await call('POST', '/motion/Demo')).body;
+  assert.deepEqual([s.busy(), s.building(), s.rendering()], [false, false, false]);
+  await call('POST', '/motion/Demo/render', { version, confirmCharacters: 0 });
+  assert.deepEqual([s.busy(), s.rendering('Demo'), s.rendering('Other')], [true, true, false]);
+  renders[0].child.emit('close', 0);
+  assert.equal(s.busy(), false);
+  assert.deepEqual([s.lookup('Demo').video.kind, s.lookup('Demo').video.convertible, s.lookup('Nope')], ['motion', true, null]);
+  assert.equal(s.readSpec('Demo').version, version);
+  assert.throws(() => s.store.write('Demo', demoSpec()), /reservation/);
+});
+
+test('the list shows Motion-only projects and reports a damaged one without failing', async (t) => {
+  const { call, root } = await studio(t);
+  const w = (rel, data) => { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, data); };
+  w('out/_motion/Only-Motion/spec.json', JSON.stringify({ ...demoSpec(), version: 2, name: 'Only-Motion' }));
+  w('out/_motion/Broken/spec.json', '{');
+  const by = Object.fromEntries((await call('GET', '/motion')).body.items.map((v) => [v.name, v]));
+  assert.deepEqual([by['Only-Motion'].kind, by['Only-Motion'].hasSpec, by.Broken.damaged, by.Demo.kind], ['motion', true, true, 'classic']);
+  assert.match(by.Broken.reason, /damaged/);
+});
