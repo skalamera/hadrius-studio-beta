@@ -1,0 +1,363 @@
+<!doctype html>
+<!--
+  Hadrius Studio — Motion player (prototype).
+
+  Plays a motion spec (out/_motion/<name>/spec.json) as a code-driven animation: screenshots under a
+  moving camera, a gliding pointer, a spotlight on each step's recorded target, typed values and
+  captions. Nothing here is a CSS animation or a timer: every pixel is a pure function of the time
+  passed to motion.seek(t), so tools/motion-render.mjs can step it frame by frame and a re-render of
+  an edited spec is exact.
+
+  tools/motion-render.mjs fills in __ASSETS__ and the spec (plus, per scene, how much the screenshot
+  changed from the one before and the caption cues timed to the narration) and writes the result next
+  to the spec as preview.html. Open that file in a browser to scrub the animation; the renderer loads
+  the same file with ?render=1 (no controls, 1:1 pixels).
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Hadrius Studio Motion</title>
+<style>
+@font-face { font-family: Satoshi; font-weight: 400; src: url("__ASSETS__/fonts/Satoshi-Regular.otf"); }
+@font-face { font-family: Satoshi; font-weight: 500; src: url("__ASSETS__/fonts/Satoshi-Medium.otf"); }
+@font-face { font-family: Satoshi; font-weight: 700; src: url("__ASSETS__/fonts/Satoshi-Bold.otf"); }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #17161c; }
+body.render { background: #fff; }
+#fit { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+#stage { position: relative; overflow: hidden; background: #fff; font-family: Satoshi, "Helvetica Neue", Arial, sans-serif; }
+.layer { position: absolute; inset: 0; visibility: hidden; background: #fff; }
+.cam { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.cam img { position: absolute; display: block; }
+#fx, #dim { position: absolute; inset: 0; pointer-events: none; }
+#dim { visibility: hidden; }
+#spot, #hl, #ripple, #cursor, #chip { position: absolute; visibility: hidden; }
+#hl { border-style: solid; }
+#ripple { border-style: solid; border-radius: 50%; }
+#cursor { width: 34px; height: 34px; transform-origin: 0 0; filter: drop-shadow(0 2px 3px rgba(0,0,0,.35)); }
+#chip { white-space: nowrap; background: rgba(15,15,20,.9); color: #fff; border-radius: 12px; padding: 10px 16px 11px;
+  font-size: 24px; font-weight: 500; line-height: 1.2; box-shadow: 0 6px 18px rgba(0,0,0,.25); }
+#chip b { font-weight: 700; font-size: 14px; letter-spacing: .14em; margin-right: 12px; vertical-align: 2px; }
+#chip i { display: inline-block; width: 2px; height: 24px; margin-left: 2px; vertical-align: -4px; background: #fff; }
+#caption { position: absolute; left: 0; right: 0; display: flex; justify-content: center; visibility: hidden; pointer-events: none; }
+#caption span { max-width: 1500px; background: rgba(15,15,20,.82); color: #fff; border-radius: 18px; padding: 16px 32px 18px;
+  font-size: 38px; font-weight: 500; line-height: 1.28; text-align: center; text-wrap: balance; }
+/* Title scene: the same centred layout as the Academy title card (renderer/title_card.py). */
+.title .kicker { position: absolute; left: 0; right: 0; top: 425px; display: flex; justify-content: center; align-items: center; gap: 24px;
+  font-size: 22px; font-weight: 700; line-height: 1; white-space: nowrap; }
+.title .kicker span { letter-spacing: .27em; margin-right: -.27em; }
+.title .kicker::before, .title .kicker::after { content: ""; width: 70px; height: 2px; background: currentColor; opacity: .43; }
+.title h1 { position: absolute; left: 160px; right: 160px; top: 516px; margin: 0; text-align: center; font-weight: 700; line-height: 1.15; text-shadow: 0 0 28px rgba(75,60,169,.18); }
+.title h1 .rest { visibility: hidden; }
+.title h1 i { display: inline-block; position: relative; width: 0; height: 1em; vertical-align: baseline; }
+.title h1 i::after { content: ""; position: absolute; left: 6px; bottom: -.14em; width: 5px; height: 1.06em; background: currentColor; }
+#bar { position: absolute; left: 0; right: 0; bottom: 0; height: 52px; display: flex; align-items: center; gap: 14px; padding: 0 16px;
+  background: #1f1e24; color: #ddd; font: 14px/1 -apple-system, sans-serif; }
+#bar button { background: #4c3dab; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font: inherit; cursor: pointer; }
+#bar input { flex: 1; }
+body.render #bar, body.embed #bar { display: none; }
+</style>
+</head>
+<body>
+<div id="fit"><div id="stage">
+  <div id="layers"></div>
+  <div id="fx">
+    <div id="dim"></div>
+    <div class="cam" id="fxcam">
+      <div id="spot"></div><div id="hl"></div><div id="ripple"></div><div id="chip"><b>TYPE</b><span></span><i></i></div>
+      <svg id="cursor" viewBox="0 0 24 24"><path d="M3 2 L3 19.5 L7.4 15.4 L10.4 22 L13.2 20.8 L10.2 14.3 L16.4 14.3 Z" fill="#fff" stroke="#17161c" stroke-width="1.5" stroke-linejoin="round"/></svg>
+    </div>
+  </div>
+  <div id="caption"><span></span></div>
+</div></div>
+<div id="bar"><button id="play">Play</button><input id="scrub" type="range" min="0" max="1000" value="0"><span id="clock"></span></div>
+<script>window.__SPEC__ = /*__SPEC__*/null;</script>
+<script>
+(() => {
+'use strict';
+const spec = window.__SPEC__;
+const RENDER = new URLSearchParams(location.search).has('render');
+if (RENDER) document.body.classList.add('render');
+// Embedded in the Studio panel: no built-in bar; the panel drives the clock by postMessage and follows it.
+const EMBED = !RENDER && new URLSearchParams(location.search).has('embed');
+if (EMBED) document.body.classList.add('embed');
+const $ = (id) => document.getElementById(id);
+const W = spec.width || 1920, H = spec.height || 1080;
+const XF = spec.crossfade ?? 0.6;                       // how long a scene overlaps the next one on the timeline
+const CAM = { maxZoom: 1.6, drift: 0.025, driftRate: 0.006, move: 1.1, ...(spec.camera || {}) };   // drift: the most a held view creeps in, at driftRate per second
+const THEME = { accent: '#4c3dab', glow: '#5b46d6', dim: 0.3, ...(spec.theme || {}) };
+// How one screenshot gives way to the next. "plain": a quick dissolve, for a screen that barely changed (a menu
+// opened, a value appeared). "soft": a slightly longer one through a light defocus, for a different screen, so
+// two pages are never readable on top of each other. `threshold` is the share of the picture that changed.
+const TR = { plain: 0.2, soft: 0.5, blur: 7, threshold: 0.15, ...(spec.transitions || {}) };
+
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+const ramp = (t, a, b) => (b <= a ? (t >= b ? 1 : 0) : clamp01((t - a) / (b - a)));
+const ease = (p) => (p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2);
+const easeOut = (p) => 1 - Math.pow(1 - p, 3);
+const smooth = (p) => p * p * (3 - 2 * p);
+const lerp = (a, b, p) => a + (b - a) * p;
+const hex = (h, a) => { const n = parseInt(h.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
+
+// ---- timeline: each scene overlaps the next by the crossfade, so editing one "dur" reflows the rest ----
+const scenes = spec.scenes.map((s) => ({ ...s }));
+{
+  let t = 0;
+  scenes.forEach((s, k) => {
+    const prev = scenes[k - 1];
+    s.k = k; s.start = t; s.end = t + s.dur;
+    s.out = k < scenes.length - 1 ? s.end - XF : s.end;      // when the next scene starts coming in
+    t = s.out;
+    s.voiceAt = s.audio ? s.start + (k ? XF : 0.15) + (s.voiceDelay || 0) : null;
+    s.kind = !k ? 'none' : s.transition === 'plain' || s.transition === 'soft' ? s.transition
+      : s.type !== 'step' || prev.type !== 'step' || (s.change ?? 1) >= TR.threshold ? 'soft' : 'plain';
+    s.din = k ? Math.min(XF, TR[s.kind]) : 0;                // how long this scene takes to replace the one before
+  });
+}
+const total = scenes[scenes.length - 1].end;
+const steps = scenes.filter((s) => s.type === 'step');
+const wide = { cx: W / 2, cy: H / 2, z: 1 };
+const clampView = (v) => {
+  const hw = W / (2 * v.z), hh = H / (2 * v.z);
+  return { cx: Math.min(Math.max(v.cx, hw), W - hw), cy: Math.min(Math.max(v.cy, hh), H - hh), z: v.z };
+};
+
+// ---- DOM ----
+const stage = $('stage'); stage.style.width = W + 'px'; stage.style.height = H + 'px';
+const fxcam = $('fxcam'); fxcam.style.width = W + 'px'; fxcam.style.height = H + 'px';
+const dim = $('dim'), spot = $('spot'), hl = $('hl'), ripple = $('ripple'), cursor = $('cursor'), chip = $('chip'), caption = $('caption');
+const DIM = `rgba(18,16,38,${THEME.dim})`;
+dim.style.background = DIM; spot.style.boxShadow = `0 0 0 6000px ${DIM}`;
+hl.style.borderColor = THEME.accent; ripple.style.borderColor = THEME.accent; chip.querySelector('b').style.color = '#b9adff';
+const loads = [];
+for (const s of scenes) {
+  const el = document.createElement('div'); el.className = 'layer'; s.el = el;
+  if (s.type === 'title') {
+    const text = s.title || '';
+    el.classList.add('title'); el.style.color = THEME.accent;
+    el.innerHTML = '<div class="kicker"><span></span></div><h1><span class="typed"></span><i></i><span class="rest"></span></h1>';
+    el.querySelector('.kicker span').textContent = (s.kicker || '').toUpperCase();
+    el.querySelector('h1').style.fontSize = (text.length > 64 ? 40 : text.length > 48 ? 46 : text.length > 36 ? 56 : 68) + 'px';
+    s.kickerEl = el.querySelector('.kicker'); s.typedEl = el.querySelector('.typed'); s.restEl = el.querySelector('.rest'); s.caretEl = el.querySelector('h1 i');
+  } else {
+    const cam = document.createElement('div'); cam.className = 'cam'; cam.style.width = W + 'px'; cam.style.height = H + 'px';
+    const img = new Image(); img.decoding = 'sync'; img.src = s.image;
+    cam.appendChild(img); el.appendChild(cam); s.camEl = cam; s.img = img;
+    loads.push(img.decode().then(() => {
+      // The screenshot is fitted into the stage; targets are given in screenshot pixels.
+      const k = Math.min(W / img.naturalWidth, H / img.naturalHeight);
+      const ox = (W - img.naturalWidth * k) / 2, oy = (H - img.naturalHeight * k) / 2;
+      Object.assign(img.style, { left: ox + 'px', top: oy + 'px', width: img.naturalWidth * k + 'px', height: img.naturalHeight * k + 'px' });
+      const g = s.target;
+      s.box = g && g.width >= 4 && g.height >= 4 ? { x: ox + g.x * k, y: oy + g.y * k, w: g.width * k, h: g.height * k } : null;
+    }));
+  }
+  $('layers').appendChild(el);
+}
+
+function plan() {
+  steps.forEach((s, i) => {
+    const b = s.box;
+    s.prevStep = steps[i - 1] || null; s.nextStep = steps[i + 1] || null;
+    s.move = Math.min(s.move ?? CAM.move, (s.out - s.start) * 0.6);
+    if (b) {
+      const z = s.zoom ?? Math.min(CAM.maxZoom, Math.max(1, Math.min(W / (b.w * 3.2), H / (b.h * 3.2))));
+      // Sit the target a little above centre so the caption band never covers it.
+      s.view = clampView({ cx: b.x + b.w / 2, cy: b.y + b.h / 2 + (H * 0.07) / z, z });
+      s.rest = { x: b.x + (s.action === 'type' ? Math.min(b.w * 0.25, 60) : b.w / 2), y: b.y + b.h / 2 };
+      const bottom = (b.y + b.h - (s.view.cy - H / (2 * z))) * z, top = (b.y - (s.view.cy - H / (2 * z))) * z;
+      s.capTop = s.captionTop ?? bottom > H - 210;
+      s.chipBelow = top < 110;
+    } else {
+      s.view = s.zoom ? clampView({ cx: W / 2, cy: H / 2, z: s.zoom }) : wide;
+      s.capTop = !!s.captionTop;
+    }
+    // The camera sets off as the screen starts to change, so a transition is one movement, not a change and then a move.
+    s.m0 = s.start; s.m1 = s.m0 + s.move;
+    s.hlIn = Math.max(s.start + s.din, s.m0 + s.move * 0.6);    // the spotlight opens as the camera settles
+    s.clickAt = s.action === 'click' && b ? Math.max(s.m1 + 0.2, s.out - 0.45) : null;
+    // A held view creeps in slowly so the frame is never dead still. It is a speed, not a distance: a two-second
+    // scene must not zoom as far as a ten-second one.
+    s.drift = Math.min(CAM.drift, CAM.driftRate * Math.max(0, s.out - s.m1));
+  });
+}
+const endView = (s) => clampView({ ...s.view, z: s.view.z * (1 + s.drift) });
+
+function cameraAt(t) {
+  let s = null; for (const c of steps) if (c.start <= t) s = c;
+  if (!s) return wide;
+  const from = s.prevStep ? endView(s.prevStep) : wide;
+  const p = ease(ramp(t, s.m0, s.m1));
+  const z = from.z * Math.pow(s.view.z / from.z, p) * (1 + s.drift * ramp(t, s.m1, s.out));
+  return clampView({ cx: lerp(from.cx, s.view.cx, p), cy: lerp(from.cy, s.view.cy, p), z });
+}
+
+function cursorAt(t) {
+  let s = null; for (const c of steps) if (c.box && c.start <= t) s = c;
+  if (!s) return null;
+  let prev = null; for (const c of steps) { if (c === s) break; if (c.box) prev = c; }
+  const from = prev ? prev.rest : { x: Math.max(40, s.rest.x - 280), y: Math.min(H - 40, s.rest.y + 220) };
+  const p = ease(ramp(t, s.start + 0.1, s.m1 - 0.05));
+  const dx = s.rest.x - from.x, dy = s.rest.y - from.y, arc = Math.sin(Math.PI * p) * 0.07;
+  let o = s.prevStep && s.prevStep.box ? 1 : ramp(t, s.start + 0.05, s.start + 0.3);
+  if (t > s.out && !(s.nextStep && s.nextStep.box)) o *= 1 - ramp(t, s.out, s.out + 0.3);
+  const press = s.clickAt != null ? Math.sin(Math.PI * ramp(t, s.clickAt, s.clickAt + 0.2)) : 0;
+  return { x: from.x + dx * p - dy * arc, y: from.y + dy * p + dx * arc, o, press };
+}
+
+// How far the scene after `s` has replaced it (0 = not started, 1 = s is gone). A step's highlight belongs to its
+// screenshot, so it leaves at exactly this rate.
+const leaving = (s, t) => { const n = scenes[s.k + 1]; return n ? smooth(ramp(t, n.start, n.start + n.din)) : ramp(t, total - 0.7, total - 0.4); };
+const arriving = (s, t) => smooth(ramp(t, s.hlIn, s.hlIn + 0.4));
+const hlOpacity = (s, t) => arriving(s, t) * (1 - leaving(s, t));
+
+// The dimming around a highlighted target stays on between two highlighted steps in a row (only the lit area
+// moves), so the whole picture does not brighten and darken again at every step.
+function dimAt(t) {
+  let d = 0;
+  for (const s of steps) {
+    if (!s.box) continue;
+    const n = s.nextStep;
+    // Coming from, or going to, an unlit screen the dimming eases over longer than the outline does, so the
+    // brightness of the whole picture shifts gently however quick the change of screenshot is.
+    const rise = s.prevStep && s.prevStep.box ? (t >= s.hlIn ? 1 : 0) : smooth(ramp(t, s.hlIn - 0.25, s.hlIn + 0.45));
+    const after = scenes[s.k + 1];
+    const fall = n && n.box ? (t < n.hlIn ? 1 : 0) : after ? 1 - smooth(ramp(t, after.start, after.start + Math.max(after.din, 0.6))) : 1 - leaving(s, t);
+    d = Math.max(d, rise * fall);
+  }
+  return d;
+}
+
+// The caption on screen at t: the scene's own caption, or the narration cue being spoken. One cue hands over to the
+// next through a tenth of a second of fade each way, so the text never jumps.
+function captionAt(s, t) {
+  if (!s.cues || !s.cues.length) return { text: s.caption || '', o: 1 };
+  const lt = t - s.voiceAt, c = s.cues;
+  let i = 0;
+  while (i < c.length - 1 && c[i + 1].at <= lt) i++;
+  let o = i ? ramp(lt, c[i].at, c[i].at + 0.1) : 1;
+  if (i < c.length - 1) o = Math.min(o, 1 - ramp(lt, c[i + 1].at - 0.1, c[i + 1].at));
+  return { text: c[i].text, o };
+}
+
+function seek(t) {
+  t = Math.min(Math.max(t, 0), total);
+  const v = cameraAt(t);
+  const camT = `translate(${W / 2 - v.cx * v.z}px, ${H / 2 - v.cy * v.z}px) scale(${v.z})`;
+  fxcam.style.transform = camT;
+  const u = 1 / v.z;   // one screen pixel in world units: keeps strokes, pointer and chip a constant size on screen
+
+  let live = null, cap = null;
+  for (const s of scenes) {
+    const next = scenes[s.k + 1];
+    const on = t >= s.start && (!next || t < next.start + next.din);      // until the next scene has fully replaced it
+    s.el.style.visibility = on ? 'visible' : 'hidden';
+    if (!on) continue;
+    const p = s.k ? ramp(t, s.start, s.start + s.din) : 1, q = next ? ramp(t, next.start, next.start + next.din) : 0;
+    let o = smooth(p);
+    if (!next && spec.fadeOut !== false) o *= 1 - ramp(t, total - 0.35, total);
+    s.el.style.opacity = o;
+    const blur = (s.kind === 'soft' && p < 1 ? Math.sin(Math.PI * p) : 0) + (next && next.kind === 'soft' && q > 0 ? Math.sin(Math.PI * q) : 0);
+    s.el.style.filter = blur > 0.01 ? `blur(${(TR.blur * blur).toFixed(2)}px)` : 'none';
+    if (s.type === 'title') {
+      const lt = t - s.start, text = s.title || '', typeFor = Math.min(1.5, text.length * 0.055);
+      const n = Math.round(text.length * ramp(lt, 0.5, 0.5 + typeFor));
+      s.kickerEl.style.opacity = ramp(lt, 0.15, 0.55);
+      s.kickerEl.style.visibility = s.kicker ? 'visible' : 'hidden';
+      s.typedEl.textContent = text.slice(0, n); s.restEl.textContent = text.slice(n);   // the untyped rest holds its place, so the title is centred from the first letter
+      s.caretEl.style.opacity = lt < 0.5 + typeFor || Math.floor(lt * 2) % 2 === 0 ? 1 : 0;
+    } else {
+      s.camEl.style.transform = camT;
+      if (s.box && t >= s.hlIn && q < 1) live = s;
+      const line = captionAt(s, t);
+      if (line.text) {
+        const cIn = s.start + (s.k ? Math.max(s.din * 0.8, 0.3) : 0.2), cOut = next ? s.out - 0.05 : total - 0.6;
+        if (t >= cIn && t < cOut + 0.25) cap = { s, text: line.text, a: ramp(t, cIn, cIn + 0.3), o: line.o * ramp(t, cIn, cIn + 0.3) * (1 - ramp(t, cOut, cOut + 0.25)) };
+      }
+    }
+  }
+
+  // spotlight + outline on the live step's target, over the steady dimming
+  const lit = live ? hlOpacity(live, t) : 0, around = Math.max(0, dimAt(t) - lit);
+  dim.style.visibility = around > 0.001 ? 'visible' : 'hidden'; dim.style.opacity = around;
+  if (live) {
+    const b = live.box, pad = 6 * u, pop = 1 + 0.12 * (1 - easeOut(ramp(t, live.hlIn, live.hlIn + 0.35)));
+    const glow = (14 + 6 * Math.sin((t - live.hlIn) * Math.PI * 1.25)) * u;
+    const frame = { left: b.x - pad + 'px', top: b.y - pad + 'px', width: b.w + 2 * pad + 'px', height: b.h + 2 * pad + 'px', borderRadius: 9 * u + 'px' };
+    Object.assign(spot.style, frame, { visibility: 'visible', opacity: lit });
+    Object.assign(hl.style, frame, { visibility: 'visible', opacity: lit, borderWidth: 3.5 * u + 'px', transform: `scale(${pop})`,
+      boxShadow: `0 0 ${glow}px ${glow / 3}px ${hex(THEME.glow, 0.75)}` });
+  } else { hl.style.visibility = 'hidden'; spot.style.visibility = 'hidden'; }
+
+  // typed value, spelled out beside the field
+  if (live && live.action === 'type' && live.typed) {
+    const b = live.box, text = String(live.typed).slice(0, 80), c0 = live.hlIn + 0.15;
+    const typeFor = Math.min(Math.max(text.length * 0.05, 0.4), 2.2, Math.max(0.4, live.out - c0 - 0.5));
+    const p = ramp(t, c0, c0 + typeFor);
+    chip.querySelector('span').textContent = text.slice(0, Math.round(text.length * p));
+    chip.querySelector('i').style.opacity = p < 1 || Math.floor((t - c0) * 2) % 2 === 0 ? 1 : 0;
+    Object.assign(chip.style, {
+      visibility: 'visible', opacity: lit,
+      left: b.x - 6 * u + 'px', top: (live.chipBelow ? b.y + b.h + 16 * u : b.y - 16 * u) + 'px',
+      transformOrigin: '0 0', transform: `scale(${u}) translateY(${live.chipBelow ? '0' : '-100%'})`,
+    });
+  } else chip.style.visibility = 'hidden';
+
+  // pointer + click ripple
+  const c = cursorAt(t);
+  if (c && c.o > 0) {
+    Object.assign(cursor.style, { visibility: 'visible', opacity: c.o, left: c.x + 'px', top: c.y + 'px', transform: `scale(${u * (1 - 0.16 * c.press)}) translate(-4px, -3px)` });   // the arrow's tip sits on the point
+  } else cursor.style.visibility = 'hidden';
+  const rs = steps.find((s) => s.clickAt != null && t >= s.clickAt + 0.05 && t < s.clickAt + 0.6);
+  if (rs) {
+    const p = ramp(t, rs.clickAt + 0.05, rs.clickAt + 0.6), r = (8 + 38 * easeOut(p)) * u;
+    Object.assign(ripple.style, { visibility: 'visible', opacity: (1 - p) * (1 - leaving(rs, t)), left: rs.rest.x - r + 'px', top: rs.rest.y - r + 'px', width: 2 * r + 'px', height: 2 * r + 'px', borderWidth: 3.5 * u + 'px' });
+  } else ripple.style.visibility = 'hidden';
+
+  // caption
+  if (cap) {
+    caption.firstElementChild.textContent = cap.text;
+    Object.assign(caption.style, { visibility: 'visible', opacity: cap.o, top: cap.s.capTop ? '48px' : '', bottom: cap.s.capTop ? '' : '56px',
+      transform: `translateY(${(1 - easeOut(cap.a)) * (cap.s.capTop ? -14 : 14)}px)` });
+  } else caption.style.visibility = 'hidden';
+}
+
+const ready = Promise.all([...loads, ...[400, 500, 700].map((w) => document.fonts.load(`${w} 40px Satoshi`))]).then(() => { plan(); seek(0); return true; });
+window.motion = {
+  ready, seek,
+  timeline: { total, fps: spec.fps || 30, width: W, height: H, scenes: scenes.map((s) => ({ id: s.id, type: s.type, start: s.start, end: s.end, out: s.out, voiceAt: s.voiceAt, audio: s.audio || null, audioDur: s.audioDur || 0, transition: s.kind, transitionDur: s.din })) },
+};
+
+// ---- preview controls (not in render mode) ----
+const fit = () => { const k = RENDER ? 1 : Math.min(innerWidth / W, (innerHeight - (EMBED ? 0 : 52)) / H); $('fit').style.transform = `translate(${RENDER ? 0 : (innerWidth - W * k) / 2}px, 0) scale(${k})`; };
+fit(); addEventListener('resize', fit);
+if (EMBED) ready.then(() => {
+  let t = 0, playing = false, last = 0, sent = 0;
+  const post = (msg) => parent.postMessage({ source: 'motion', ...msg }, '*');
+  const sceneAt = () => (scenes.filter((s) => s.start <= t).pop() || scenes[0]).id;
+  const show = () => { seek(t); const now = performance.now(); if (!playing || now - sent > 100) { sent = now; post({ type: 'time', t, scene: sceneAt(), playing }); } };
+  const tick = (now) => { if (!playing) return; t += (now - last) / 1000; last = now; if (t >= total) { t = total; playing = false; } show(); if (playing) requestAnimationFrame(tick); };
+  addEventListener('message', (e) => {
+    if (e.source !== parent || !e.data || e.data.target !== 'motion') return;
+    if (e.data.type === 'seek') { t = Math.min(Math.max(Number(e.data.t) || 0, 0), total); show(); }
+    if (e.data.type === 'play' && !playing) { if (t >= total) t = 0; playing = true; last = performance.now(); requestAnimationFrame(tick); }
+    if (e.data.type === 'pause') { playing = false; show(); }
+  });
+  // focusAt: when a slide's highlight has settled, so "jump to slide" lands on the moment worth looking at.
+  post({ type: 'ready', timeline: { ...window.motion.timeline, scenes: window.motion.timeline.scenes.map((s, k) => ({ ...s, focusAt: Math.min((scenes[k].hlIn ?? s.start + s.transitionDur) + 0.5, s.out) })) } });
+  show();
+});
+if (!RENDER && !EMBED) ready.then(() => {
+  let t = 0, playing = false, last = 0;
+  const show = () => { seek(t); $('scrub').value = Math.round((t / total) * 1000); const sc = scenes.filter((s) => s.start <= t).pop(); $('clock').textContent = `${t.toFixed(2)}s / ${total.toFixed(2)}s  ·  ${sc ? sc.id : ''}`; };
+  const tick = (now) => { if (!playing) return; t += (now - last) / 1000; last = now; if (t >= total) { t = total; playing = false; $('play').textContent = 'Play'; } show(); requestAnimationFrame(tick); };
+  const toggle = () => { playing = !playing; $('play').textContent = playing ? 'Pause' : 'Play'; if (playing) { if (t >= total) t = 0; last = performance.now(); requestAnimationFrame(tick); } };
+  $('play').onclick = toggle;
+  $('scrub').oninput = (e) => { t = (e.target.value / 1000) * total; show(); };
+  addEventListener('keydown', (e) => { if (e.code === 'Space') { e.preventDefault(); toggle(); } if (e.code === 'ArrowRight') { t = Math.min(total, t + 1 / 30); show(); } if (e.code === 'ArrowLeft') { t = Math.max(0, t - 1 / 30); show(); } });
+  show();
+});
+})();
+</script>
+</body>
+</html>

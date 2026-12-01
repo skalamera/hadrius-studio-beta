@@ -18,6 +18,7 @@ import { runPrWatch, FRONTEND_REPO } from './pr-watch.mjs';
 import { googleDriveAuthorizedFetch, googleDriveConfigured, googleDriveUploadVideo, checkGoogleDrive, googleDriveProcessingStatus, googleDriveUploadRecording, googleDriveDownloadRecording, googleDriveUploadDeck, googleDriveListDeckFiles, googleDriveFetchFile, googleDriveDeleteDeck, SLIDE_DECKS_FOLDER_ID } from './gdrive.mjs';
 import { getAcademyLessons, recordAcademyVideoLink } from './academy-lessons.mjs';
 import { createDeckStudio } from './deck-studio.mjs';
+import { createMotionStudio } from './motion-studio.mjs';
 import { createJobsClient, serviceUrlFrom } from './drift/jobs.mjs';
 import { createSlackClient, submitDriftJob as submitDriftJobCore } from './drift/slack.mjs';
 import { executeJob as executeDriftJob, pollOnce as pollDriftJobsOnce, rollbackJob as rollbackDriftJob, localJobState as driftLocalJobState } from './drift/executor.mjs';
@@ -1114,7 +1115,7 @@ function driftExecDeps() {
   const slack = repoEnv('SLACK_STUDIO_BOT_TOKEN') ? createSlackClient({ getToken: () => repoEnv('SLACK_STUDIO_BOT_TOKEN') }) : null;
   return {
     jobs: driftJobs, whoami: WHOAMI, repo: REPO_ROOT, log: (m) => console.log(m),
-    isBusy: () => !!render.running,
+    isBusy: () => !!render.running || motionStudio.rendering(),
     publishDeps: {
       drive: createDriftDriveClient({ fetchAuthorized: googleDriveAuthorizedFetch }),
       pylon: createDriftPylonClient({ getArticle: pylonGetArticle, uploadAttachment: pylonUploadAttachment, updateBody: pylonUpdateArticleBody, articleUrl: pylonArticleUrl }),
@@ -2228,6 +2229,10 @@ const deckStudio = createDeckStudio({
   },
 });
 
+// Motion (behind KBS_STUDIO_V2=1; off, every /motion request answers { enabled: false }): tools/motion-studio.mjs.
+// The one instance whose per-project gate every Motion writer shares (main plan §10.2).
+const motionStudio = createMotionStudio({ REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', classicRenderRunning: () => !!render.running });
+
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
@@ -2236,6 +2241,7 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   loadDotEnv();
   if (u.pathname === '/decks' || u.pathname.startsWith('/decks/')) return deckStudio.handle(req, res, u);
+  if (u.pathname === '/motion' || u.pathname.startsWith('/motion/')) return motionStudio.handle(req, res, u);
 
   // ---- Drift jobs (Updates modal in the panel). GET /drift/jobs?status=&kind= proxies the shared
   // service; POST /drift/jobs/:id/decision {decision, note, expectedVersion} decides as WHOAMI (CAS).
@@ -3967,6 +3973,7 @@ const server = http.createServer(async (req, res) => {
         if (!script.environment.startUrl && recipe) await backfillRecipeStartUrl(script);
         if (!script.environment.startUrl && !recipe) throw new Error('script has no start URL — re-record so the first step captures the page it was on');
         if (render.running) throw new Error('a render is already running');
+        if (motionStudio.rendering()) throw new Error('a Motion render is running');
         render.uploadToDrive = uploadToDrive !== false;
         // No pick: Josh when this machine has an ElevenLabs key, else the .env provider chain.
         await refreshCustomVoices(); // a teammate may have just added the picked voice
