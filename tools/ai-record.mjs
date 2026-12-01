@@ -85,7 +85,14 @@ export async function installTenantFence(ctx, companyId, onBreach) {
 export function companySwitcherReason(elements, el, companyId, action = 'click', key = '') {
   const text = (v) => String(v ?? '').replace(/\s+/g, ' ').trim();
   const stay = `The company switcher is off limits: this recording must stay in company ${companyId}.`;
-  if ((elements || []).some((e) => /^search companies/i.test(text(e?.name)) || /^search companies/i.test(text(e?.placeholder)))) {
+  // The switcher's popover search (a cmdk combobox in a popover). The staff Overview page has its own
+  // always-visible "Search companies" textbox that filters the page's company cards; that one is not the
+  // switcher, and treating it as an open list refused every action on that page (Platform Tour). The
+  // switcher's own search is a cmdk input (role combobox) in a popover, so only a plain textbox outside any
+  // dialog is excused.
+  const switcherSearch = (e) => (/^search companies/i.test(text(e?.name)) || /^search companies/i.test(text(e?.placeholder)))
+    && !(/^textbox$/i.test(text(e?.role)) && !e?.inDialog);
+  if ((elements || []).some(switcherSearch)) {
     return action === 'press' && /^escape$/i.test(text(key)) ? null : `refused — the company switcher's list is open. ${stay} Press Escape to close it, then carry on with a control of the page itself.`;
   }
   if (action === 'press' || !el) return null;
@@ -181,6 +188,17 @@ const DECISION_SYSTEM_PROMPT = 'You drive a real web browser by choosing exactly
 // The saved profile's Hadrius session can expire (or the SSO can bounce to another origin). Rather
 // than failing, detect the sign-in page and let the operator sign in manually in a visible window.
 const LOGIN_PATH_RE = /\/(login|log-in|signin|sign-in|auth|sso|oauth|callback|mfa|verify|password)(\/|$|\?)/i;
+// Identity providers a Hadrius sign-in can bounce through: being on one of these is a Hadrius sign-in.
+const IDP_HOST_RE = /(^|\.)(hadrius\.com|accounts\.google\.com|login\.microsoftonline\.com|okta\.com|oktapreview\.com|auth0\.com|onelogin\.com|clerk\.[a-z.]+|stytch\.com|workos\.com)$/i;
+/** The host of a third-party site the page has left Hadrius for (a brokerage's or aggregator's connect
+ *  portal, e.g. SnapTrade after "Connect"), or null when the page is on Hadrius or a Hadrius sign-in.
+ *  Such a page asks for the person's own outside credentials, never a Hadrius sign-in. */
+export function thirdPartyHost(url, stagingBase) {
+  let u, base;
+  try { u = new URL(url); base = new URL(stagingBase); } catch { return null; }
+  if (!/^https?:$/.test(u.protocol) || u.host === base.host || IDP_HOST_RE.test(u.hostname)) return null;
+  return u.hostname;
+}
 async function isSignedIn(page, stagingBase) {
   const url = page.url();
   if (!url.startsWith(stagingBase)) return false;
@@ -316,6 +334,21 @@ const DOM_HELPERS_JS = `
     const isDateLabel = /\\b(date|due|deadline)\\b/i.test(label);
     return isDateLike || (isDateLabel && (hasCalIcon || el.getAttribute('aria-haspopup') === 'dialog'));
   }
+  // Questionnaire cards (disclosures, certifications, branch exams: QuestionCard, data-question-card)
+  // give their answer fields no label of their own; the question sits in the card header as
+  // "Q4.* What is the physical address…". Without it every answer box was an anonymous "textbox" and
+  // every Yes/No radio just "Yes"/"No", so the model matched fields to questions by guessing their
+  // order, and typed answers into the wrong questions. Returns the header text ("" outside a card):
+  // the shortest element in the card starting "Q<n>." that also carries the question text.
+  function questionContext(el) {
+    const card = el.closest('[data-question-card]'); if (!card) return '';
+    let best = '';
+    for (const n of card.querySelectorAll('div,p,span,label')) {
+      const t = clean(n.innerText || n.textContent);
+      if (/^Q\\d+(?:\\.\\d+)*\\.\\s*\\*?\\s*\\S.{2,}/.test(t) && (!best || t.length < best.length)) best = t;
+    }
+    return best.replace(/^(Q\\d+(?:\\.\\d+)*\\.)\\s*\\*\\s*/, '$1 ').slice(0, 140);
+  }
 `;
 
 // Snapshot of visible interactive elements, each tagged with a temporary data-kb-ai-id so a later
@@ -418,6 +451,16 @@ export const SNAPSHOT_FN = new Function(`
     if (!elName && dh) {
       elName = 'Calendar day ' + dh.day + (dh.today ? ' (Today)' : '');
     }
+    // Inside a questionnaire card, say which question the control answers (see questionContext).
+    // What a text field already holds is reported separately, so the model can see an answer landed and
+    // never retypes it; a textarea's own content is never its name (accessibleName falls back to it).
+    const isTextField = (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && roleOf(el) === 'textbox')) && el.type !== 'password';
+    const fieldValue = isTextField ? clean(el.value || '').slice(0, 50) : undefined;
+    if (isTextField && elName && (elName === clean(el.value || '') || elName === clean(el.textContent || ''))) elName = '';
+    const question = questionContext(el);
+    const norm = (s) => s.replace(/[\\s*]+/g, ' ').trim().toLowerCase();
+    const alreadySays = elName && (norm(elName).startsWith(norm(question).slice(0, 12)) || (elName.length > 8 && norm(question).includes(norm(elName))));
+    if (question && !alreadySays) elName = elName ? elName + ' (answers ' + question + ')' : 'Answer to ' + question;
     // Checked/pressed/selected/expanded state — a radio, checkbox, switch, tab or toggle keeps the
     // SAME role and name after being activated (only this attribute flips), so without capturing it
     // here describeOutcome() below has no way to see the change. It used to report every successful
@@ -433,7 +476,8 @@ export const SNAPSHOT_FN = new Function(`
       id: i,
       tag: el.tagName.toLowerCase(),
       role: choiceInput ? choiceInput.type : roleOf(el),
-      name: (elName || '').slice(0, 90),
+      name: (elName || '').slice(0, question ? 180 : 90),
+      value: fieldValue,
       datePicker: isDatePickerButton(el) || undefined,
       disabled: choiceInput ? !!choiceInput.disabled : (!!el.disabled || el.getAttribute('aria-disabled') === 'true'),
       inDialog: !!el.closest('[role="dialog"],[role="alertdialog"]'),
@@ -756,7 +800,7 @@ const COMMIT_LABEL = /^(save|submit|create|approve|publish|send|delete|remove|ar
 
 function buildTurnPrompt(item, snap, history, turnsLeft, guidance = null) {
   const elLines = snap.elements
-    .map((e) => `${e.id}: <${e.tag}${e.role ? ' role=' + e.role : ''}${e.disabled ? ' disabled' : ''}${e.inDialog ? ' in-dialog' : ''}> "${e.name}"`)
+    .map((e) => `${e.id}: <${e.tag}${e.role ? ' role=' + e.role : ''}${e.disabled ? ' disabled' : ''}${e.inDialog ? ' in-dialog' : ''}> "${e.name}"${e.value !== undefined ? (e.value ? ` value="${e.value}"` : ' (empty)') : ''}`)
     .join('\n');
   const histLines = history.length
     ? history.slice(-10).map((h, i) => `${i + 1}. ${h.action}${h.name ? ` "${h.name}"` : ''}${h.text ? ` = "${h.text}"` : ''}${h.error ? ` — FAILED: ${h.error}` : ` — ok${h.outcome ? ` → ${h.outcome}` : ''}`}`).join('\n')
@@ -900,7 +944,7 @@ If a codebase search tool call errors (e.g. "Invalid regular expression"), that 
  */
 export async function decideSingleStep({ step, plan, snapshot, doneSteps = [] }, { signal } = {}) {
   const elLines = (snapshot.elements || [])
-    .map((e) => `${e.id}: <${e.tag}${e.role ? ' role=' + e.role : ''}${e.disabled ? ' disabled' : ''}${e.inDialog ? ' in-dialog' : ''}> "${e.name}"`)
+    .map((e) => `${e.id}: <${e.tag}${e.role ? ' role=' + e.role : ''}${e.disabled ? ' disabled' : ''}${e.inDialog ? ' in-dialog' : ''}> "${e.name}"${e.value !== undefined ? (e.value ? ` value="${e.value}"` : ' (empty)') : ''}`)
     .join('\n');
   const prompt = `A person is recording a product walkthrough in the Hadrius compliance app (staging) and asked you to perform ONE step of the plan for them, on the page as it is right now. Do exactly this step — nothing before it, nothing after it.
 
@@ -1035,8 +1079,13 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
     + (item.start_route.includes('?') ? '&' : '?') + `company_id=${companyId}`;
   let tenantBreach = null; // set by the tenant fence below; every later check and error reports it
   // A re-shoot repeats a saved lesson's own actions, and some lessons have more of them than MAX_STEPS:
-  // give those one turn per action plus room for waits and a wrong turn or two.
-  const maxSteps = plan?.reshoot && Array.isArray(plan.steps) ? Math.max(MAX_STEPS, Math.ceil(plan.steps.length * 1.4) + 10) : MAX_STEPS;
+  // give those one turn per action plus room for waits and a wrong turn or two. A fresh take follows a source
+  // plan whose steps often take several actions each (a questionnaire's every question, type and toggle):
+  // "How to Create a Branch Exam Questionnaire Template" (17 plan steps) ran out of turns at 60 while still
+  // making steady progress, so give long plans ~4 turns per step, capped so a stuck run still ends.
+  const planLen = Array.isArray(plan?.steps) ? plan.steps.length : 0;
+  const maxSteps = plan?.reshoot && planLen ? Math.max(MAX_STEPS, Math.ceil(planLen * 1.4) + 10)
+    : planLen ? Math.min(120, Math.max(MAX_STEPS, planLen * 4 + 10)) : MAX_STEPS;
   const throwIfCancelled = () => { if (tenantBreach) throw new Error(tenantBreach); if (signal?.aborted) throw new Error('cancelled'); };
   const firstUse = !fs.existsSync(profileDir);
   fs.mkdirSync(profileDir, { recursive: true });
@@ -1206,6 +1255,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
     // nothing. Without this the guard alternated refuse -> keyboard retry -> refuse forever — a
     // Radix radio the model was fixated on ate 12 turns of a 45-turn run that way.
     const blockedSigs = new Set();
+    const oscillationRefused = new Set(); // controls already refused once by the back-and-forth guard
     let prevSnap = null;
     let limitWaits = 0; // 30-second waits spent on a Claude usage limit during this attempt
     let doneRefused = false; // "done" with a dialog open is refused once per attempt (openDialogDoneReason)
@@ -1235,6 +1285,22 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       }
       // A session can expire mid-attempt too, not just between retries — catch it here rather than
       // handing the decision model a login form it has no real credentials for (see ensureSignedIn).
+      // Left Hadrius for a third-party connect portal (a brokerage connection redirects to SnapTrade): that is
+      // where the person signs in to their own brokerage, so the take ends here, on that page, with nothing
+      // typed. Treating it as a lost Hadrius session parked the window for 10 minutes asking for a sign-in
+      // on the brokerage's own page ("How to Connect Brokerage Accounts").
+      const offsite = thirdPartyHost(page.url(), stagingBase);
+      if (offsite) {
+        onLog(`  ! left Hadrius for ${offsite} (third-party sign-in); ending the take on that page, nothing typed`);
+        await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+        await page.waitForTimeout(3000).catch(() => {});
+        const buf = endFrame ? await grabFrame().catch(() => null) : null;
+        // Origin and path only: the portal URL's query carries a one-time connection token.
+        let bare = page.url(); try { const o = new URL(bare); bare = o.origin + o.pathname; } catch { /* keep */ }
+        settledFrame = buf ? { buf, url: bare, title: offsite } : null;
+        finished = true;
+        break;
+      }
       if (!(await isSignedIn(page, stagingBase))) {
         if (rehearsal) { failReason = 'the Hadrius session expired during the rehearsal; sign in and run it again'; break; }
         onLog(`  ! session expired mid-run — pausing for a manual sign-in`);
@@ -1455,6 +1521,21 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       // through, but activated differently (keyboard, below) since a plain click already did nothing.
       const refusedBefore = history[history.length - 1]?.error?.startsWith('refused') && history[history.length - 1]?.sig === sig;
       let activateWithKeyboard = false;
+      // Back-and-forth guard: open X, close it with Y, open X again... Each click "works" (a dialog opens,
+      // then closes), so the consecutive-repeat guard above never fires. Seen recording "Excluding Employees
+      // from a Campaign": 30+ turns alternating a row link that opened a preview dialog and its Cancel button.
+      // The 3rd time X is asked for in an X,Y,X,Y pattern it is refused once; asked again, it is blocked.
+      const a1 = acted[acted.length - 1], a2 = acted[acted.length - 2], a3 = acted[acted.length - 3], a4 = acted[acted.length - 4];
+      const oscillating = (decision.action === 'click' || decision.action === 'hover') && a1 && a2 && a3 && a4
+        && a2.sig === sig && a4.sig === sig && a1.sig === a3.sig && a1.sig !== sig;
+      if (oscillating) {
+        const back = a1.name || 'the other control';
+        if (oscillationRefused.has(sig)) blockedSigs.add(sig);
+        oscillationRefused.add(sig);
+        history.push({ action: decision.action, name: el.name, sig, error: `refused — you have gone back and forth between "${el.name}" and "${back}" repeatedly; "${el.name}" leads somewhere you then undo, so it is not the way forward.${blockedSigs.has(sig) ? ' It is now blocked for this run.' : ''} Choose a DIFFERENT element (another control in the same row or page, a menu, a tab), "consult" the source code for the right trigger, or "fail" and say what is blocking you.` });
+        onLog(`  ! refused back-and-forth on "${el.name}" ↔ "${back}"`);
+        continue;
+      }
       if ((decision.action === 'click' || decision.action === 'hover') && blockedSigs.has(sig)) {
         history.push({ action: decision.action, name: el.name, sig, error: `refused — "${el.name}" is dead for this run: a plain click and a keyboard activation both changed nothing. It will NOT be tried again no matter how it is asked for. Choose a DIFFERENT element, or "fail" and say what is blocking you.` });
         onLog(`  ! blocked repeat on "${el.name}"`);

@@ -53,6 +53,8 @@ test('the company switcher is refused before the click: its button, and everythi
   assert.match(companySwitcherReason(open, null, '1150', 'press', 'Tab'), /list is open/);
   assert.equal(companySwitcherReason(open, null, '1150', 'press', 'Escape'), null);
   assert.equal(companySwitcherReason([{ tag: 'input', placeholder: 'Search companies…', name: '' }], { name: 'x' }, '1150') === null, false, 'known by its placeholder as well');
+  // The staff Overview page's own card filter is a plain textbox, not the switcher's popover search.
+  assert.equal(companySwitcherReason([{ id: 40, tag: 'input', role: 'textbox', name: 'Search companies', inDialog: false }], { name: 'People directory', role: 'link' }, '1150'), null, 'page-level company filter is not the switcher');
   assert.equal(companySwitcherReason(null, null, '1150'), null);
 });
 
