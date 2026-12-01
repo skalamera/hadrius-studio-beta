@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -107,6 +108,31 @@ def durable_json(file, value):
             part.unlink()
 
 
+BALANCE_RETRY_DELAYS = (1, 2, 4)   # seconds between the 4 tries of one balance read
+
+
+def patient_credits(credits, *, wait=time.sleep):
+    """A balance read that survives one slow or rate-limited answer: up to 4 tries, 1, 2 and 4 s apart.
+
+    Returns the int balance, or None when no try produced one. A Refused (no key on this Mac) is final and not retried.
+    The ElevenLabs read (tts.elevenlabs_credits_left) gives up after 5 s and turns every error into None, so without
+    this a single hiccup stopped a build halfway (seen on the first real draft build, 2026-12-01)."""
+    def read():
+        for attempt in range(len(BALANCE_RETRY_DELAYS) + 1):
+            if attempt:
+                wait(BALANCE_RETRY_DELAYS[attempt - 1])
+            try:
+                left = credits()
+            except mv.Refused:
+                raise
+            except Exception:
+                left = None
+            if type(left) is int:
+                return left
+        return None
+    return read
+
+
 def journaled_provider(provide, *, file, recording_id, build_id, credits, now=None, progress=say):
     """Persist pending -> committed/uncertain per strict provider invocation; never guess an unknown charge."""
     file = Path(file)
@@ -138,8 +164,10 @@ def journaled_provider(provide, *, file, recording_id, build_id, credits, now=No
                 raise Refused('an earlier narration charge could not be confirmed. Resolve it before building again.')
             expected = len(tp.tts_port()['normalize'](text.strip()))
             left = credits()
-            if type(left) is not int or left < expected:
-                raise Refused('the current ElevenLabs balance is unknown or too small. Nothing more was voiced.')
+            if type(left) is not int:
+                raise Refused('the ElevenLabs balance could not be read, even after retrying. Nothing more was voiced.')
+            if left < expected:
+                raise Refused(f'ElevenLabs has {left} characters left and the next line needs {expected}. Nothing more was voiced.')
             entry = {'operationId': uuid.uuid4().hex, 'status': 'pending', 'buildId': build_id,
                      'at': stamp(), 'by': 'build', 'sceneId': tag, 'voice': voice, 'model': tp.default_model(),
                      'expectedCharacters': expected, 'characters': None, 'cached': False}
@@ -340,7 +368,7 @@ def voice_filter(voice):
 # ---------- the whole build ----------
 
 def build(req, *, provide=tp.provide_take, credits=mv.elevenlabs_credits, cache=mv.CACHE, duration=audio_rebuild.ffprobe_duration,
-          filter_for=voice_filter, run=subprocess.run, support=None, card_cache=CARD_CACHE, progress=say):
+          filter_for=voice_filter, run=subprocess.run, support=None, card_cache=CARD_CACHE, progress=say, wait=time.sleep):
     voice, language = req.get('voice'), (req.get('language') or 'en').strip().lower()
     require_elevenlabs(voice)
     steps = req.get('steps') or []
@@ -370,6 +398,7 @@ def build(req, *, provide=tp.provide_take, credits=mv.elevenlabs_credits, cache=
     chosen_filter = filter_for(voice) if any((s.get('narration') or '').strip() for s in slides) else ''
     label = module_label(req.get('module'), language)
     progress('phase: Voicing narration')
+    credits = patient_credits(credits, wait=wait)
     paid = journaled_provider(provide, file=spend_file, recording_id=recording_id, build_id=build_id, credits=credits, progress=progress)
     spent = voice_slides(slides, voice, assets, rules, provide=paid, credits=credits, cache=cache, duration=duration, progress=progress,
                          max_characters=max_characters)

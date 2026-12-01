@@ -64,11 +64,11 @@ class BuildTest(unittest.TestCase):
     def no_balance_check(self):
         raise AssertionError('the balance was read for a build that costs nothing')
 
-    def build(self, steps, credits=lambda: 5000, voice=VOICE, language='en', module='Marketing', provide=None, into=None, **extra):
+    def build(self, steps, credits=lambda: 5000, voice=VOICE, language='en', module='Marketing', provide=None, into=None, wait=lambda _: None, **extra):
         req = {'dir': str(into or self.dir), 'recordingDir': str(self.rec), 'voice': voice, 'language': language, 'module': module, 'steps': steps,
                'spendFile': str(self.spend), 'recordingId': 'rec-1', 'buildId': 'd0123456789ab', **extra}
         return mb.build(req, provide=provide or self.provide, credits=credits, cache=self.cache, duration=lambda p: 2.9257, filter_for=lambda v: '',
-                        run=self.run_ffmpeg, support=self.support, card_cache=self.cards, progress=self.progress.append)
+                        run=self.run_ffmpeg, support=self.support, card_cache=self.cards, progress=self.progress.append, wait=wait)
 
     def journal(self):
         return json.loads(self.spend.read_text())['entries'] if self.spend.exists() else []
@@ -235,7 +235,7 @@ class BuildTest(unittest.TestCase):
         left = iter([5000, 5000, 3])
         with self.assertRaises(mv.Refused) as e:
             self.build([step(1, LINE), step(2, 'Save it.')], credits=lambda: next(left))
-        self.assertIn('unknown or too small', str(e.exception))
+        self.assertIn('ElevenLabs has 3 characters left and the next line needs', str(e.exception))
         self.assertEqual(([c['tag'] for c in self.calls], [e['status'] for e in self.journal()]), (['s01'], ['committed']))
 
     def test_the_character_cap_is_checked_and_never_raised(self):
@@ -271,6 +271,58 @@ class BuildTest(unittest.TestCase):
             code = mb.main()
         self.assertEqual(code, 2)
         self.assertFalse(json.loads(out.getvalue().strip())['ok'])
+
+
+class PatientBalanceTest(unittest.TestCase):
+    """One slow or rate-limited balance answer must not stop a build: the read is retried, then refused plainly."""
+
+    def test_a_balance_read_that_fails_once_is_retried(self):
+        answers, waits = iter([None, 4200]), []
+        read = mb.patient_credits(lambda: next(answers), wait=waits.append)
+        self.assertEqual(read(), 4200)
+        self.assertEqual(waits, [1])
+
+    def test_an_exception_counts_as_a_failed_read(self):
+        def flaky(state={'n': 0}):
+            state['n'] += 1
+            if state['n'] == 1:
+                raise OSError('timed out')
+            return 900
+        self.assertEqual(mb.patient_credits(flaky, wait=lambda _: None)(), 900)
+
+    def test_a_balance_that_never_reads_is_unknown_after_four_tries(self):
+        calls, waits = [], []
+        read = mb.patient_credits(lambda: calls.append(1), wait=waits.append)
+        self.assertIsNone(read())
+        self.assertEqual((len(calls), waits), (4, [1, 2, 4]))
+
+    def test_a_no_key_refusal_is_not_retried(self):
+        calls = []
+        def no_key():
+            calls.append(1)
+            raise mv.Refused('there is no ELEVENLABS_API_KEY in .env on this machine')
+        with self.assertRaises(mv.Refused):
+            mb.patient_credits(no_key, wait=lambda _: None)()
+        self.assertEqual(len(calls), 1)
+
+    def test_an_unreadable_balance_mid_build_says_so_and_names_no_shortage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            provide = mb.journaled_provider(lambda *a, **kw: None, file=Path(tmp) / 'spend.json', recording_id='rec-1',
+                                            build_id='d0123456789ab', credits=lambda: None, progress=lambda _: None)
+            with self.assertRaises(mb.Refused) as e:
+                provide(LINE, VOICE, Path(tmp), tag='s01')
+            self.assertIn('ElevenLabs balance could not be read', str(e.exception))
+            self.assertNotIn('too small', str(e.exception))
+
+    def test_build_retries_the_balance_between_lines(self):
+        t = BuildTest('test_a_balance_that_drops_between_lines_stops_before_the_next_line')
+        t.setUp()
+        t.capture(1); t.capture(2)
+        left = iter([5000, 5000, None, 5000])   # the read before s02 fails once, then answers
+        t.build([step(1, LINE), step(2, 'Save it.')], credits=lambda: next(left), wait=lambda _: None)
+        self.assertEqual([c['tag'] for c in t.calls], ['s01', 's02'])
+        self.assertEqual([e['status'] for e in t.journal()], ['committed', 'committed'])
+        t.doCleanups()
 
 
 class JournalBoundaryTest(unittest.TestCase):
