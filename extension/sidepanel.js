@@ -2280,6 +2280,24 @@ async function stopAndNarrate() {
   await send({type:'PANEL_STOP'});
   await loadState();
   if (!state.steps.length) return;
+  // Studio v2 (KBS_STUDIO_V2=1, extension/draft.js): a settings card, then a Motion draft built by the bridge (narration
+  // included, no classic preview render). The flag is awaited first so Stop never races into the classic path; an
+  // unknown flag (bridge unreachable) is not "off". "Use the classic editor instead" falls through, unchanged.
+  if (window.motionDraft) {
+    const v2 = await window.motionDraft.ready();
+    if (v2 === null) {
+      $('#narrationStatus').hidden = false;
+      $('#narrationStatus').textContent = 'The video builder could not be checked. Your recording is saved. Try again when the bridge is available.';
+      return;
+    }
+    if (v2 && await window.motionDraft.offer()) return;
+  }
+  return classicNarrate();
+}
+
+// Today's Stop path: Claude drafts the narration, then a local preview render starts.
+async function classicNarrate() {
+  if (!state.steps.length) return;
   $('#narrationStatus').hidden = false;
   $('#narrationStatus').textContent = 'Drafting narration…';
   const payload = state.steps.map((s) => ({index:s.index,action:s.action,key:s.key,route:s.route,target:s.target ? {role:s.target.role,name:s.target.name,label:s.target.label,text:s.target.text,placeholder:s.target.placeholder}:null}));

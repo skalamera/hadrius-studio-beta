@@ -10,6 +10,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="sidepanel.css">
   <link rel="stylesheet" href="create.css">
+  <link rel="stylesheet" href="draft.css">
 </head>
 <body>
   <header>
@@ -86,6 +87,41 @@
       </div>
     </section>
     <div id="narrationStatus" class="notice" hidden></div>
+    <!-- Studio v2 (KBS_STUDIO_V2=1): settings card and build progress for a Motion draft (draft.js / draft.css, bridge /motion/drafts). Hidden unless the bridge has the flag on. -->
+    <section id="mdCard" class="md-card" hidden>
+      <h2 class="md-title">Make this recording a video</h2>
+      <p class="muted">Claude writes the narration, then ElevenLabs voices each line. You review every slide before anything is saved.</p>
+      <div class="md-grid">
+        <label for="mdLanguage">Language</label>
+        <select id="mdLanguage"><option value="en">English</option><option value="es">Spanish</option></select>
+        <label for="mdVoice">Voice</label>
+        <select id="mdVoice"></select>
+        <label for="mdOutput">Output</label>
+        <select id="mdOutput"><option value="video">Video only</option><option value="video+article">Video and Pylon article</option></select>
+        <label for="mdModule">Module</label>
+        <select id="mdModule"></select>
+      </div>
+      <p id="mdHint" class="muted"></p>
+      <p id="mdError" class="md-error" hidden></p>
+      <div class="md-actions">
+        <button id="mdBuild" class="primary" type="button" disabled>Build video</button>
+        <button id="mdClassic" class="secondary" type="button">Use the classic editor instead</button>
+      </div>
+    </section>
+    <section id="mdProgress" class="md-card" hidden>
+      <h2 class="md-title" id="mdPhase">The build is starting.</h2>
+      <div class="md-bar"><i id="mdBarFill"></i></div>
+      <p id="mdDetail" class="muted"></p>
+      <div class="md-actions"><button id="mdCancel" class="secondary" type="button">Cancel</button></div>
+    </section>
+    <section id="mdDone" class="md-card" hidden>
+      <h2 class="md-title">Your draft is ready to review.</h2>
+      <p id="mdDoneDetail" class="muted"></p>
+      <div class="md-actions">
+        <a id="mdOpen" class="action-link" target="_blank" rel="noopener">Open the preview</a>
+        <button id="mdAgain" class="secondary" type="button">Build it again</button>
+      </div>
+    </section>
     <section id="videoPreview" class="video-preview" hidden>
       <div class="video-preview-head">
         <span class="video-preview-title">Rendered video</span>
@@ -670,5 +706,6 @@
   <script src="html2canvas.min.js"></script>
   <script src="sidepanel.js"></script>
   <script src="create.js"></script>
+  <script src="draft.js"></script>
 </body>
 </html>

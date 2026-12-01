@@ -1,0 +1,13 @@
+/* Studio v2 (KBS_STUDIO_V2=1): settings card and build progress for a Motion draft (draft.js). Uses sidepanel.css variables. */
+.md-card{background:#fff;border:1px solid var(--purple-border);border-left:4px solid var(--purple);border-radius:12px;padding:12px 14px;margin-bottom:10px;display:flex;flex-direction:column;gap:8px}
+.md-title{font-size:14px;margin:0;line-height:1.35}
+.md-card p{margin:0;line-height:1.45}
+.md-grid{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 10px;align-items:center}
+.md-grid label{font-size:11px;font-weight:600;color:var(--muted)}
+.md-grid select{font:inherit;font-size:12px;width:100%;min-width:0;border:1px solid #cad6d1;border-radius:8px;padding:7px 8px;background:#fff;color:var(--ink)}
+.md-grid select:disabled{background:var(--soft);color:var(--muted)}
+.md-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.md-actions button{white-space:normal;text-align:left}
+.md-error{color:var(--red);font-size:12px;font-weight:600}
+.md-bar{height:6px;border-radius:999px;background:var(--soft);overflow:hidden}
+.md-bar i{display:block;height:100%;width:0;background:var(--purple);border-radius:999px;transition:width .3s ease}
