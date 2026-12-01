@@ -19,6 +19,7 @@ import { googleDriveAuthorizedFetch, googleDriveConfigured, googleDriveUploadVid
 import { getAcademyLessons, recordAcademyVideoLink } from './academy-lessons.mjs';
 import { createDeckStudio } from './deck-studio.mjs';
 import { createMotionStudio, freshElevenLabsCredits } from './motion-studio.mjs';
+import { createMotionReview } from './motion-review.mjs';
 import { createJobsClient, serviceUrlFrom } from './drift/jobs.mjs';
 import { createSlackClient, submitDriftJob as submitDriftJobCore } from './drift/slack.mjs';
 import { executeJob as executeDriftJob, pollOnce as pollDriftJobsOnce, rollbackJob as rollbackDriftJob, localJobState as driftLocalJobState } from './drift/executor.mjs';
@@ -2252,6 +2253,13 @@ const motionStudio = createMotionStudio({
     resolveModule: async (name, script) => { try { return (await resolveScriptModule(name, script)).module || ''; } catch { return ''; } },
   },
 });
+// M3 review (tools/motion-review.mjs): the one writer of a version 2 project's spec + script + history + costs, over the
+// same studio gate (main plan §10.2). Mounted before motionStudio.handle; anything it does not own falls through to M1.
+// Save is local only: a draft name already used by a local script (scripts/<name>.script.json) is refused, never overwritten.
+const motionReview = createMotionReview({
+  studio: motionStudio, REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1',
+  nameExists: (name) => fs.existsSync(path.join(REPO_ROOT, 'scripts', `${name}.script.json`)),
+});
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -2261,7 +2269,10 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   loadDotEnv();
   if (u.pathname === '/decks' || u.pathname.startsWith('/decks/')) return deckStudio.handle(req, res, u);
-  if (u.pathname === '/motion' || u.pathname.startsWith('/motion/')) return motionStudio.handle(req, res, u);
+  if (u.pathname === '/motion' || u.pathname.startsWith('/motion/')) {
+    if (await motionReview.handle(req, res, u)) return undefined;
+    return motionStudio.handle(req, res, u);
+  }
 
   // ---- Drift jobs (Updates modal in the panel). GET /drift/jobs?status=&kind= proxies the shared
   // service; POST /drift/jobs/:id/decision {decision, note, expectedVersion} decides as WHOAMI (CAS).

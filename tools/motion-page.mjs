@@ -23,11 +23,14 @@ export const changedShare = (a, b, exec = run) => (a === b ? Promise.resolve(0) 
 }));
 
 // One scene at a time: a first load would otherwise start two ffmpeg processes per scene at once.
-export async function buildPageSpec(spec, { abs, imageUrl, exec = run }) {
+// audioUrl(scene) / musicUrl: where a live preview fetches each take and the music bed, so the player can play
+// them in sync. Only the bridge preview passes them; the render CLI does not, so its page (and video) stay silent.
+export async function buildPageSpec(spec, { abs, imageUrl, audioUrl, musicUrl, exec = run }) {
   const fromNarration = (spec.captions || 'narration') === 'narration', scenes = [];
+  const withAudio = (s, out) => { const url = audioUrl && s.audio ? audioUrl(s) : null; return url ? { ...out, audioUrl: url } : out; };
   for (const [k, s] of spec.scenes.entries()) {
-    if (s.type !== 'step') { scenes.push(s); continue; }
-    const prev = spec.scenes[k - 1], out = { ...s, image: imageUrl(s) };
+    if (s.type !== 'step') { scenes.push(withAudio(s, s)); continue; }
+    const prev = spec.scenes[k - 1], out = withAudio(s, { ...s, image: imageUrl(s) });
     if (prev?.type === 'step') out.change = await changedShare(abs(prev.image), abs(s.image), exec);
     if (fromNarration && s.audio && (s.narration || '').trim()) {
       out.cues = captionCues(s.narration, s.audioDur, await pausesIn(abs(s.audio), s.audioDur, exec));
@@ -35,7 +38,7 @@ export async function buildPageSpec(spec, { abs, imageUrl, exec = run }) {
     }
     scenes.push(out);
   }
-  return { ...spec, scenes };
+  return musicUrl && spec.music ? { ...spec, scenes, musicUrl } : { ...spec, scenes };
 }
 
 export const playerHtml = (template, pageSpec, assetsBase) => template.replaceAll('__ASSETS__', assetsBase).replace('/*__SPEC__*/null', () => JSON.stringify(pageSpec).replace(/</g, '\\u003c'));

@@ -32,9 +32,9 @@ class RevoiceTest(unittest.TestCase):
         dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(b'ID3 new take')
         return {'path': str(dest), 'cached': False, 'characters': len(text)}
 
-    def run_it(self, lines, reference=(), voice=VOICE, credits=lambda: 1000, provide=None, dry=False, max_characters=None):
+    def run_it(self, lines, reference=(), voice=VOICE, credits=lambda: 1000, provide=None, dry=False, max_characters=None, require_balance=False):
         return mv.revoice({'voice': voice, 'dir': str(self.dir), 'lines': lines, 'reference': list(reference),
-                           'dry': dry, 'maxCharacters': max_characters},
+                           'dry': dry, 'maxCharacters': max_characters, 'requireBalance': require_balance},
                           provide=provide or self.provide, credits=credits, cache=self.cache)
 
     def no_balance_check(self):
@@ -117,6 +117,21 @@ class RevoiceTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.run_it([{'id': 's03', 'text': LINE}], max_characters=len(LINE))
         self.assertEqual([c['tag'] for c in self.calls], ['s03'])
+
+    def test_unknown_balance_cannot_spend_in_review(self):
+        for dry in (True, False):
+            with self.assertRaises(mv.Refused) as e:
+                self.run_it([{'id': 's03', 'text': LINE}], credits=lambda: None, require_balance=True, dry=dry)
+            self.assertIn('balance could not be checked', str(e.exception))
+        self.assertEqual(self.calls, [])
+
+    def test_a_one_slide_video_still_proves_its_own_old_take(self):
+        # The edited line's own old take (made from its old audioText in another voice) is the only reference.
+        ref = [{'id': 's01', 'text': 'Old words.', 'audio': f'out/_motion/x/assets/takes/s01-{name("Old words.", OTHER_ID)}'}]
+        with self.assertRaises(mv.Refused) as e:
+            self.run_it([{'id': 's01', 'text': LINE}], ref, credits=self.no_balance_check, require_balance=True)
+        self.assertIn('were not made with that voice', str(e.exception))
+        self.assertEqual(self.calls, [])
 
 if __name__ == '__main__':
     unittest.main()

@@ -76,6 +76,9 @@ def revoice(req, *, provide=tp.provide_take, credits=elevenlabs_credits, cache=C
     left = None
     if need:
         left = credits()
+        # The review's one-line voicing (tools/motion-review.mjs) never spends against a balance it could not read.
+        if req.get('requireBalance') and type(left) is not int:
+            raise Refused('the ElevenLabs balance could not be checked. Nothing was voiced.')
         if left is not None and left < need:
             raise Refused(f'ElevenLabs has {left} characters left and the edited narration needs {need}. Nothing was voiced.')
 

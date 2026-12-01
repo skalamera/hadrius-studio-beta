@@ -1,0 +1,657 @@
+// M3 review routes over HTTP: createMotionStudio + createMotionReview mounted the way the bridge mounts them.
+// Fakes only: no ElevenLabs, no Claude, no renderer, no ffprobe, no network.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import { createMotionStudio } from '../tools/motion-studio.mjs';
+import { createMotionReview } from '../tools/motion-review.mjs';
+import { specVersion } from '../tools/motion-spec.mjs';
+
+const REAL = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const VOICE = 'el:abcdefghijklmnopqrst';
+const DRAFT = 'd0123456789ab';
+const hex = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 32);
+const takeName = (text) => `el-${hex(text)}.mp3`;
+let opN = 0;
+const op = () => `00000000-0000-4000-8000-${String(++opN).padStart(12, '0')}`;
+const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+
+function writeDraft(root, id = DRAFT) {
+  const dir = path.join(root, 'out/_motion/_drafts', id), rel = (p) => `out/_motion/_drafts/${id}/${p}`;
+  const w = (p, data) => { fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true }); fs.writeFileSync(path.join(dir, p), data); };
+  for (const s of ['s01', 's02']) w(`assets/slides/${s}.png`, `fitted ${s}`);
+  w('assets/captures/step_a.png', 'raw a'); w('assets/captures/step_b.png', 'raw b');
+  w(`assets/takes/s01-${takeName('One.')}`, 'ID3 one'); w(`assets/takes/s02-${takeName('Two.')}`, 'ID3 two');
+  w('assets/cards/logo_card.mp4', 'logo');
+  const step = (id, n, text, extra = {}) => ({ id, type: 'step', source: 'capture', stepId: `step_${n}.png`, action: 'click', image: rel(`assets/slides/${id}.png`), narration: text, caption: text,
+    audio: rel(`assets/takes/${id}-${takeName(text)}`), audioText: text, audioDur: 1, dur: 4, target: null, overlays: [], ...extra });
+  const spec = { version: 2, engine: 'motion', name: 'Demo', language: 'en', output: 'video', module: 'Branches', voice: VOICE, captions: 'narration', music: null,
+    bumpers: { pre: [rel('assets/cards/logo_card.mp4')], post: [] },
+    scenes: [{ id: 'title', type: 'title', title: 'Demo', kicker: 'Branches', dur: 3.4 }, step('s01', 'a', 'One.'), step('s02', 'b', 'Two.')] };
+  w('spec.json', JSON.stringify(spec, null, 1));
+  w('script.json', JSON.stringify({ name: 'Demo', title: 'Demo', recording: { id: 'rec' }, steps: [
+    { index: 0, action: 'navigate', captureId: 'a', media: { pre: 'step_a.png' }, narration: 'One.', capture: true, motionSceneId: 's01', motionCapture: 'assets/captures/step_a.png' },
+    { index: 1, action: 'wait', capture: false, value: 1 },
+    { index: 2, action: 'click', captureId: 'b', media: { pre: 'step_b.png' }, narration: 'Two.', capture: true, motionSceneId: 's02', motionCapture: 'assets/captures/step_b.png' }] }, null, 1));
+  w('costs.json', JSON.stringify({ version: 1, provider: 'elevenlabs', characters: 10, entries: [{ operationId: 'build-1', at: 'x', by: 'build', sceneId: 's01', voice: VOICE, model: 'm', characters: 10, cached: false }] }));
+  return dir;
+}
+
+// A fake renderer/motion_line.py: dry counts, wet writes a take + journal receipt (or fails as `mode` says).
+function fakeVoice(state) {
+  return async (req) => {
+    state.calls.push(structuredClone(req));
+    if (state.refuse) return { ok: false, error: state.refuse };
+    const need = req.line.text.length;
+    if (req.dry) return { ok: true, voice: req.voice, model: 'm', dry: true, need, cached: [], creditsLeft: 1000 };
+    const jfile = req.journal, j = fs.existsSync(jfile) ? JSON.parse(fs.readFileSync(jfile, 'utf8')) : { version: 1, recordingId: 'motion-review', entries: [] };
+    const entry = { operationId: crypto.randomUUID(), buildId: req.operationId, status: 'pending', voice: req.voice, model: 'm', characters: null, sceneId: req.line.id };
+    j.entries.push(entry);
+    if (state.mode === 'uncertain') { entry.status = 'uncertain'; fs.writeFileSync(jfile, JSON.stringify(j)); return { ok: false, error: 'tts timed out' }; }
+    if (state.mode === 'evidence') {
+      fs.writeFileSync(jfile, JSON.stringify(j));
+      fs.mkdirSync(path.join(req.dir, 'takes'), { recursive: true });
+      fs.writeFileSync(path.join(req.dir, 'takes', `${req.line.id}.take.json`), JSON.stringify({ text: req.line.text, voice: req.voice, model: 'm', characters: need, cached: false }));
+      return { ok: false, error: 'killed' };
+    }
+    Object.assign(entry, { status: 'committed', characters: need });
+    fs.writeFileSync(jfile, JSON.stringify(j));
+    const file = path.join(req.dir, 'takes', `${req.line.id}-${takeName(req.line.text)}`);
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `ID3 ${req.line.text}`);
+    if (state.mode === 'outside') return { ok: true, voice: req.voice, model: 'm', take: { id: req.line.id, path: path.join(state.root, 'evil.mp3'), cached: false, characters: need } };
+    return { ok: true, voice: req.voice, model: 'm', creditsBefore: 1000, take: { id: req.line.id, path: file, cached: false, characters: need } };
+  };
+}
+
+async function app(t, over = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'review-routes-'));
+  const dir = writeDraft(root);
+  fs.mkdirSync(path.join(root, 'renderer/motion'), { recursive: true });
+  fs.copyFileSync(path.join(REAL, 'renderer/motion/player.html'), path.join(root, 'renderer/motion/player.html'));
+  const state = { calls: [], renders: [], mode: 'ok', refuse: null, hold: false, root, renderFails: false, durationFails: false };
+  // Fake render child: writes the MP4 and render.json for the spec it was given, then closes (unless held).
+  const spawnRender = (specFile) => {
+    const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+    const finish = () => {
+      if (state.renderFails) { child.stderr.emit('data', 'Motion render failed: boom\n'); return child.emit('close', 1); }
+      const d = path.dirname(specFile), text = fs.readFileSync(specFile, 'utf8'), spec = JSON.parse(text);
+      fs.writeFileSync(path.join(d, `${spec.name}.motion.mp4`), `mp4 of ${specVersion(text)}`);
+      fs.writeFileSync(path.join(d, 'render.json'), JSON.stringify({ specVersion: specVersion(text), duration: 9 }));
+      fs.writeFileSync(path.join(d, 'preview.html'), `file://${d}`);
+      child.emit('close', 0);
+    };
+    child.kill = () => child.emit('close', null);
+    child.finish = finish;
+    state.renders.push(child);
+    if (!state.hold) setImmediate(finish);
+    return child;
+  };
+  const studio = createMotionStudio({ REPO_ROOT: root, enabled: over.enabled || (() => true), exec: async () => '', spawnRender, classicRenderRunning: over.classic || (() => false),
+    voiceCheck: async () => { throw new Error('M1 voice check must not be used for v2'); } });
+  const verified = [];
+  const review = createMotionReview({ studio, REPO_ROOT: root, enabled: over.enabled || (() => true), voiceLine: fakeVoice(state),
+    duration: async () => { if (state.durationFails) throw new Error('no duration'); return 2.5; },
+    verifyRender: async (f) => { verified.push(f); return { ok: true, duration: 9 }; },
+    imageSize: () => ({ width: 1600, height: 900 }), nameExists: over.nameExists || (() => false) });
+  const server = http.createServer(async (req, res) => { const u = new URL(req.url, 'http://x'); if (await review.handle(req, res, u)) return; studio.handle(req, res, u); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => { await new Promise((r) => server.close(r)); fs.rmSync(root, { recursive: true, force: true }); });
+  const call = async (method, suffix = '', body, id = DRAFT) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/motion/${id}${suffix}`, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, body: await res.json() };
+  };
+  const get = async (id = DRAFT) => (await call('GET', '', undefined, id)).body;
+  const tokens = async (id = DRAFT) => { const g = await get(id); return { revision: g.revision, version: g.version, operationId: op() }; };
+  const edit = async (fn, id = DRAFT) => { const g = await get(id); const spec = structuredClone(g.spec); fn(spec); return call('POST', '/spec', { revision: g.revision, version: g.version, operationId: op(), spec }, id); };
+  const waitSave = async (id) => { for (let i = 0; i < 200; i++) { const g = await get(id); if (g.redirect || (g.save && ['done', 'failed'].includes(g.save.status) && !g.review?.busy)) return g; await new Promise((r) => setTimeout(r, 5)); } throw new Error('save never settled'); };
+  return { root, dir, state, studio, review, call, get, tokens, edit, waitSave, verified };
+}
+const onDisk = (dir) => ({ spec: fs.readFileSync(path.join(dir, 'spec.json'), 'utf8'), script: fs.readFileSync(path.join(dir, 'script.json'), 'utf8'),
+  history: fs.existsSync(path.join(dir, 'history')) ? fs.readdirSync(path.join(dir, 'history')).sort() : [], costs: fs.readFileSync(path.join(dir, 'costs.json'), 'utf8') });
+
+// ---------------------------------------------------------------- GET and spec edits
+
+test('GET adds script, costs, revision, history and review state to the M1 shape', async (t) => {
+  const a = await app(t), g = await a.get();
+  assert.equal(g.ok, true); assert.equal(g.video.kind, 'draft'); assert.equal(g.revision, 0); assert.equal(typeof g.version, 'string');
+  assert.equal(g.script.steps.length, 3); assert.equal(g.costs.characters, 10);
+  assert.deepEqual(g.history, { canUndo: false, count: 0 });
+  assert.deepEqual(g.review, { busy: null, error: null, pending: [], uncertain: [], drawn: [] });
+  assert.equal(g.save, null);
+});
+
+test('spec edit saves the paired script, history and a new revision; stale tokens and forged fields change nothing', async (t) => {
+  const a = await app(t);
+  const r = await a.edit((s) => { s.scenes[1].narration = 'One, edited.'; s.scenes[1].image = '/etc/passwd'; s.voice = 'el:ZZZZZZZZZZZZZZZZZZZZ'; s.scenes[2].audio = 'x.mp3'; });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.revision, 1); assert.equal(r.body.history.count, 1);
+  assert.equal(r.body.spec.scenes[1].narration, 'One, edited.');
+  assert.match(r.body.spec.scenes[1].image, /assets\/slides\/s01\.png$/); assert.equal(r.body.spec.voice, VOICE); assert.match(r.body.spec.scenes[2].audio, /s02-el-/);
+  assert.equal(r.body.script.steps[0].narration, 'One, edited.');
+  assert.deepEqual(r.body.review.pending, ['s01']);
+  const before = onDisk(a.dir);
+  const g = r.body, spec = structuredClone(g.spec);
+  const refused = [
+    ['stale version', { revision: g.revision, version: 'old', spec }],
+    ['stale revision', { revision: 0, version: g.version, spec }],
+    ['duplicate', { revision: g.revision, version: g.version, spec: { ...spec, scenes: [...spec.scenes, spec.scenes[1]] } }],
+    ['added', { revision: g.revision, version: g.version, spec: { ...spec, scenes: [...spec.scenes, { ...spec.scenes[1], id: 's99' }] } }],
+    ['title moved', { revision: g.revision, version: g.version, spec: { ...spec, scenes: [spec.scenes[1], spec.scenes[0], spec.scenes[2]] } }],
+    ['title only', { revision: g.revision, version: g.version, spec: { ...spec, scenes: [spec.scenes[0]] } }],
+    ['box outside', { revision: g.revision, version: g.version, spec: { ...spec, scenes: spec.scenes.map((s) => (s.id === 's02' ? { ...s, target: { x: 1500, y: 10, width: 200, height: 50 } } : s)) } }],
+    ['bad length', { revision: g.revision, version: g.version, spec: { ...spec, scenes: spec.scenes.map((s) => (s.id === 's02' ? { ...s, dur: 500 } : s)) } }],
+  ];
+  for (const [label, body] of refused) {
+    const res = await a.call('POST', '/spec', { ...body, operationId: op() });
+    assert.ok(res.status === 409 || res.status === 400, `${label}: ${res.status}`);
+    assert.equal(res.body.ok, false); assert.ok(res.body.code, label); assert.match(res.body.error, /\.$/, `${label}: a full sentence`);
+    assert.deepEqual(onDisk(a.dir), before, `${label} left the project unchanged`);
+  }
+  assert.equal((await a.call('POST', '/spec', { revision: g.revision, version: 'old', spec, operationId: op() })).body.code, 'conflict');
+  assert.equal((await a.call('POST', '/spec', { revision: g.revision, version: g.version, spec })).status, 400, 'no operation id');
+});
+
+test('an unchanged out-of-range value does not block an unrelated edit; a replay is idempotent', async (t) => {
+  const a = await app(t);
+  const p = JSON.parse(fs.readFileSync(path.join(a.dir, 'spec.json'))); p.scenes[2].dur = 400; fs.writeFileSync(path.join(a.dir, 'spec.json'), JSON.stringify(p, null, 1));
+  const g = await a.get(), spec = structuredClone(g.spec); spec.scenes[1].caption = 'New caption';
+  const body = { revision: g.revision, version: g.version, operationId: op(), spec };
+  const r = await a.call('POST', '/spec', body);
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.spec.scenes[2].dur, 400);
+  const again = await a.call('POST', '/spec', body);
+  assert.equal(again.status, 200); assert.equal(again.body.replayed, true); assert.equal(again.body.revision, 1);
+  const other = await a.call('POST', '/spec', { ...body, spec: { ...spec, captions: 'caption' } });
+  assert.equal(other.status, 409); assert.equal(other.body.code, 'operation_mismatch');
+});
+
+test('remove and reorder keep the script in step, replay actions travelling with their capture', async (t) => {
+  const a = await app(t);
+  let r = await a.edit((s) => { s.scenes = [s.scenes[0], s.scenes[2], s.scenes[1]]; });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.script.steps.map((s) => s.action), ['wait', 'click', 'navigate']);
+  assert.deepEqual(r.body.script.steps.map((s) => s.index), [0, 1, 2]);
+  r = await a.edit((s) => { s.scenes = s.scenes.filter((x) => x.id !== 's01'); });
+  assert.deepEqual(r.body.script.steps.map((s) => s.motionSceneId ?? null), [null, 's02']);
+  assert.equal((await a.edit((s) => { s.scenes = s.scenes.filter((x) => x.type === 'title'); })).status, 400, 'the last slide stays');
+});
+
+// ---------------------------------------------------------------- one-line voicing
+
+test('line refusal preserves saved text and spends nothing', async (t) => {
+  const a = await app(t);
+  await a.edit((s) => { s.scenes[1].narration = 'New.'; });
+  a.state.refuse = 'ElevenLabs has no characters left. Nothing was voiced.';
+  const r = await a.call('POST', '/voice/s01', await a.tokens());
+  assert.equal(r.status, 409); assert.equal(r.body.code, 'voice_refused'); assert.match(r.body.error, /saved, but it was not voiced/);
+  const after = await a.get();
+  assert.equal(after.spec.scenes[1].narration, 'New.'); assert.match(after.spec.scenes[1].audio, /s01-el-/); assert.equal(after.costs.characters, 10);
+  assert.deepEqual(after.review.pending, ['s01']); assert.match(after.review.error, /not voiced/);
+  assert.equal(a.state.calls.length, 1); assert.equal(a.state.calls[0].dry, true);
+});
+
+test('a line is voiced in the project voice, capped at the dry count, journaled and charged once', async (t) => {
+  const a = await app(t);
+  await a.edit((s) => { s.scenes[1].narration = 'One, better.'; s.scenes[1].voice = 'el:YYYYYYYYYYYYYYYYYYYY'; });
+  const body = await a.tokens();
+  const r = await a.call('POST', '/voice/s01', { ...body, voice: 'el:XXXXXXXXXXXXXXXXXXXX', text: 'ignored', dir: '/tmp' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.voiced, true); assert.equal(r.body.characters, 'One, better.'.length);
+  const [dry, wet] = a.state.calls;
+  assert.equal(dry.dry, true); assert.equal(wet.dry, false); assert.equal(wet.maxCharacters, dry.line.text.length);
+  assert.equal(wet.voice, VOICE); assert.equal(wet.line.text, 'One, better.'); assert.equal(wet.operationId, body.operationId);
+  assert.equal(wet.dir, path.join(a.dir, 'assets')); assert.equal(wet.journal, path.join(a.dir, 'voice-journal.json'));
+  assert.deepEqual(wet.reference.map((x) => [x.id, x.text]), [['s01', 'One.'], ['s02', 'Two.']], 'every old take, the edited one included, proves the voice');
+  const s01 = r.body.spec.scenes[1];
+  assert.equal(s01.audioText, 'One, better.'); assert.match(s01.audio, /assets\/takes\/s01-el-/); assert.equal(s01.audioDur, 2.5);
+  assert.equal(r.body.revision, 2); assert.equal(r.body.history.count, 1, 'voicing adds no undo step');
+  assert.deepEqual(r.body.review.pending, []);
+  const entry = r.body.costs.entries.find((e) => e.operationId === body.operationId);
+  assert.deepEqual([entry.by, entry.sceneId, entry.voice, entry.characters], ['line', 's01', VOICE, 'One, better.'.length]);
+  assert.equal(r.body.costs.characters, 10 + 'One, better.'.length);
+  const replay = await a.call('POST', '/voice/s01', { ...body, voice: 'el:XXXXXXXXXXXXXXXXXXXX', text: 'ignored', dir: '/tmp' });
+  assert.equal(replay.status, 200); assert.equal(replay.body.replayed, true); assert.equal(a.state.calls.length, 2, 'a replay pays nothing');
+  assert.equal(replay.body.costs.characters, r.body.costs.characters);
+  const matching = await a.call('POST', '/voice/s01', await a.tokens());
+  assert.equal(matching.body.voiced, false); assert.equal(a.state.calls.length, 2);
+});
+
+test('an emptied line drops its take for free; a missing scene is 404', async (t) => {
+  const a = await app(t);
+  await a.edit((s) => { s.scenes[2].narration = ''; });
+  const r = await a.call('POST', '/voice/s02', await a.tokens());
+  assert.equal(r.status, 200); assert.equal(r.body.voiced, false); assert.equal(r.body.spec.scenes[2].audio, null);
+  assert.equal(r.body.spec.scenes[2].dur, 4 - 1, 'the scene shrinks by the dropped take');
+  assert.equal(a.state.calls.length, 0);
+  assert.equal((await a.call('POST', '/voice/s77', await a.tokens())).status, 404);
+  assert.equal((await a.call('POST', '/voice/title', await a.tokens())).status, 400);
+});
+
+test('an uncertain charge is kept, shown, and blocks every further paid line and Save', async (t) => {
+  const a = await app(t);
+  await a.edit((s) => { s.scenes[1].narration = 'One again.'; });
+  a.state.mode = 'uncertain';
+  const r = await a.call('POST', '/voice/s01', await a.tokens());
+  assert.equal(r.status, 502); assert.equal(r.body.code, 'voice_uncertain');
+  const g = await a.get();
+  assert.equal(g.review.uncertain.length, 1); assert.equal(g.review.uncertain[0].sceneId, 's01'); assert.equal(g.costs.characters, 10, 'an unknown charge is not invented');
+  a.state.mode = 'ok';
+  const calls = a.state.calls.length;
+  const again = await a.call('POST', '/voice/s01', await a.tokens());
+  assert.equal(again.status, 409); assert.equal(again.body.code, 'voice_uncertain'); assert.equal(a.state.calls.length, calls, 'no blind paid retry');
+  const save = await a.call('POST', '/save', await a.tokens());
+  assert.equal(save.status, 409);
+});
+
+test('a provider receipt written by the attempt proves the charge after a failed attach', async (t) => {
+  const a = await app(t);
+  await a.edit((s) => { s.scenes[1].narration = 'Proven line.'; });
+  a.state.mode = 'evidence';
+  const r = await a.call('POST', '/voice/s01', await a.tokens());
+  assert.equal(r.status, 502); assert.equal(r.body.code, 'voice_failed');
+  const g = await a.get();
+  assert.equal(g.costs.characters, 10 + 'Proven line.'.length); assert.deepEqual(g.review.uncertain, []);
+  assert.deepEqual(g.review.pending, ['s01'], 'the old take is not played under new words');
+  const j = JSON.parse(fs.readFileSync(path.join(a.dir, 'voice-journal.json')));
+  assert.deepEqual(j.entries.map((e) => [e.status, e.reconciled]), [['committed', 'take-receipt']]);
+});
+
+test('a charge that cannot be attached still counts once; a take outside the project is never adopted', async (t) => {
+  const a = await app(t);
+  await a.edit((s) => { s.scenes[1].narration = 'Charged line.'; });
+  a.state.durationFails = true;
+  const r = await a.call('POST', '/voice/s01', await a.tokens());
+  assert.equal(r.status, 502); assert.equal(r.body.code, 'voice_failed'); assert.match(r.body.error, /Voiced, but could not attach the take/);
+  let g = await a.get();
+  assert.equal(g.costs.characters, 10 + 'Charged line.'.length); assert.deepEqual(g.review.pending, ['s01']);
+  a.state.durationFails = false; a.state.mode = 'outside';
+  await a.edit((s) => { s.scenes[1].narration = 'Outside line.'; });
+  const o = await a.call('POST', '/voice/s01', await a.tokens());
+  assert.equal(o.status, 502);
+  g = await a.get();
+  assert.doesNotMatch(g.spec.scenes[1].audio, /evil/); assert.equal(g.costs.characters, 10 + 'Charged line.'.length + 'Outside line.'.length);
+});
+
+test('a paid line interrupted by a restart is reconciled from the journal, never retried blindly', async (t) => {
+  const a = await app(t);
+  await a.edit((s) => { s.scenes[1].narration = 'Interrupted.'; });
+  const meta = JSON.parse(fs.readFileSync(path.join(a.dir, 'review.json')));
+  const committedOp = op(), pendingOp = op();
+  meta.operations[committedOp] = { kind: 'line', hash: 'h', status: 'started', at: 'x', sceneId: 's01', voice: VOICE, text: 'Interrupted.' };
+  meta.operations[pendingOp] = { kind: 'line', hash: 'h2', status: 'started', at: 'y', sceneId: 's02', voice: VOICE, text: 'Two.' };
+  fs.writeFileSync(path.join(a.dir, 'review.json'), JSON.stringify(meta));
+  fs.writeFileSync(path.join(a.dir, 'voice-journal.json'), JSON.stringify({ version: 1, recordingId: 'motion-review', entries: [
+    { buildId: committedOp, status: 'committed', characters: 12, model: 'm' }, { buildId: pendingOp, status: 'pending', characters: null }] }));
+  const fresh = createMotionReview({ studio: a.studio, REPO_ROOT: a.root, voiceLine: async () => { throw new Error('no call'); } });
+  const snap = fresh.snapshot(DRAFT);
+  const ops = JSON.parse(fs.readFileSync(path.join(a.dir, 'review.json'))).operations;
+  assert.equal(ops[committedOp].status, 'failed'); assert.equal(ops[pendingOp].status, 'uncertain');
+  assert.equal(snap.costs.characters, 22);
+});
+
+// ---------------------------------------------------------------- clone, undo
+
+test('clone copies files under a new never-reused id with its own capture, and is free', async (t) => {
+  const a = await app(t);
+  const hashes = Object.fromEntries(['assets/slides/s01.png', 'assets/captures/step_a.png', `assets/takes/s01-${takeName('One.')}`].map((f) => [f, sha(path.join(a.dir, f))]));
+  const r = await a.call('POST', '/slides', { ...(await a.tokens()), source: 'copy', sceneId: 's01', afterId: 's02' });
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.sceneId, 's03');
+  const c = r.body.spec.scenes.find((s) => s.id === 's03');
+  assert.deepEqual(r.body.spec.scenes.map((s) => s.id), ['title', 's01', 's02', 's03']);
+  assert.equal(c.stepId, 'step_motion_s03.png'); assert.equal(c.sourceStepId, 'step_a.png');
+  assert.match(c.image, /assets\/slides\/s03\.png$/); assert.match(c.audio, new RegExp(`assets/takes/s03-${takeName('One.')}$`));
+  assert.equal(c.audioText, 'One.'); assert.deepEqual(r.body.review.pending, [], 'a clone keeps a provable take');
+  const st = r.body.script.steps.find((s) => s.motionSceneId === 's03');
+  assert.equal(st.captureId, undefined); assert.equal(st.media.pre, 'step_motion_s03.png'); assert.equal(st.motionCapture, 'assets/captures/step_motion_s03.png');
+  assert.equal(fs.readFileSync(path.join(a.dir, st.motionCapture), 'utf8'), 'raw a', 'the original unpadded capture, not the fitted slide');
+  for (const [f, h] of Object.entries(hashes)) assert.equal(sha(path.join(a.dir, f)), h, `${f} unchanged`);
+  assert.equal(r.body.costs.characters, 10); assert.equal(a.state.calls.length, 0);
+  // Remove the highest, clone again: a higher id. Undo the clone, clone again: higher still.
+  await a.edit((s) => { s.scenes = s.scenes.filter((x) => x.id !== 's03'); });
+  const r2 = await a.call('POST', '/slides', { ...(await a.tokens()), source: 'copy', sceneId: 's02', afterId: 'title' });
+  assert.equal(r2.body.sceneId, 's04'); assert.equal(r2.body.spec.scenes[1].id, 's04');
+  const u = await a.call('POST', '/undo', await a.tokens());
+  assert.equal(u.status, 200); assert.ok(!u.body.spec.scenes.some((s) => s.id === 's04'));
+  const r3 = await a.call('POST', '/slides', { ...(await a.tokens()), source: 'copy', sceneId: 's01', afterId: 's01' });
+  assert.equal(r3.body.sceneId, 's05');
+});
+
+test('clone refusals change nothing: title, unknown, traversal, missing capture, other sources', async (t) => {
+  const a = await app(t);
+  const before = onDisk(a.dir);
+  const tries = [{ source: 'copy', sceneId: 'title', afterId: 's01' }, { source: 'copy', sceneId: '../x', afterId: 's01' }, { source: 'copy', sceneId: 's01', afterId: 'nope' },
+    { source: 'capture', artifactId: 'x', afterId: 's01' }, { source: 'drawn', artifactId: 'x', afterId: 's01' }, { source: 'file', sceneId: 's01', afterId: 's01' }];
+  for (const b of tries) {
+    const r = await a.call('POST', '/slides', { ...(await a.tokens()), ...b });
+    assert.ok(r.status >= 400, JSON.stringify(b)); assert.deepEqual(onDisk(a.dir), before);
+  }
+  fs.rmSync(path.join(a.dir, 'assets/captures/step_a.png'));
+  const r = await a.call('POST', '/slides', { ...(await a.tokens()), source: 'copy', sceneId: 's01', afterId: 's01' });
+  assert.equal(r.status, 409); assert.equal(r.body.code, 'capture_missing');
+  assert.equal(onDisk(a.dir).spec, before.spec); assert.equal(onDisk(a.dir).script, before.script);
+  fs.symlinkSync(path.join(a.dir, 'assets/captures/step_b.png'), path.join(a.dir, 'assets/captures/step_a.png'));
+  assert.equal((await a.call('POST', '/slides', { ...(await a.tokens()), source: 'copy', sceneId: 's01', afterId: 's01' })).body.code, 'capture_missing', 'a link is not a capture');
+});
+
+test('undo restores spec and script together, advances the revision, never refunds, and stale tokens fail (ABA)', async (t) => {
+  const a = await app(t);
+  assert.equal((await a.call('POST', '/undo', await a.tokens())).body.code, 'nothing_to_undo');
+  const g0 = await a.get();
+  await a.edit((s) => { s.scenes[1].narration = 'Changed.'; });
+  await a.call('POST', '/voice/s01', await a.tokens());
+  const g1 = await a.get();
+  assert.equal(g1.costs.characters, 10 + 'Changed.'.length);
+  const stale = { revision: g1.revision - 1, version: g1.version, operationId: op() };
+  assert.equal((await a.call('POST', '/undo', stale)).body.code, 'conflict');
+  const u = await a.call('POST', '/undo', await a.tokens());
+  assert.equal(u.status, 200);
+  assert.equal(u.body.spec.scenes[1].narration, 'One.'); assert.equal(u.body.script.steps[0].narration, 'One.');
+  assert.match(u.body.spec.scenes[1].audio, new RegExp(`s01-${takeName('One.')}$`), 'the original take comes back with its words');
+  assert.equal(u.body.version, g0.version, 'same content'); assert.ok(u.body.revision > g1.revision, 'but a newer revision');
+  assert.equal(u.body.costs.characters, g1.costs.characters, 'Undo never refunds');
+  assert.ok(fs.existsSync(path.join(a.dir, 'assets/takes', `s01-${takeName('Changed.')}`)), 'no asset is deleted');
+  // A late request still holding the pre-undo version with the old revision is refused even though content matches.
+  const late = await a.call('POST', '/spec', { revision: g0.revision, version: g0.version, operationId: op(), spec: g0.spec });
+  assert.equal(late.status, 409); assert.equal(late.body.code, 'conflict');
+});
+
+test('undo is limited to the newest 30 edits', async (t) => {
+  const a = await app(t);
+  for (let i = 0; i < 31; i++) await a.edit((s) => { s.scenes[1].caption = `c${i}`; });
+  let n = 0;
+  for (;;) { const r = await a.call('POST', '/undo', await a.tokens()); if (r.status !== 200) { assert.equal(r.body.code, 'nothing_to_undo'); break; } n += 1; }
+  assert.equal(n, 30);
+  assert.equal((await a.get()).spec.scenes[1].caption, 'c0');
+});
+
+// ---------------------------------------------------------------- render ownership, save, dismiss
+
+test('Save holds the project through the render: every writer and a second render are refused until the child exits', async (t) => {
+  const a = await app(t);
+  a.state.hold = true;
+  const s = await a.call('POST', '/save', await a.tokens());
+  assert.equal(s.status, 202, JSON.stringify(s.body)); assert.deepEqual(s.body.review, { busy: 'save' }); assert.equal(s.body.save.published, false);
+  const g = await a.get();
+  assert.equal(g.review.busy, 'save'); assert.equal(g.job.status, 'rendering');
+  const tk = { revision: g.revision, version: g.version };
+  for (const [m, sfx, extra] of [['POST', '/spec', { spec: g.spec }], ['POST', '/voice/s01', {}], ['POST', '/undo', {}], ['POST', '/slides', { source: 'copy', sceneId: 's01', afterId: 's01' }], ['DELETE', '', {}]]) {
+    const r = await a.call(m, sfx, { ...tk, operationId: op(), ...extra });
+    assert.equal(r.status, 409, `${m} ${sfx}`);
+  }
+  assert.equal((await a.call('POST', '/render', { version: g.version })).status, 409, 'M1 render refused');
+  a.studio.cancel(DRAFT);   // cancel signals the child, but ownership lasts until it closes
+  assert.equal((await a.call('POST', '/undo', { ...tk, operationId: op() })).status, 409);
+  assert.equal(a.state.renders.length, 1);
+  a.state.renders[0].emit('close', null);
+  const done = await a.waitSave(DRAFT);
+  assert.equal(done.save.status, 'failed'); assert.match(done.save.error, /Nothing was saved/);
+  assert.ok(fs.existsSync(path.join(a.dir, 'spec.json')), 'the draft stays');
+});
+
+test('draft Save renders, verifies and promotes to out/_motion/<name> with rebased paths; nothing published', async (t) => {
+  const a = await app(t);
+  const r0 = await a.edit((s) => { s.scenes[1].caption = 'See out/_motion/_drafts/d0123456789ab/assets/slides/s01.png'; });
+  assert.equal(r0.status, 200);
+  const costsBefore = fs.readFileSync(path.join(a.dir, 'costs.json'), 'utf8');
+  const body = await a.tokens();
+  const s = await a.call('POST', '/save', body);
+  assert.equal(s.status, 202);
+  const done = await a.waitSave(DRAFT);
+  assert.equal(done.redirect, 'Demo'); assert.equal(done.save.status, 'done'); assert.equal(done.save.published, false);
+  assert.equal(fs.existsSync(a.dir), false, 'the draft is gone after promotion');
+  const dest = path.join(a.root, 'out/_motion/Demo');
+  const saved = await a.get('Demo');
+  assert.equal(saved.video.kind, 'motion'); assert.equal(saved.render.stale, false, 'render.json matches the rebased spec');
+  for (const sc of saved.spec.scenes.filter((x) => x.type === 'step')) { assert.match(sc.image, /^out\/_motion\/Demo\/assets\//); assert.ok(fs.existsSync(path.join(a.root, sc.image))); assert.ok(fs.existsSync(path.join(a.root, sc.audio))); }
+  assert.equal(saved.spec.bumpers.pre[0], 'out/_motion/Demo/assets/cards/logo_card.mp4');
+  assert.equal(saved.spec.scenes[1].caption, 'See out/_motion/_drafts/d0123456789ab/assets/slides/s01.png', 'text is never rebased');
+  assert.equal(fs.readFileSync(path.join(dest, 'costs.json'), 'utf8'), costsBefore);
+  const rj = JSON.parse(fs.readFileSync(path.join(dest, 'render.json')));
+  assert.equal(rj.specVersion, saved.version); assert.ok(rj.relocatedFromVersion);
+  assert.equal(fs.existsSync(path.join(dest, 'preview.html')), false);
+  assert.equal(a.state.renders.length, 1); assert.equal(a.verified.length, 1);
+  assert.equal(saved.history.count, 1);
+  const u = await a.call('POST', '/undo', await a.tokens('Demo'), 'Demo');
+  assert.equal(u.status, 200); assert.match(u.body.spec.scenes[1].image, /^out\/_motion\/Demo\//, 'history snapshots were rebased too');
+  // A lost response: the same save operation on the old id answers the receipt, never renders again.
+  const again = await a.call('POST', '/save', body);
+  assert.equal(again.status, 200); assert.equal(again.body.redirect, 'Demo'); assert.equal(a.state.renders.length, 1);
+  assert.equal((await a.call('POST', '/save', { ...body, operationId: op() })).status, 409);
+  assert.equal((await a.call('DELETE', '', await a.tokens('Demo'), 'Demo')).body.code, 'saved_project', 'a saved video is never dismissed');
+});
+
+test('saved-project Save renders in place, never promotes or deletes; a current render is reused', async (t) => {
+  const a = await app(t);
+  await a.call('POST', '/save', await a.tokens()); await a.waitSave(DRAFT);
+  const g = await a.get('Demo');
+  const s = await a.call('POST', '/save', await a.tokens('Demo'), 'Demo');
+  assert.equal(s.status, 202);
+  const done = await a.waitSave('Demo');
+  assert.equal(done.save.status, 'done'); assert.equal(done.save.id, 'Demo'); assert.equal(done.save.published, false);
+  assert.equal(a.state.renders.length, 1, 'the relocated, still-current render is reused after verification (no rerender for folder identity)');
+  assert.equal(a.verified.length, 2, 'and it was verified again');
+  await a.edit((sp) => { sp.scenes[1].caption = 'Changed after saving'; }, 'Demo');
+  await a.call('POST', '/save', await a.tokens('Demo'), 'Demo'); await a.waitSave('Demo');
+  assert.equal(a.state.renders.length, 2, 'a changed saved project renders again, in place');
+  assert.equal((await a.get('Demo')).render.stale, false);
+  assert.ok(fs.existsSync(path.join(a.root, 'out/_motion/Demo/spec.json')));
+  assert.equal(g.video.kind, 'motion');
+});
+
+test('Save refuses unvoiced lines, taken names and a failed render, keeping the draft and old video', async (t) => {
+  const a = await app(t, { nameExists: (n) => n === 'Taken' });
+  await a.edit((s) => { s.scenes[1].narration = 'Not voiced yet.'; });
+  let r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.body.code, 'pending_narration'); assert.equal(a.state.renders.length, 0);
+  await a.call('POST', '/undo', await a.tokens());
+  fs.mkdirSync(path.join(a.root, 'out/Demo'), { recursive: true });
+  r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.body.code, 'name_taken'); assert.match(r.body.error, /Nothing was overwritten/);
+  fs.rmSync(path.join(a.root, 'out/Demo'), { recursive: true });
+  const p = JSON.parse(fs.readFileSync(path.join(a.dir, 'spec.json'))); p.name = 'Taken'; fs.writeFileSync(path.join(a.dir, 'spec.json'), JSON.stringify(p, null, 1));
+  assert.equal((await a.call('POST', '/save', await a.tokens())).body.code, 'name_taken');
+  for (const bad of ['_x', '.x', 'd0123456789ab', 'a/../b']) {
+    p.name = bad; fs.writeFileSync(path.join(a.dir, 'spec.json'), JSON.stringify(p, null, 1));
+    assert.equal((await a.call('POST', '/save', await a.tokens())).status, 409, bad);
+  }
+  p.name = 'Demo'; fs.writeFileSync(path.join(a.dir, 'spec.json'), JSON.stringify(p, null, 1));
+  a.state.renderFails = true;
+  assert.equal((await a.call('POST', '/save', await a.tokens())).status, 202);
+  const done = await a.waitSave(DRAFT);
+  assert.equal(done.save.status, 'failed'); assert.ok(fs.existsSync(path.join(a.dir, 'spec.json'))); assert.equal(fs.existsSync(path.join(a.root, 'out/_motion/Demo')), false);
+  assert.equal(fs.readdirSync(path.join(a.root, 'out/_motion')).filter((n) => n.endsWith('.saving')).length, 0);
+});
+
+test('a save interrupted after the promotion rename is finished from receipts on restart; one stopped mid-render fails cleanly', async (t) => {
+  const a = await app(t);
+  const body = await a.tokens();
+  await a.call('POST', '/save', body); await a.waitSave(DRAFT);
+  // Simulate a crash after the rename but before the old-id receipt and the draft removal.
+  fs.rmSync(path.join(a.root, 'out/_motion/_receipts', `${DRAFT}.json`));
+  writeDraft(a.root);
+  const meta = { schema: 1, revision: 0, nextScene: 3, history: [], operations: { [body.operationId]: { kind: 'save', hash: 'h', status: 'started', at: 'x', target: 'Demo' } } };
+  fs.writeFileSync(path.join(a.dir, 'review.json'), JSON.stringify(meta));
+  const fresh = createMotionReview({ studio: a.studio, REPO_ROOT: a.root, voiceLine: async () => { throw new Error('no call'); } });
+  const res = { status: 0, body: null, headersSent: false, writeHead(c) { this.status = c; }, end(b) { this.body = JSON.parse(b); } };
+  assert.equal(await fresh.handle({ method: 'GET' }, res, new URL(`http://x/motion/${DRAFT}`)), true);
+  assert.equal(res.body.redirect, 'Demo'); assert.equal(fs.existsSync(a.dir), false);
+  // A draft whose save was started but never promoted (the bridge stopped mid-render): failed, draft kept.
+  writeDraft(a.root, 'd0123456789ac');
+  const d2 = path.join(a.root, 'out/_motion/_drafts/d0123456789ac');
+  fs.writeFileSync(path.join(d2, 'review.json'), JSON.stringify({ ...meta, operations: { [op()]: { kind: 'save', hash: 'h', status: 'started', at: 'x', target: 'Other' } } }));
+  const g = (await a.call('GET', '', undefined, 'd0123456789ac')).body;
+  assert.equal(g.save.status, 'failed'); assert.match(g.save.error, /restarted/); assert.ok(fs.existsSync(path.join(d2, 'spec.json')));
+});
+
+test('paid lines are serialized across projects (one provider lane)', async (t) => {
+  const a = await app(t);
+  writeDraft(a.root, 'd0123456789ac');
+  let active = 0, peak = 0;
+  const slow = createMotionReview({ studio: a.studio, REPO_ROOT: a.root, duration: async () => 1, imageSize: () => ({ width: 1600, height: 900 }),
+    voiceLine: async () => { active += 1; peak = Math.max(peak, active); await new Promise((r) => setTimeout(r, 15)); active -= 1; return { ok: false, error: 'no credits' }; } });
+  const fire = async (id) => {
+    const g = slow.snapshot(id);
+    const spec = structuredClone(g.spec); spec.scenes[1].narration = `Edited ${id}.`;
+    await slow.mutate(id, { revision: g.revision, version: g.version, operationId: op() }, () => ({ spec }));
+    const s2 = slow.snapshot(id);
+    const res = { status: 0, body: null, headersSent: false, writeHead(c) { this.status = c; }, end(b) { this.body = JSON.parse(b); } };
+    const req = new EventEmitter(); req.method = 'POST';
+    const p = slow.handle(req, res, new URL(`http://x/motion/${id}/voice/s01`));
+    setImmediate(() => { req.emit('data', JSON.stringify({ revision: s2.revision, version: s2.version, operationId: op() })); req.emit('end'); });
+    await p; return res;
+  };
+  const [r1, r2] = await Promise.all([fire(DRAFT), fire('d0123456789ac')]);
+  assert.equal(r1.status, 409); assert.equal(r2.status, 409);
+  assert.equal(peak, 1, 'never two ElevenLabs checks or calls at once');
+});
+
+test('Save refuses while a classic render runs', async (t) => {
+  let classic = true;
+  const a = await app(t, { classic: () => classic });
+  assert.equal((await a.call('POST', '/save', await a.tokens())).body.code, 'project_busy');
+  classic = false;
+  assert.equal((await a.call('POST', '/save', await a.tokens())).status, 202);
+  await a.waitSave(DRAFT);
+});
+
+test('Dismiss deletes exactly the draft folder, only with current tokens, and nothing else', async (t) => {
+  const a = await app(t);
+  const keep = ['out/_recordings/rec/step_a.png', 'out/_cache/tts/el-x.mp3', 'out/Other/final.mp4', 'out/_motion/Saved/spec.json'];
+  for (const f of keep) { fs.mkdirSync(path.dirname(path.join(a.root, f)), { recursive: true }); fs.writeFileSync(path.join(a.root, f), 'keep'); }
+  const g = await a.get();
+  assert.equal((await a.call('DELETE', '', { revision: g.revision, version: 'old', operationId: op() })).body.code, 'conflict');
+  assert.ok(fs.existsSync(a.dir));
+  const r = await a.call('DELETE', '', await a.tokens());
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, dismissed: true, id: DRAFT });
+  assert.equal(fs.existsSync(a.dir), false);
+  for (const f of keep) assert.ok(fs.existsSync(path.join(a.root, f)), f);
+  assert.equal((await a.call('DELETE', '', { revision: 0, version: 'x', operationId: op() })).status, 404);
+  assert.equal((await a.call('DELETE', '', { revision: 0, version: 'x', operationId: op() }, 'Saved')).status, 409);
+});
+
+test('Dismiss refuses a draft folder that is a link', async (t) => {
+  const a = await app(t);
+  const elsewhere = path.join(a.root, 'elsewhere');
+  fs.renameSync(a.dir, elsewhere); fs.symlinkSync(elsewhere, a.dir);
+  const r = await a.call('DELETE', '', await a.tokens());
+  assert.equal(r.status, 409); assert.ok(fs.existsSync(path.join(elsewhere, 'spec.json')));
+});
+
+test('flag off: the review answers nothing and M1 answers disabled, touching no disk', async (t) => {
+  const a = await app(t, { enabled: () => false });
+  const before = onDisk(a.dir);
+  assert.deepEqual((await a.call('GET')).body, { ok: true, enabled: false, items: [] });
+  assert.deepEqual((await a.call('POST', '/undo', { revision: 0, version: 'x', operationId: op() })).body, { ok: true, enabled: false, items: [] });
+  assert.deepEqual(onDisk(a.dir), before); assert.equal(fs.existsSync(path.join(a.dir, 'review.json')), false);
+});
+
+test('read-only routes still fall through to M1', async (t) => {
+  const a = await app(t);
+  const img = await a.call('GET', '/narration');
+  assert.equal(img.status, 200); assert.equal(img.body.editable, false, 'M1 narration route answered');
+});
+
+test('the v2 renderer never voices or writes the spec (source guard)', () => {
+  const src = fs.readFileSync(path.join(REAL, 'tools/motion-render.mjs'), 'utf8');
+  const guard = src.indexOf('if (Number(spec.version) >= 2 && (edits.revoice.length || edits.drop.length)');
+  assert.ok(guard > 0 && guard < src.indexOf("spawnSync(py, ['-m', 'renderer.motion_voice']"), 'the v2 refusal comes before any voicing');
+  assert.ok(guard < src.indexOf('fs.writeFileSync(specPath'), 'and before the only spec write');
+});
+
+// ---------------------------------------------------------------- M6 internal candidate methods
+
+test('published candidate: register is nonmutating, install is exact-once, revert keeps ids and spend', async (t) => {
+  const a = await app(t);
+  await a.call('POST', '/slides', { ...(await a.tokens()), source: 'copy', sceneId: 's01', afterId: 's02' });   // nextScene -> 4
+  const g = await a.get();
+  const pub = path.join(a.dir, 'publish', 'p1', 'candidate');
+  fs.mkdirSync(pub, { recursive: true });
+  const spec = structuredClone(g.spec); spec.scenes[1].caption = 'Published caption';
+  const script = structuredClone(g.script);
+  fs.writeFileSync(path.join(pub, 'spec.json'), JSON.stringify(spec)); fs.writeFileSync(path.join(pub, 'script.json'), JSON.stringify(script));
+  fs.writeFileSync(path.join(pub, 'manifest.json'), JSON.stringify({ publishId: 'p1', files: { 'spec.json': sha(path.join(pub, 'spec.json')), 'script.json': sha(path.join(pub, 'script.json')) } }));
+  const forged = { id: DRAFT, owner: 'publish', release() {} };
+  assert.throws(() => a.review.registerPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: op(), publishId: 'p1', reservation: forged }), /live reservation/);
+  const r = a.studio.reserve(DRAFT, 'publish');
+  try {
+    const before = onDisk(a.dir);
+    const regOp = op();
+    assert.throws(() => a.review.registerPublishedCandidate(DRAFT, { revision: g.revision, version: 'stale', operationId: regOp, publishId: 'p1', reservation: r }), /changed/);
+    const reg = a.review.registerPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: regOp, publishId: 'p1', reservation: r });
+    assert.equal(reg.revision, g.revision + 1);
+    assert.deepEqual(onDisk(a.dir), before, 'registration does not touch the live project');
+    const prepared = path.join(a.dir, 'publish/p1/prepared');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(prepared, 'review.json'))).revision, g.revision + 1);
+    assert.ok(fs.existsSync(path.join(prepared, 'history', `${g.revision + 1}.json`)));
+    assert.equal(fs.existsSync(path.join(prepared, 'baseline.json')) || fs.existsSync(path.join(prepared, 'drive-live.json')), false);
+    assert.throws(() => a.review.installPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: op(), artifactId: 'forged', publishId: 'p1', reservation: r }), /not registered/);
+    const instOp = op();
+    const inst = a.review.installPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: instOp, artifactId: reg.artifactId, publishId: 'p1', reservation: r });
+    assert.equal(inst.revision, g.revision + 1, 'the prepared revision advances once');
+    assert.deepEqual(a.review.installPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: instOp, artifactId: reg.artifactId, publishId: 'p1', reservation: r }), inst);
+    assert.throws(() => a.review.installPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: op(), artifactId: reg.artifactId, publishId: 'p1', reservation: r }), /already used/);
+    const live = JSON.parse(fs.readFileSync(path.join(a.dir, 'spec.json')));
+    assert.equal(live.scenes[1].caption, 'Published caption');
+    const rv = a.review.revertPublishedCandidate(DRAFT, { revision: inst.revision, version: inst.version, operationId: op(), publishId: 'p1', reservation: r });
+    assert.equal(rv.reverted, true); assert.equal(rv.revision, inst.revision + 1); assert.equal(rv.version, g.version);
+    const meta = JSON.parse(fs.readFileSync(path.join(a.dir, 'review.json')));
+    assert.equal(meta.nextScene, 4); assert.equal(JSON.parse(fs.readFileSync(path.join(a.dir, 'costs.json'))).characters, 10);
+  } finally { r.release(); }
+});
+
+test('published candidate: revert before install is a no-op that retires the artifact', async (t) => {
+  const a = await app(t);
+  const g = await a.get();
+  const pub = path.join(a.dir, 'publish', 'p2', 'candidate');
+  fs.mkdirSync(pub, { recursive: true });
+  fs.writeFileSync(path.join(pub, 'spec.json'), JSON.stringify(g.spec)); fs.writeFileSync(path.join(pub, 'script.json'), JSON.stringify(g.script));
+  fs.writeFileSync(path.join(pub, 'manifest.json'), JSON.stringify({ publishId: 'p2', files: { 'spec.json': sha(path.join(pub, 'spec.json')), 'script.json': sha(path.join(pub, 'script.json')) } }));
+  const r = a.studio.reserve(DRAFT, 'publish');
+  try {
+    const reg = a.review.registerPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: op(), publishId: 'p2', reservation: r });
+    const before = onDisk(a.dir);
+    const rv = a.review.revertPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: op(), publishId: 'p2', reservation: r });
+    assert.equal(rv.reverted, false); assert.deepEqual(onDisk(a.dir), before);
+    assert.throws(() => a.review.installPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: op(), artifactId: reg.artifactId, publishId: 'p2', reservation: r }), /already used/);
+    assert.throws(() => a.review.registerPublishedCandidate(DRAFT, { revision: g.revision, version: g.version, operationId: op(), publishId: '../x', reservation: r }), /publish id/);
+  } finally { r.release(); }
+});
+
+// ---------------------------------------------------------------- the real draft, copied
+
+test('a copy of the real accepted draft: edit, voice (fake), clone, reorder, undo and save end to end', async (t) => {
+  const real = path.join(REAL, 'out/_motion/_drafts/dbdee3ced694a');
+  if (!fs.existsSync(path.join(real, 'spec.json'))) return t.skip('the real draft is not on this Mac');
+  const before = sha(path.join(real, 'spec.json'));
+  const a = await app(t);
+  const id = 'dbdee3ced694a', dir = path.join(a.root, 'out/_motion/_drafts', id);
+  fs.cpSync(real, dir, { recursive: true });
+  const g = await a.get(id);
+  assert.equal(g.spec.scenes.filter((s) => s.type === 'step').length, 5); assert.equal(g.revision, 0); assert.deepEqual(g.review.pending, []);
+  const e = await a.edit((s) => { s.scenes[2].narration = 'The People directory lists everyone your firm oversees.'; }, id);
+  assert.equal(e.status, 200, JSON.stringify(e.body));
+  const vv = await a.call('POST', '/voice/s02', await a.tokens(id), id);
+  assert.equal(vv.status, 200, JSON.stringify(vv.body)); assert.equal(vv.body.voiced, true);
+  assert.deepEqual(a.state.calls.find((c) => !c.dry).reference.map((x) => x.id), ['s01', 's02', 's03', 's04', 's05'], 'the real takes prove the Elena voice');
+  const c = await a.call('POST', '/slides', { ...(await a.tokens(id)), source: 'copy', sceneId: 's03', afterId: 's05' }, id);
+  assert.equal(c.status, 200, JSON.stringify(c.body)); assert.equal(c.body.sceneId, 's06');
+  const ro = await a.edit((s) => { const x = s.scenes.splice(1, 1)[0]; s.scenes.push(x); }, id);
+  assert.equal(ro.status, 200);
+  assert.deepEqual(ro.body.script.steps.filter((s) => s.motionSceneId).map((s) => s.motionSceneId), ['s02', 's03', 's04', 's05', 's06', 's01']);
+  const u = await a.call('POST', '/undo', await a.tokens(id), id);
+  assert.deepEqual(u.body.spec.scenes.map((s) => s.id), ['title', 's01', 's02', 's03', 's04', 's05', 's06']);
+  const sv = await a.call('POST', '/save', await a.tokens(id), id);
+  assert.equal(sv.status, 202, JSON.stringify(sv.body));
+  const done = await a.waitSave(id);
+  assert.equal(done.redirect, 'Untitled-walkthrough');
+  const saved = await a.get('Untitled-walkthrough');
+  for (const s of saved.spec.scenes.filter((x) => x.type === 'step')) { assert.ok(fs.existsSync(path.join(a.root, s.image)), s.image); assert.ok(fs.existsSync(path.join(a.root, s.audio)), s.audio); }
+  for (const st of saved.script.steps) if (st.motionCapture) assert.ok(fs.existsSync(path.join(a.root, 'out/_motion/Untitled-walkthrough', st.motionCapture)));
+  assert.equal(saved.costs.characters, 316 + 'The People directory lists everyone your firm oversees.'.length);
+  assert.equal(sha(path.join(real, 'spec.json')), before, 'the real draft is untouched');
+});

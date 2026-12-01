@@ -328,33 +328,212 @@ window.motion = {
   timeline: { total, fps: spec.fps || 30, width: W, height: H, scenes: scenes.map((s) => ({ id: s.id, type: s.type, start: s.start, end: s.end, out: s.out, voiceAt: s.voiceAt, audio: s.audio || null, audioDur: s.audioDur || 0, transition: s.kind, transitionDur: s.din })) },
 };
 
+// ---- sound (live preview and embed only: none of this runs in render mode) ----
+// The bridge preview gives each voiced scene an audioUrl and the spec a musicUrl. Every file is fetched and decoded
+// once (WebAudio); play, seek, scrub and stepping stop the running sources and start fresh ones from the current
+// time, so a line never plays twice or drifts, and while sound runs the picture follows the audio clock. Levels
+// approximate tools/motion-render.mjs section 3, which cannot run live: each take gets one gain toward -16 LUFS
+// (gated RMS stands in for loudness; a limiter holds the peaks) instead of loudnorm; the music bed sits at -5 dB,
+// fades in over 2 s and out over the last 3 s, loops and stops at the end, and dips by 6 dB while a line plays
+// instead of the render's sidechain compressor. spec.voiceFilter (a treble lift in ffmpeg syntax) is not applied.
+// Browsers keep audio off until a gesture: the preview's Play button is one. In embed mode the parent's "play" may
+// come without one; the player then posts {type:'audio-blocked'} and keeps playing the picture silently. The parent
+// should give its iframe allow="autoplay" and show a tap-to-enable control that sends "play" again (a click inside
+// the frame also unlocks it); the player posts {type:'audio-running'} once sound starts.
+function makeSound(onState) {
+  const takes = scenes.filter((s) => s.audioUrl && s.voiceAt != null), musicUrl = spec.musicUrl || null;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if ((!takes.length && !musicUrl) || !AC) return null;
+  const ctx = new AC();
+  const log = window.motionAudioLog = [];   // test hook: every source started or stopped, in timeline and context time
+  const note = (e) => { log.push({ ...e, ctxTime: ctx.currentTime }); if (log.length > 2000) log.shift(); };
+  const MUSIC = Math.pow(10, -5 / 20), DUCK = 0.5, LEAD = 0.04;
+  // The whole mix ends in a limiter just under full scale, like the render's alimiter=limit=0.95.
+  const out = ctx.createDynamicsCompressor();
+  Object.entries({ threshold: -1.5, knee: 0, ratio: 20, attack: 0.001, release: 0.05 }).forEach(([k, v]) => { out[k].value = v; });
+  out.connect(ctx.destination);
+  // loudnorm reaches -16 LUFS under a -1.5 dBTP limit; here a fast compressor on the voice bus keeps the boosted peaks down.
+  const limiter = ctx.createDynamicsCompressor();
+  Object.entries({ threshold: -3, knee: 0, ratio: 20, attack: 0.002, release: 0.1 }).forEach(([k, v]) => { limiter[k].value = v; });
+  limiter.connect(out);
+  const voiceBus = ctx.createGain(); voiceBus.connect(limiter);
+  const musicBus = ctx.createGain(); musicBus.gain.value = 0; musicBus.connect(out);
+  const items = [];
+  const opts = { narration: true, music: true };
+  let session = null, blocked = false;
+
+  const level = (buf) => {
+    const n = buf.length, block = Math.max(1, Math.round(buf.sampleRate * 0.4)), ch = [];
+    for (let c = 0; c < buf.numberOfChannels; c++) ch.push(buf.getChannelData(c));
+    let sum = 0, count = 0;
+    for (let i = 0; i < n; i += block) {
+      let ms = 0; const e = Math.min(n, i + block);
+      for (const d of ch) for (let j = i; j < e; j++) ms += d[j] * d[j];
+      ms /= (e - i) * ch.length;
+      if (ms > 1e-5) { sum += ms; count++; }   // gate out blocks quieter than -50 dB (pauses)
+    }
+    if (!count) return 1;
+    const loud = 10 * Math.log10(sum / count);
+    return Math.max(0.1, Math.min(8, Math.pow(10, (-16 - loud) / 20)));
+  };
+  const load = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(`${r.status}`); return ctx.decodeAudioData(await r.arrayBuffer()); };
+  const add = (it) => { items.push(it); if (session && session.c0 != null) schedule(it, session); };
+  const loaded = Promise.allSettled([
+    ...takes.map((s) => load(s.audioUrl).then((b) => add({ kind: 'voice', id: s.id, at: s.voiceAt, buffer: b, gain: level(b) }))),
+    ...(musicUrl ? [load(musicUrl).then((b) => add({ kind: 'music', id: 'music', at: 0, buffer: b, gain: 1 }))] : []),
+  ]).then(() => {
+    const has = (id) => items.some((i) => i.id === id);
+    return { takes: takes.filter((s) => has(s.id)).map((s) => s.id), music: has('music'), failed: [...takes.map((s) => s.id), ...(musicUrl ? ['music'] : [])].filter((id) => !has(id)) };
+  });
+
+  // The music bed's gain over the played stretch: fades and a dip under every line that will be heard.
+  function envelope(S) {
+    const g = musicBus.gain; g.cancelScheduledValues(0);
+    const lines = opts.narration ? takes.filter((s) => !S.only || s.id === S.only).map((s) => [s.voiceAt, s.voiceAt + (s.audioDur || 0)]) : [];
+    const at = (t) => {
+      let d = 1;
+      for (const [a, b] of lines) d = Math.min(d, t < a ? 1 : t < a + 0.04 ? lerp(1, DUCK, (t - a) / 0.04) : t <= b ? DUCK : lerp(DUCK, 1, clamp01((t - b) / 0.6)));
+      return MUSIC * ramp(t, 0, 2) * (1 - ramp(t, total - 3, total)) * d;
+    };
+    const span = S.until - S.t0, n = Math.max(2, Math.ceil(span / 0.05) + 1), curve = new Float32Array(n);
+    for (let i = 0; i < n; i++) curve[i] = at(S.t0 + (span * i) / (n - 1));
+    g.setValueAtTime(curve[0], ctx.currentTime);
+    if (span > 0.01) g.setValueCurveAtTime(curve, S.c0, span);
+  }
+  function schedule(it, S) {
+    if (S.started.has(it.id)) return;                      // one source per file per play: never twice
+    if (it.kind === 'voice' && (!opts.narration || (S.only && S.only !== it.id) || it.at >= S.until)) return;
+    if (it.kind === 'music' && !opts.music) return;
+    const start = Math.max(S.c0, ctx.currentTime + 0.005), tAt = S.t0 + (start - S.c0);   // a file decoded late joins at "now"
+    if (tAt >= S.until) return;
+    const src = ctx.createBufferSource(); src.buffer = it.buffer;
+    let when = start, offset;
+    if (it.kind === 'music') { src.loop = true; offset = tAt % it.buffer.duration; src.connect(musicBus); }
+    else {
+      const lt = tAt - it.at;
+      if (lt >= it.buffer.duration) return;
+      if (lt < 0) when = start - lt;
+      offset = Math.max(0, lt);
+      const g = ctx.createGain(); g.gain.value = it.gain; src.connect(g); g.connect(voiceBus); src.gainNode = g;
+    }
+    src.start(when, offset);
+    src.stop(start + (S.until - tAt));
+    S.started.add(it.id); S.sources.add(src);
+    src.onended = () => { S.sources.delete(src); src.disconnect(); if (src.gainNode) src.gainNode.disconnect(); };
+    note({ type: 'start', kind: it.kind, id: it.id, at: S.t0 + (when - S.c0), offset, when, gain: it.gain });
+  }
+  function begin(S) {
+    S.t0 = Math.min(Math.max(S.getT(), 0), total); S.c0 = ctx.currentTime + LEAD;
+    if (blocked) { blocked = false; onState('running'); }
+    if (S.t0 >= S.until) return;
+    envelope(S);
+    for (const it of items) schedule(it, S);
+  }
+  function stop() {
+    const S = session; session = null;
+    if (!S) return;
+    const n = S.sources.size;
+    for (const src of S.sources) { src.onended = null; try { src.stop(); } catch { /* never started */ } src.disconnect(); if (src.gainNode) src.gainNode.disconnect(); }
+    S.sources.clear();
+    musicBus.gain.cancelScheduledValues(0); musicBus.gain.setValueAtTime(0, ctx.currentTime);
+    note({ type: 'stop', stopped: n });
+  }
+  // Start sound from the transport's time (getT) up to `until`; `only` limits narration to that scene's take.
+  async function play(getT, { until = total, only = null } = {}) {
+    stop();
+    const S = session = { getT, until: Math.min(until, total), only, t0: 0, c0: null, started: new Set(), sources: new Set() };
+    if (ctx.state !== 'running') {
+      const ok = await Promise.race([ctx.resume().then(() => true, () => false), new Promise((r) => setTimeout(() => r(false), 400))]);
+      if (S !== session) return 'stale';
+      if (!ok || ctx.state !== 'running') { note({ type: 'blocked' }); blocked = true; onState('blocked'); return 'blocked'; }
+    }
+    begin(S);
+    return 'running';
+  }
+  // A context that comes unlocked mid-play (a click in the frame, a later "play") starts sound from where the picture is.
+  ctx.onstatechange = () => { if (ctx.state === 'running' && session && session.c0 == null) begin(session); };
+  const unlock = () => { if (ctx.state !== 'running') ctx.resume().catch(() => {}); };
+  addEventListener('pointerdown', unlock, true); addEventListener('keydown', unlock, true);
+  return {
+    play, stop, loaded, unlock, log,
+    // The timeline time the listener is hearing, or null when sound is not running (the transport then uses its own clock).
+    clock: () => (session && session.c0 != null && ctx.state === 'running'
+      ? Math.min(session.until, session.t0 + Math.max(0, ctx.currentTime - session.c0 - (ctx.outputLatency || 0))) : null),
+    set: (o) => {
+      if (typeof o.narration === 'boolean') opts.narration = o.narration;
+      if (typeof o.music === 'boolean') opts.music = o.music;
+      const S = session; if (S && S.c0 != null) play(S.getT, { until: S.until, only: S.only });
+    },
+    state: () => (blocked ? 'blocked' : ctx.state),
+    active: () => (session ? session.sources.size : 0),
+    takes: takes.map((s) => s.id), music: !!musicUrl,
+    context: ctx, output: out,
+  };
+}
+
 // ---- preview controls (not in render mode) ----
 const fit = () => { const k = RENDER ? 1 : Math.min(innerWidth / W, (innerHeight - (EMBED ? 0 : 52)) / H); $('fit').style.transform = `translate(${RENDER ? 0 : (innerWidth - W * k) / 2}px, 0) scale(${k})`; };
 fit(); addEventListener('resize', fit);
 if (EMBED) ready.then(() => {
-  let t = 0, playing = false, last = 0, sent = 0;
+  let t = 0, playing = false, last = 0, sent = 0, until = total, only = null, raf = 0;
   const post = (msg) => parent.postMessage({ source: 'motion', ...msg }, '*');
+  const sound = makeSound((state) => post({ type: state === 'blocked' ? 'audio-blocked' : 'audio-running' }));
+  if (sound) window.motion.sound = sound;
+  const clampTime = (x) => Math.min(Math.max(Number(x) || 0, 0), total);
   const sceneAt = () => (scenes.filter((s) => s.start <= t).pop() || scenes[0]).id;
   const show = () => { seek(t); const now = performance.now(); if (!playing || now - sent > 100) { sent = now; post({ type: 'time', t, scene: sceneAt(), playing }); } };
-  const tick = (now) => { if (!playing) return; t += (now - last) / 1000; last = now; if (t >= total) { t = total; playing = false; } show(); if (playing) requestAnimationFrame(tick); };
+  const halt = () => { playing = false; cancelAnimationFrame(raf); raf = 0; if (sound) sound.stop(); };
+  const tick = (now) => {
+    raf = 0; if (!playing) return;
+    const heard = sound && sound.clock();
+    t = Math.min(until, heard != null ? heard : t + (now - last) / 1000); last = now;
+    if (t >= until) halt();
+    show(); if (playing) raf = requestAnimationFrame(tick);
+  };
+  // One animation loop at a time; sound restarts from the current time on every play and seek.
+  const run = () => { cancelAnimationFrame(raf); playing = true; last = performance.now(); raf = requestAnimationFrame(tick); if (sound) sound.play(() => t, { until, only }); };
   addEventListener('message', (e) => {
     if (e.source !== parent || !e.data || e.data.target !== 'motion') return;
-    if (e.data.type === 'seek') { t = Math.min(Math.max(Number(e.data.t) || 0, 0), total); show(); }
-    if (e.data.type === 'play' && !playing) { if (t >= total) t = 0; playing = true; last = performance.now(); requestAnimationFrame(tick); }
-    if (e.data.type === 'pause') { playing = false; show(); }
+    const d = e.data;
+    if (d.type === 'seek') { t = clampTime(d.t); if (playing) { if (t >= until) halt(); else run(); } show(); }
+    if (d.type === 'play') {
+      const bounded = d.from != null || d.until != null || d.sceneId != null;
+      if (playing && !bounded) { if (sound) sound.unlock(); return; }   // already playing: only retry blocked sound
+      const u = d.until != null ? clampTime(d.until) : total;
+      const from = d.from != null ? clampTime(d.from) : t >= u ? (u === total ? 0 : t) : t;
+      if (!(u > from)) return;
+      until = u; only = typeof d.sceneId === 'string' && scenes.some((s) => s.id === d.sceneId) ? d.sceneId : null; t = from;
+      run(); show();
+    }
+    if (d.type === 'pause') { halt(); show(); }
+    if (d.type === 'audio' && sound) sound.set(d);
   });
   // focusAt: when a slide's highlight has settled, so "jump to slide" lands on the moment worth looking at.
-  post({ type: 'ready', timeline: { ...window.motion.timeline, scenes: window.motion.timeline.scenes.map((s, k) => ({ ...s, focusAt: Math.min((scenes[k].hlIn ?? s.start + s.transitionDur) + 0.5, s.out) })) } });
+  post({ type: 'ready', timeline: { ...window.motion.timeline, scenes: window.motion.timeline.scenes.map((s, k) => ({ ...s, focusAt: Math.min((scenes[k].hlIn ?? s.start + s.transitionDur) + 0.5, s.out) })) },
+    audio: { takes: sound ? sound.takes : [], music: sound ? sound.music : false } });
+  if (sound) sound.loaded.then((r) => post({ type: 'audio-ready', ...r }));
   show();
 });
 if (!RENDER && !EMBED) ready.then(() => {
-  let t = 0, playing = false, last = 0;
-  const show = () => { seek(t); $('scrub').value = Math.round((t / total) * 1000); const sc = scenes.filter((s) => s.start <= t).pop(); $('clock').textContent = `${t.toFixed(2)}s / ${total.toFixed(2)}s  ·  ${sc ? sc.id : ''}`; };
-  const tick = (now) => { if (!playing) return; t += (now - last) / 1000; last = now; if (t >= total) { t = total; playing = false; $('play').textContent = 'Play'; } show(); requestAnimationFrame(tick); };
-  const toggle = () => { playing = !playing; $('play').textContent = playing ? 'Pause' : 'Play'; if (playing) { if (t >= total) t = 0; last = performance.now(); requestAnimationFrame(tick); } };
+  let t = 0, playing = false, last = 0, raf = 0;
+  const sound = makeSound(() => {});
+  if (sound) window.motion.sound = sound;
+  const show = () => { seek(t); $('scrub').value = Math.round((t / total) * 1000); const sc = scenes.filter((s) => s.start <= t).pop(); $('clock').textContent = `${t.toFixed(2)}s / ${total.toFixed(2)}s  ·  ${sc ? sc.id : ''}${sound && sound.state() === 'blocked' ? '  ·  sound blocked: click the page' : ''}`; };
+  const halt = () => { playing = false; $('play').textContent = 'Play'; cancelAnimationFrame(raf); raf = 0; if (sound) sound.stop(); };
+  const tick = (now) => {
+    raf = 0; if (!playing) return;
+    const heard = sound && sound.clock();
+    t = heard != null ? heard : t + (now - last) / 1000; last = now;
+    if (t >= total) { t = total; halt(); }
+    show(); if (playing) raf = requestAnimationFrame(tick);
+  };
+  const run = () => { cancelAnimationFrame(raf); playing = true; $('play').textContent = 'Pause'; last = performance.now(); raf = requestAnimationFrame(tick); if (sound) sound.play(() => t); };
+  const toggle = () => { if (playing) { halt(); show(); } else { if (t >= total) t = 0; run(); } };
+  // Scrubbing or stepping while playing restarts the sound from the new time; while paused it stays silent.
+  const jump = (x) => { t = Math.min(Math.max(x, 0), total); if (playing) { if (t >= total) halt(); else run(); } show(); };
   $('play').onclick = toggle;
-  $('scrub').oninput = (e) => { t = (e.target.value / 1000) * total; show(); };
-  addEventListener('keydown', (e) => { if (e.code === 'Space') { e.preventDefault(); toggle(); } if (e.code === 'ArrowRight') { t = Math.min(total, t + 1 / 30); show(); } if (e.code === 'ArrowLeft') { t = Math.max(0, t - 1 / 30); show(); } });
+  $('scrub').oninput = (e) => jump((e.target.value / 1000) * total);
+  addEventListener('keydown', (e) => { if (e.code === 'Space') { e.preventDefault(); toggle(); } if (e.code === 'ArrowRight') jump(t + 1 / 30); if (e.code === 'ArrowLeft') jump(t - 1 / 30); });
   show();
 });
 })();

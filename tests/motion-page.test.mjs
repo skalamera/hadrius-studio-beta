@@ -58,3 +58,16 @@ test('the page escapes a closing script tag and substitutes every asset base', (
   assert.equal(html.match(/<\/script>/g).length, 1);
   assert.ok(html.includes('\\u003c/script>'));
 });
+
+test('the bridge preview gets a take URL per voiced scene and the music URL; without the options nothing is added', async () => {
+  const { exec } = fakeExec();
+  const withMusic = { ...spec('e'), music: 'assets/music_upbeat.wav' };
+  withMusic.scenes = [{ ...withMusic.scenes[0], audio: '/a/e-0.mp3', audioDur: 1 }, ...withMusic.scenes.slice(1), { id: 's03', type: 'step', image: '/a/e-3.png', audio: null }];
+  const live = await buildPageSpec(withMusic, { ...opts(exec), audioUrl: (s) => (s.id === 's02' ? null : `/motion/X/take/${s.id}`), musicUrl: '/motion/X/music' });
+  assert.deepEqual(live.scenes.map((s) => s.audioUrl ?? null), ['/motion/X/take/title', '/motion/X/take/s01', null, null]);
+  assert.equal(live.musicUrl, '/motion/X/music');
+  const cli = await buildPageSpec(withMusic, opts(exec));
+  assert.equal(cli.scenes.some((s) => 'audioUrl' in s), false);
+  assert.equal('musicUrl' in cli, false);
+  assert.equal('musicUrl' in (await buildPageSpec(spec('e'), { ...opts(exec), musicUrl: '/m' })), false);   // no music in the spec, no URL
+});

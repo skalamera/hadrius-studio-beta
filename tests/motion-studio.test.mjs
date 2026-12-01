@@ -235,3 +235,40 @@ test('the list shows Motion-only projects and reports a damaged one without fail
   assert.deepEqual([by['Only-Motion'].kind, by['Only-Motion'].hasSpec, by.Broken.damaged, by.Demo.kind], ['motion', true, true, 'classic']);
   assert.match(by.Broken.reason, /damaged/);
 });
+
+test('the preview wires each voiced take and the music bed, and the music route serves only the shared track or a project file', async (t) => {
+  const { call, base, root } = await studio(t);
+  await call('POST', '/motion/Demo');
+  const file = path.join(root, 'out/_motion/Demo/spec.json');
+  const put = (over) => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), ...over }, null, 1));
+  const w = (rel, data) => { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, data); };
+  w('assets/music_upbeat.wav', 'RIFF0123456789');
+  w('assets/music_bed.wav', 'RIFFother');
+  w('out/_motion/Demo/bed.wav', 'RIFFown');
+  w('out/Other/secret.wav', 'RIFFsecret');
+  const page = async () => { const html = await (await fetch(`${base}/motion/Demo/preview`)).text(); return JSON.parse(/window\.__SPEC__ = (.*?);<\/script>/s.exec(html)[1]); };
+  // music: null -> no URL and the route refuses
+  let spec = await page();
+  assert.match(spec.scenes[1].audioUrl, /^\/motion\/Demo\/take\/s01\?v=/);
+  assert.equal('audioUrl' in spec.scenes[0], false);
+  assert.equal('musicUrl' in spec, false);
+  assert.equal((await fetch(`${base}/motion/Demo/music`)).status, 404);
+  put({ music: 'assets/music_upbeat.wav' });
+  spec = await page();
+  assert.match(spec.musicUrl, /^\/motion\/Demo\/music\?v=/);
+  const full = await fetch(base + spec.musicUrl);
+  assert.deepEqual([full.status, full.headers.get('content-type'), await full.text()], [200, 'audio/wav', 'RIFF0123456789']);
+  const part = await fetch(`${base}/motion/Demo/music`, { headers: { Range: 'bytes=4-7' } });
+  assert.deepEqual([part.status, part.headers.get('content-range'), await part.text()], [206, 'bytes 4-7/14', '0123']);
+  assert.equal((await fetch(`${base}/motion/Demo/music/x`)).status, 404);
+  put({ music: 'out/_motion/Demo/bed.wav' });
+  assert.equal(await (await fetch(`${base}/motion/Demo/music`)).text(), 'RIFFown');
+  for (const music of ['assets/music_bed.wav', 'out/Other/secret.wav', 'out/_motion/Demo/missing.wav']) {
+    put({ music });
+    assert.equal((await fetch(`${base}/motion/Demo/music`)).status, 404, music);
+    assert.equal('musicUrl' in (await page()), false, music);
+  }
+  // A line edited but not voiced yet keeps its old take out of the preview.
+  const cur = JSON.parse(fs.readFileSync(file, 'utf8')); cur.scenes[1].narration = 'Changed, not voiced.'; fs.writeFileSync(file, JSON.stringify(cur));
+  assert.equal('audioUrl' in (await page()).scenes[1], false);
+});

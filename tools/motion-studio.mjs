@@ -12,7 +12,8 @@
 // (classicRenderRunning) exclude each other.
 //
 // Instance shape (M2 plan 3.8, reconciled with main plan 10.1 item 3, which wins): the instance returns
-// { handle, reserve, held, persistSpec, read, readSpec, writeSpec, dirOf, lookup, rendering, building, busy, cancel, store }.
+// { handle, reserve, held, persistSpec, read, readSpec, writeSpec, dirOf, lookup, rendering, building, busy, cancel, store }, plus for M3
+// holds(reservation), renderWith(reservation) (a render under the caller's own reservation), view(id) and classicRendering().
 // 3.8 asks for `writeSpec(id, spec)` and `store.write = writeSpec`; here there is no unguarded writer. writeSpec(id, spec,
 // reservation) and store.write(id, spec, reservation) write only under the caller's live reservation for that same id
 // (from reserve(id, kind)), exactly like persistSpec; without one they throw and write nothing.
@@ -118,6 +119,11 @@ export function createMotionStudio(deps) {
   const specFile = (id) => path.join(dirOf(id), 'spec.json');
   const abs = (p) => (path.isAbsolute(p) ? p : path.resolve(REPO_ROOT, p));
   const inside = (p, base = REPO_ROOT) => { const r = path.relative(base, p); return !r.startsWith('..') && !path.isAbsolute(r); };
+  // The preview's music bed: only the shared repo track or a file inside the project's own folder, else null.
+  const musicOf = (id, spec) => {
+    const m = typeof spec?.music === 'string' && !path.isAbsolute(spec.music) ? abs(spec.music) : null;
+    return m && (m === abs(SHARED_MUSIC) || inside(m, dirOf(id))) && fs.existsSync(m) && fs.statSync(m).isFile() ? m : null;
+  };
   // A project is valid when its spec parses, has scenes, and every asset it names stays in the repo; a draft's assets
   // (made only by the builder) stay inside the draft, apart from the shared music bed.
   function validProject(id, spec) {
@@ -215,15 +221,30 @@ export function createMotionStudio(deps) {
       eligible: !!classic?.eligible, convertible: !!classic?.eligible, reason: classic?.reason || null } };
   }
 
+  // The base project view GET /motion/:id answers (M3's review extends it), or null when the id is not a project. A draft
+  // still building, or a classic video with no project, is left to this module's own route.
+  function view(name) {
+    const found = lookup(name);
+    if (!found?.cur) return null;
+    const { cur, video } = found;
+    return { ok: true, id: name, video, spec: cur.spec, version: cur.version, revision: readRevision(name), held: held(name),
+      render: renderInfo(name, cur), job: publicJob(name), build: publicBuild(builds.get(name) || null), costs: readCosts(name) };
+  }
+
   // ---- one render at a time, holding its project's reservation until it ends ----
   let job = { name: null, status: 'idle' }, child = null;
   const publicJob = (name) => (name && job.name !== name ? { name, status: 'idle' } : { name: job.name, status: job.status, phase: job.phase || null, frames: job.frames || null, startedAt: job.startedAt || null, finishedAt: job.finishedAt || null, error: job.error || null });
   const rendering = (id) => job.status === 'rendering' && (!id || job.name === id);
 
-  function start(reservation, maxCharacters) {
+  // keep: the caller (the review's Save) owns the reservation and releases it itself after the child has exited.
+  // Resolves { code, status, error } once the child has closed (or failed to start).
+  function start(reservation, maxCharacters, { keep = false } = {}) {
     const name = reservation.id;
     job = { name, status: 'rendering', phase: 'Starting', frames: null, startedAt: Date.now(), finishedAt: null, error: null, log: [] };
-    try { child = spawnRender(specFile(name), maxCharacters); } catch (e) { reservation.release(); job.status = 'failed'; job.error = String(e?.message || e); throw e; }
+    let settle;
+    const done = new Promise((r) => { settle = r; });
+    try { child = spawnRender(specFile(name), maxCharacters); } catch (e) { if (!keep) reservation.release(); job.status = 'failed'; job.error = String(e?.message || e); throw e; }
+    child.on('error', (e) => { if (job.name === name && job.status === 'rendering') { job.status = 'failed'; job.error = String(e?.message || e); } child = null; job.finishedAt = Date.now(); if (!keep) reservation.release(); settle({ code: null, status: 'failed', error: job.error }); });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => {
@@ -235,12 +256,21 @@ export function createMotionStudio(deps) {
       }
     });
     child.on('close', (code) => {
-      child = null; job.finishedAt = Date.now(); reservation.release();
+      child = null; job.finishedAt = Date.now(); if (!keep) reservation.release();
       if (job.status === 'cancelled') return;
       if (code === 0) { job.status = 'done'; job.phase = 'Done'; return; }
       job.status = 'failed';
       job.error = job.log.filter((l) => !l.startsWith('[motion]')).pop() || `The render stopped (exit ${code}).`;
     });
+    child.on('close', () => settle({ code: job.status === 'done' ? 0 : null, status: job.status, error: job.error }));   // after the status above is set
+    return done;
+  }
+  // A render for a caller that already holds this project's live reservation (the review's Save). Refuses while any other
+  // render or build runs; the reservation stays held through the child's exit and is released by the caller.
+  function renderWith(reservation) {
+    if (!live(reservation)) throw new Error('This render has no live reservation for the video, so nothing was rendered.');
+    if (rendering() || classicRenderRunning() || running) throw Object.assign(new Error('Studio is rendering or building another video. Nothing was rendered; try again when it finishes.'), { code: 'BUSY' });
+    return start(reservation, 0, { keep: true });
   }
 
   // ---- drafts: one build at a time. Progress lives in memory; the folder appears only when the build has finished. ----
@@ -453,7 +483,11 @@ export function createMotionStudio(deps) {
       }
       if (req.method === 'GET' && action === 'preview') {
         const base = `/motion/${encodeURIComponent(name)}`;
-        const page = await buildPageSpec(cur.spec, { abs, imageUrl: (s) => `${base}/img/${s.id}`, ...(exec ? { exec } : {}) });
+        // Takes and the music bed play in sync in the preview. A take whose line was edited but not voiced yet is left
+        // out, so old audio never plays under new wording. ?v= keeps a browser from reusing a replaced take.
+        const v = `?v=${encodeURIComponent(cur.version)}`, voiced = (s) => typeof s.audioText !== 'string' || (s.narration || '').trim() === s.audioText.trim();
+        const page = await buildPageSpec(cur.spec, { abs, imageUrl: (s) => `${base}/img/${s.id}`, audioUrl: (s) => (voiced(s) ? `${base}/take/${encodeURIComponent(s.id)}${v}` : null),
+          musicUrl: musicOf(name, cur.spec) ? `${base}/music${v}` : null, ...(exec ? { exec } : {}) });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         return res.end(playerHtml(fs.readFileSync(path.join(REPO_ROOT, 'renderer', 'motion', 'player.html'), 'utf8'), page, '/motion'));
       }
@@ -462,6 +496,7 @@ export function createMotionStudio(deps) {
         if (!ref || !inside(abs(ref))) return send(res, 404, { ok: false, error: 'not found' });
         return sendFile(req, res, abs(ref), action === 'img' ? 'image/png' : 'audio/mpeg');
       }
+      if (req.method === 'GET' && action === 'music' && !arg) { const m = musicOf(name, cur.spec); return m ? sendFile(req, res, m, m.endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav') : send(res, 404, { ok: false, error: 'not found' }); }
       if (req.method === 'GET' && action === 'video.mp4') { const mp4 = mp4Of(name, cur.spec); return mp4 ? sendFile(req, res, mp4, 'video/mp4') : send(res, 404, { ok: false, error: 'not found' }); }
 
       const edits = narrationEdits(cur.spec);
@@ -489,6 +524,8 @@ export function createMotionStudio(deps) {
         }
         let r;
         try { r = reserve(name, 'render'); } catch (e) { if (!busyError(e)) throw e; return undefined; }
+        // Checked again with the reservation held: another render or build may have started during the awaits above.
+        if (rendering() || classicRenderRunning() || running) { r.release(); return send(res, 409, { ok: false, error: 'Studio is rendering or building another video. Nothing was rendered; try again when it finishes.' }); }
         if (readSpec(name)?.version !== cur.version) { r.release(); return send(res, 409, { ok: false, conflict: true, error: 'This video was changed after you opened it. Reload it and try again.' }); }
         start(r, need);
         return send(res, 200, { ok: true });
@@ -504,6 +541,7 @@ export function createMotionStudio(deps) {
   }
   return {
     handle, reserve, held, persistSpec, read, readSpec, writeSpec, dirOf, lookup, rendering, building, busy, cancel,
+    holds: live, renderWith, view, classicRendering: () => !!classicRenderRunning(),
     store: { dir: dirOf, read: readSpec, write: writeSpec },
   };
 }
