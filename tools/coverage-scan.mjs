@@ -81,6 +81,10 @@ export function inferModuleFromScript(script) {
 export const planModel = () => process.env.KBS_PLAN_MODEL || 'claude-sonnet-5';
 export const decisionModel = () => process.env.KBS_DECISION_MODEL || 'claude-sonnet-5';
 export const decisionEffort = () => process.env.KBS_DECISION_EFFORT || null;
+// Studio v2 (the Record tab's chat and everything it builds): one model and one effort for every Claude call. The full
+// model name is pinned, not the `opus` alias, so a future alias move cannot change the model silently.
+export const chatModel = () => process.env.KBS_CHAT_MODEL || 'claude-opus-5-5';
+export const chatEffort = () => process.env.KBS_CHAT_EFFORT || 'high';
 const EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 export function claudeEffortArgs(effort = decisionEffort()) {
   if (!effort) return [];
@@ -225,10 +229,10 @@ function killProcessGroupSoon(child, timeoutMs, signal) {
   return () => { clearTimeout(timer); signal?.removeEventListener?.('abort', killGroup); };
 }
 
-function runClaudeCli(prompt, { maxTurns = 40, timeout = 600000, allowedTools = ALLOWED_TOOLS, noTools = false, systemPrompt = null, addDirs = null, jsonSchema = null, model = planModel(), signal, onMeta } = {}) {
+function runClaudeCli(prompt, { maxTurns = 40, timeout = 600000, allowedTools = ALLOWED_TOOLS, noTools = false, systemPrompt = null, addDirs = null, jsonSchema = null, model = planModel(), effort, signal, onMeta } = {}) {
   return new Promise((resolve, reject) => {
     const args = ['-p', prompt, '--output-format', 'json', '--max-turns', String(maxTurns), '--model', model];
-    args.push(...claudeEffortArgs());
+    args.push(...claudeEffortArgs(effort));   // undefined keeps KBS_DECISION_EFFORT, as every existing caller gets today
     // (not --bare: it skips the settings the keychain login lookup needs and reports "Not logged in")
     if (noTools) args.push('--tools', '', '--strict-mcp-config', '--no-session-persistence');
     else if (allowedTools) args.push('--allowedTools', allowedTools);
@@ -358,7 +362,18 @@ function runAgyCli(prompt, { timeout = 600000, systemPrompt = null, jsonSchema =
   });
 }
 
+/**
+ * `opts.strict`: the Studio v2 flow. Claude CLI only, at `opts.model || chatModel()` and `opts.effort || chatEffort()`;
+ * KBS_AI_PROVIDER and the Codex/Agy fallback are ignored and no --fallback-model is passed, so a Claude failure is thrown
+ * to the caller (an operational hold) instead of being answered by another model. Without it, nothing changes.
+ */
 export async function runClaude(prompt, opts = {}) {
+  if (opts.strict) {
+    const { strict, ...rest } = opts;
+    const model = rest.model || chatModel(), effort = rest.effort || chatEffort();
+    claudeEffortArgs(effort);   // an unknown effort fails here, before any CLI runs
+    return runClaudeCli(prompt, { ...rest, model, effort });
+  }
   const provider = aiProvider();
   if (provider === 'agy' || provider === 'gemini') return runAgyCli(prompt, opts);
   if (provider === 'codex') return runCodexCli(prompt, opts);
