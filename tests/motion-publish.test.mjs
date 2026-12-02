@@ -94,7 +94,7 @@ function world(t, over = {}) {
     getArticle: async (id) => (made.has(id) ? { ...made.get(id) } : basePylon.getArticle(id)),
     uploadAttachment: async (file) => { await hit('uploadAttachment'); return basePylon.uploadAttachment(file); },
     updateBody: async (id, b) => { note('pylon.update', 'pylon'); await hit('updateBody'); return basePylon.updateBody.call(basePylon, id, b); },
-    createPrepared: async (a) => { note('pylon.create', 'pylon'); await hit('createPrepared'); const art = { id: `ART${made.size + 2}`, title: a.title, is_published: false, current_published_content_html: '', current_draft_content_html: a.bodyHtml, collection: a.collectionId }; made.set(art.id, art); calls.push(['createArticle', a.title, a.collectionId]); return art; },
+    createPrepared: async (a) => { note('pylon.create', 'pylon'); await hit('createPrepared'); const art = { id: `ART${made.size + 2}`, title: a.title, is_published: false, current_published_content_html: '', current_draft_content_html: over.pylonNormalize ? pylonLike(a.bodyHtml) : a.bodyHtml, collection: a.collectionId }; made.set(art.id, art); calls.push(['createArticle', a.title, a.collectionId]); return art; },
     deleteArticle: async (id) => { made.delete(id); calls.push(['deleteArticle', id]); } };
   const lib = new Map(Object.entries(over.library || {}).map(([k, v]) => [k, structuredClone(v)]));
   const library = {
@@ -137,6 +137,8 @@ function world(t, over = {}) {
   saveSpec();
   return { root, dir, P, name, w, spec, script, saveSpec, render, files, put, drive, pylon, basePylon, made, lib, state, store, calls, pub, go, tokens, recordings, seen, review, realStudio, scriptPath: (n) => path.join(root, 'scripts', `${n}.script.json`) };
 }
+// What Pylon's editor does to saved HTML (seen on a real article, 2026-12-02).
+const pylonLike = (h) => h.replace(/>\s+</g, '><').replace(/<h2>/g, '<h2 level="2" id="">').replace(/<li>([\s\S]*?)<\/li>/g, '<li><p>$1</p></li>').replace(/<img ([^>]*?)alt=/g, '<img $1data-width="100%" style="width: 100%;" data-align="center" alt=');
 const codes = async (x) => (await x.pub.status(x.name)).refusals.map((r) => r.code);
 const classicLive = (x) => previewBaseIsLive({ video_name: 'Demo', details: { execution: { rebaselineDir: path.join(x.root, 'classic-baseline') } } }, { repo: x.root, drive: x.drive, readScript: () => ({ driveVideoId: 'FILE1' }) });
 
@@ -565,7 +567,7 @@ test('the owner\'s real saved project (copied to a temp repo) publishes, round-t
   const name = 'Add-a-new-employee-in-the-People-directory';
   const x = world(t, { name: 'Placeholder', spec: { output: 'video' } });
   const dest = path.join(x.root, 'out/_motion', name);
-  fs.cpSync(path.join(REPO, 'out/_motion', name), dest, { recursive: true, filter: (src) => !/\/_build(\/|$)|chat\.json$/.test(src) });
+  fs.cpSync(path.join(REPO, 'out/_motion', name), dest, { recursive: true, filter: (src) => !/\/_build(\/|$)|\/publish(\/|$)|chat\.json$|article-review\.json$/.test(src) });   // the real project's own publish attempts and article draft are not part of this test
   fs.mkdirSync(path.join(x.root, 'assets'), { recursive: true }); fs.writeFileSync(path.join(x.root, 'assets/music_upbeat.wav'), 'music bed');
   // The owner may be editing the real project right now: in the COPY only, mark its render as current for this spec.
   const renderFile = path.join(dest, 'render.json');
@@ -632,6 +634,30 @@ test('a failed article create is reported as unknown (never assumed absent); Dri
   assert.equal([...x.files.values()][0].trashed, true);
   assert.deepEqual([x.made.size, x.lib.size, readMotionBaseline(x.root, 'Demo')], [0, 0, null]);
   assert.deepEqual(after.interrupted.map((i) => i.status), ['recovery_required']);
+});
+
+test('Pylon re-serializing the new draft is still the reviewed article; Undo deletes it; a real wording edit is a conflict', async (t) => {
+  const x = world(t, { pylonNormalize: true }); x.render();
+  const { after } = await x.go();
+  assert.equal(after.job.status, 'published', JSON.stringify(after.job));
+  const art = x.made.get('ART2');
+  assert.match(art.current_draft_content_html, /<li><p>Open it\.<\/p><\/li>/, 'the fake stored a re-serialized body, not the bytes sent');
+  const un = await x.pub.unpublish('Demo', {});
+  assert.equal(un.body.ok, true, JSON.stringify(un.body)); assert.equal(x.made.size, 0);
+  const y = world(t, { pylonNormalize: true }); y.render(); await y.go();
+  const a2 = y.made.get('ART2'); a2.current_draft_content_html = a2.current_draft_content_html.replace(/Prepared article/, 'Edited by a person');
+  const un2 = await y.pub.unpublish('Demo', {});
+  assert.equal(un2.body.steps.pylon.outcome, 'conflict'); assert.equal(y.made.size, 1);
+});
+
+test('articleContent ignores Pylon formatting but not wording, media or structure', async () => {
+  const { sameArticle } = await import('../tools/motion-publish.mjs');
+  const ours = '<video src="https://x/v.mp4?a=1&amp;b=2" controls="true"></video>\n<h2>Open it</h2>\n<ol><li><strong>Click</strong> Add.</li></ol>\n<img src="https://x/i.png?k=1&amp;s=2" alt="shot">';
+  const theirs = pylonLike(ours);
+  assert.notEqual(theirs, ours); assert.equal(sameArticle(theirs, ours), true);
+  assert.equal(sameArticle(theirs.replace('Add.', 'Save.'), ours), false);
+  assert.equal(sameArticle(theirs.replace('i.png', 'j.png'), ours), false);
+  assert.equal(sameArticle(theirs.replace('<h2 level="2" id="">Open it</h2>', '<p>Open it</p>'), ours), false);
 });
 
 test('M6 changed nothing under tools/drift', () => {

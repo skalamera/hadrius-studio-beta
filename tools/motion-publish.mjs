@@ -30,6 +30,19 @@ export const MOTION_RENDER_IDENTITY_FILES = Object.freeze(['tools/motion-render.
 export const PUBLISH_MODEL = 'claude-opus-5-5';
 const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
 const unAmp = (s) => String(s ?? '').replace(/&amp;/g, '&');
+// Pylon's editor re-serializes saved HTML (drops whitespace between blocks, adds level/id to headings, wraps list items
+// in <p>, adds width/align attributes to images), so its read-back never equals the bytes we sent. An article is "the
+// same" when its visible text, its media sources (in order) and its heading/list structure are the same; any wording,
+// media or structure edit still differs.
+const decodeHtml = (s) => s.replace(/&nbsp;|&#160;/g, ' ').replace(/&quot;|&#34;/g, '"').replace(/&#39;|&#x27;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+export function articleContent(html) {
+  const s = String(html ?? '');
+  const media = [...s.matchAll(/<(video|img|source|iframe)\b[^>]*?\bsrc\s*=\s*"([^"]*)"/gi)].map((m) => `${m[1].toLowerCase()}:${decodeHtml(m[2])}`);
+  const blocks = [...s.matchAll(/<(h[1-6]|ol|ul|li|blockquote|pre|table|tr|td|th)\b/gi)].map((m) => m[1].toLowerCase());
+  const text = decodeHtml(s.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+  return JSON.stringify({ media, blocks, text });
+}
+export const sameArticle = (a, b) => unAmp(a) === unAmp(b) || articleContent(a) === articleContent(b);
 const json = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DRAFT_ID = /^d[0-9a-f]{12}$/;
@@ -329,7 +342,7 @@ export function createMotionPublisher(deps) {
       c.journal.merge('pylon', { newBody, url: pylon.articleUrl(article), intent: 'patch' });
       await pylon.updateBody(article.id, { bodyHtml: newBody, publish: state.published });
       const after = articleState(await pylon.getArticle(article.id));
-      if (unAmp(after.body) !== unAmp(newBody) || after.published !== state.published) throw new Error('The Pylon article does not show the new video after the update.');
+      if (!sameArticle(after.body, newBody) || after.published !== state.published) throw new Error('The Pylon article does not show the new video after the update.');
       c.journal.merge('pylon', { done: true });
       return;
     }
@@ -349,7 +362,7 @@ export function createMotionPublisher(deps) {
     c.journal.merge('pylon', { articleId: article?.id || null });
     const created = await pylon.getArticle(article.id);
     const st = articleState(created);
-    if (st.published || unAmp(st.body) !== unAmp(bodyHtml)) throw new Error('The new Pylon article is not the draft you reviewed.');
+    if (st.published || !sameArticle(st.body, bodyHtml)) throw new Error('The new Pylon article is not the draft you reviewed.');
     c.journal.merge('pylon', { url: pylon.articleUrl(article), done: true });
   }
   async function stageLibrary(c) {
@@ -501,12 +514,12 @@ export function createMotionPublisher(deps) {
       if (y.mode === 'drive_link') return unchanged('the article was not changed');
       if (y.mode === 'video_src') {
         const st = articleState(await pylon.getArticle(y.articleId));
-        if (unAmp(st.body) === unAmp(y.prevBody)) return unchanged('it already had the previous video');
-        if (!y.newBody || unAmp(st.body) !== unAmp(y.newBody)) return y.newBody ? conflict('the article was edited after this publish, so it was left as it is') : unchanged('the article was not changed (an uploaded video file may remain in Pylon)');
+        if (sameArticle(st.body, y.prevBody)) return unchanged('it already had the previous video');
+        if (!y.newBody || !sameArticle(st.body, y.newBody)) return y.newBody ? conflict('the article was edited after this publish, so it was left as it is') : unchanged('the article was not changed (an uploaded video file may remain in Pylon)');
         if (st.pendingDraft || st.pendingReview) return conflict('the article has unpublished edits or a review now, so it was left as it is');
         await pylon.updateBody(y.articleId, { bodyHtml: y.prevBody, publish: y.wasPublished });
         const back = articleState(await pylon.getArticle(y.articleId));
-        if (unAmp(back.body) !== unAmp(y.prevBody) || back.published !== y.wasPublished || back.pendingDraft || back.pendingReview) throw new Error('the previous article did not read back');
+        if (!sameArticle(back.body, y.prevBody) || back.published !== y.wasPublished || back.pendingDraft || back.pendingReview) throw new Error('the previous article did not read back');
         return restored('the previous video is back in the article (the uploaded file may remain in Pylon)');
       }
       if (y.mode !== 'created') return unchanged('no article was created (uploaded files may remain in Pylon)');
@@ -514,7 +527,7 @@ export function createMotionPublisher(deps) {
       const a = await pylon.getArticle(y.articleId);
       if (!a) return unchanged('the draft is already gone');
       const st = articleState(a);
-      if (a.is_published || unAmp(st.body) !== unAmp(y.newBody) || (a.title !== undefined && a.title !== y.title)) return conflict('the new article was edited or published, so it was not deleted');
+      if (a.is_published || !sameArticle(st.body, y.newBody) || (a.title !== undefined && a.title !== y.title)) return conflict('the new article was edited or published, so it was not deleted');
       await pylon.deleteArticle(y.articleId);
       if (await pylon.getArticle(y.articleId)) throw new Error('the draft article was not deleted');
       return restored('the draft article was deleted (uploaded files may remain in Pylon)');
