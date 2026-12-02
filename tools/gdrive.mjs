@@ -9,6 +9,7 @@
 // storage quota). One-time setup to obtain GOOGLE_REFRESH_TOKEN is documented in README/setup.sh.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 // Read lazily (not as top-level consts) — these are per-user secrets with no safe default, unlike
 // pylon.mjs's IDs which fall back to hardcoded values. A top-level read would run at import time,
@@ -148,8 +149,11 @@ export async function googleSheetCsv(spreadsheetId, gid) {
  * Simple (non-resumable) multipart upload — fine for walkthrough videos, which run well under
  * Drive's ~5GB ceiling for it.
  */
-export async function googleDriveUploadVideo(filePath, title, module, { existingId } = {}) {
+// createOnly (Motion publish, tools/motion-publish.mjs): a new file only. Its preflight found no file to replace, so a
+// file with this name appearing since is refused instead of silently replaced. Classic callers never pass it.
+export async function googleDriveUploadVideo(filePath, title, module, { existingId, createOnly = false } = {}) {
   if (!googleDriveConfigured()) throw new Error('Google Drive is not configured (GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET/GOOGLE_REFRESH_TOKEN missing from .env)');
+  if (createOnly && existingId) throw new Error('createOnly cannot replace an existing file id.');
   const accessToken = await getAccessToken();
   const { folderId: overrideFolderId } = creds();
   const folderId = overrideFolderId || googleDriveFolderForModule(module);
@@ -157,6 +161,7 @@ export async function googleDriveUploadVideo(filePath, title, module, { existing
 
   let target = existingId ? await googleDriveGetLiveFile(existingId, accessToken) : null;
   if (!target) target = await googleDriveFindByName(fileName, folderId, accessToken);
+  if (createOnly && target) throw new Error('A video with this name appeared on Google Drive after the publish was reviewed. Nothing was replaced.');
 
   // supportsAllDrives is a no-op for a plain My Drive folder but required for a Shared Drive
   // folder — cheap to always send.
@@ -554,4 +559,122 @@ export async function googleDriveDeleteDeck(deckId) {
     if (!r.ok && r.status !== 404) throw new Error(`Google Drive delete failed: ${r.status}`);
   }
   return files.length;
+}
+
+// ---- Motion publish (tools/motion-publish.mjs) ----
+/** The video a publish titled `title` in `module` would replace by name, or null. Read-only (the same lookup
+ *  googleDriveUploadVideo does). */
+export async function googleDriveFindVideo(title, module) {
+  if (!googleDriveConfigured()) return null;
+  return googleDriveFindByName(`${title}.mp4`, creds().folderId || googleDriveFolderForModule(module), await getAccessToken());
+}
+
+/** Move a file to the Drive trash (restorable for 30 days): the undo of a publish that created the file. Read back. */
+export async function googleDriveTrashFile(fileId, { authorizedFetch = googleDriveAuthorizedFetch } = {}) {
+  const r = await authorizedFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=id,trashed`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.trashed) throw new Error(`Google Drive could not move the file to the trash: ${d.error?.message || r.status}`);
+  return d;
+}
+
+// ---- Motion project bundles (tools/motion-bundle.mjs): Hadrius Academy/_motion/<name>/ ----
+// One folder per video: files named <sha256><ext> that are only ever added, plus manifest.json, replaced in place (each
+// earlier revision pinned keepForever first, so an earlier version can be made current again). Reads never create
+// anything; every write checks canWrite (the designated publisher Mac). authorizedFetch is injectable for tests.
+const MOTION_FOLDER_NAME = '_motion';
+const MOTION_MIME = { '.png': 'image/png', '.mp3': 'audio/mpeg', '.mp4': 'video/mp4', '.wav': 'audio/wav', '.json': 'application/json' };
+export function googleDriveMotionStore({ canWrite = () => false, authorizedFetch = googleDriveAuthorizedFetch, rootFolderId = HADRIUS_ACADEMY_FOLDER_ID, now = () => Date.now() } = {}) {
+  const api = 'https://www.googleapis.com/drive/v3/files', up = 'https://www.googleapis.com/upload/drive/v3/files';
+  const guard = () => { if (!canWrite()) throw new Error('This Mac is not the Motion publisher, so nothing was written to Google Drive.'); };
+  const call = async (url, init, what) => { const r = await authorizedFetch(url, init); const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(`Google Drive ${what} failed: ${d.error?.message || r.status}`); return d; };
+  const bytes = async (url, what) => { const r = await authorizedFetch(url, {}); if (!r.ok) throw new Error(`Google Drive ${what} failed: ${r.status}`); return Buffer.from(await r.arrayBuffer()); };
+  const quote = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const list = async (query) => {
+    const files = []; let pageToken;
+    do {
+      const params = new URLSearchParams({ q: query, fields: 'nextPageToken,files(id,name)', pageSize: '1000', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true', ...(pageToken ? { pageToken } : {}) });
+      const page = await call(`${api}?${params}`, {}, 'Motion folder listing');
+      files.push(...(page.files || [])); pageToken = page.nextPageToken;
+    } while (pageToken);
+    return files;
+  };
+  const uniqueFolder = async (name, parent, create) => {
+    const matches = await list(`name = '${quote(name)}' and '${quote(parent)}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`);
+    if (matches.length > 1) throw new Error('Google Drive has two Motion folders with the same name; they need a manual check.');
+    if (matches.length) return matches[0].id;
+    if (!create) return null;
+    guard();
+    return (await call(`${api}?supportsAllDrives=true&fields=id`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, parents: [parent], mimeType: 'application/vnd.google-apps.folder' }) }, 'Motion folder create')).id;
+  };
+  const folder = async (name, create) => { const root = await uniqueFolder(MOTION_FOLDER_NAME, rootFolderId, create); return root ? uniqueFolder(name, root, create) : null; };
+  const seen = new Map();
+  const names = async (name, fresh = false) => {
+    const hit = seen.get(name);
+    if (!fresh && hit && now() - hit.at < 30000) return hit.files;
+    const id = await folder(name, false), files = new Map();
+    for (const f of id ? await list(`'${quote(id)}' in parents and trashed = false`) : []) { if (files.has(f.name)) throw new Error('Google Drive has two Motion files with the same name; they need a manual check.'); files.set(f.name, f.id); }
+    seen.set(name, { at: now(), files });
+    return files;
+  };
+  const md5 = (buf) => crypto.createHash('md5').update(buf).digest('hex');
+  const create = async (name, fileName, buf, mime) => {
+    guard();
+    const boundary = `hadrius-studio-${crypto.randomBytes(8).toString('hex')}`, parent = await folder(name, true);
+    const body = Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: fileName, parents: [parent] })}\r\n--${boundary}\r\nContent-Type: ${mime}\r\n\r\n`), buf, Buffer.from(`\r\n--${boundary}--`)]);
+    const made = await call(`${up}?uploadType=multipart&supportsAllDrives=true&fields=id,md5Checksum,headRevisionId`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body }, `upload of ${fileName}`);
+    seen.delete(name);
+    if (made.md5Checksum !== md5(buf)) throw new Error(`Google Drive stored ${fileName} with different bytes than were sent.`);
+    return made;
+  };
+  const replace = (fileId, buf, what) => { guard(); return call(`${up}/${encodeURIComponent(fileId)}?uploadType=media&supportsAllDrives=true&fields=id,headRevisionId,md5Checksum`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: buf }, what); };
+  let writerTail = Promise.resolve();
+  return {
+    async withWriter(fn) {
+      guard();
+      const previous = writerTail; let release; writerTail = new Promise((r) => { release = r; });
+      await previous; try { return await fn(); } finally { release(); }
+    },
+    async head(name) {
+      const id = (await names(name, true)).get('manifest.json');
+      if (!id) return null;
+      const meta = await call(`${api}/${encodeURIComponent(id)}?supportsAllDrives=true&fields=id,headRevisionId,trashed`, {}, 'manifest lookup');
+      if (meta.trashed) return null;
+      let manifest;
+      try { manifest = JSON.parse((await bytes(`${api}/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`, 'manifest download')).toString('utf8')); } catch (e) { if (/failed/.test(e.message)) throw e; throw new Error('The Motion manifest on Google Drive is not valid JSON.'); }
+      const after = await call(`${api}/${encodeURIComponent(id)}?supportsAllDrives=true&fields=id,headRevisionId,trashed`, {}, 'manifest snapshot readback');
+      if (after.trashed || after.headRevisionId !== meta.headRevisionId) throw new Error('The Motion manifest changed while it was being read; try again.');
+      return { fileId: id, revisionId: meta.headRevisionId, manifest };
+    },
+    async has(name) { return new Set((await names(name, true)).keys()); },
+    async putBlob(name, blob, filePath) { await create(name, blob, fs.readFileSync(filePath), MOTION_MIME[path.extname(blob)] || 'application/octet-stream'); },
+    async readBlob(name, blob) { const id = (await names(name)).get(blob); if (!id) throw new Error('A bundle file is missing on Google Drive.'); return bytes(`${api}/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`, 'blob download'); },
+    async getBlob(name, blob, dest) {
+      const id = (await names(name)).get(blob);
+      if (!id) throw new Error(`The project on Google Drive is missing one of its files (${blob}).`);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(`${dest}.part`, await bytes(`${api}/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`, `download of ${blob}`));
+      fs.renameSync(`${dest}.part`, dest);
+    },
+    async putManifest(name, manifest, { fileId = null } = {}) {
+      guard();
+      const buf = Buffer.from(JSON.stringify(manifest, null, 1));
+      if (!fileId) { const made = await create(name, 'manifest.json', buf, 'application/json'); return { fileId: made.id, revisionId: made.headRevisionId, previousRevisionId: null }; }
+      const before = await call(`${api}/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=headRevisionId`, {}, 'manifest lookup');
+      await call(`${api}/${encodeURIComponent(fileId)}/revisions/${encodeURIComponent(before.headRevisionId)}?fields=id,keepForever`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keepForever: true }) }, 'manifest revision keep');
+      const after = await replace(fileId, buf, 'manifest update');
+      if (after.md5Checksum && after.md5Checksum !== md5(buf)) throw new Error('Google Drive stored the manifest with different bytes than were sent.');
+      seen.delete(name);
+      return { fileId, revisionId: after.headRevisionId, previousRevisionId: before.headRevisionId };
+    },
+    async restoreManifest(name, { fileId, revisionId }) {
+      guard();
+      seen.delete(name);
+      if (!revisionId) {
+        const d = await call(`${api}/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=id,trashed`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }) }, 'manifest trash');
+        if (!d.trashed) throw new Error('Google Drive did not move the manifest to the trash.');
+        return d;
+      }
+      return replace(fileId, await bytes(`${api}/${encodeURIComponent(fileId)}/revisions/${encodeURIComponent(revisionId)}?alt=media`, 'manifest revision download'), 'manifest restore');
+    },
+  };
 }

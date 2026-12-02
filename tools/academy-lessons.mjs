@@ -125,7 +125,9 @@ const colLetter = (i) => { let s = ''; for (i++; i > 0; i = Math.floor((i - 1) /
  * tab, and needs exactly one lesson whose title matches. Never overwrites a different link
  * already in the cell. Returns { status: 'written'|'already'|'conflict'|'no-match'|'ambiguous', ... }.
  */
-export async function recordAcademyVideoLink({ title, module, url }) {
+// opts (Motion publish only; classic callers pass none and behave exactly as before): onIntent({ cell, previous }) runs
+// right before the write so the caller can journal what it is about to change; verify reads the cell back after it.
+export async function recordAcademyVideoLink({ title, module, url }, { onIntent = null, verify = false, api = googleSheetsApi } = {}) {
   const key = normLesson(title);
   if (!key || !url) return { status: 'no-match' };
   const mod = String(module || '').trim().toLowerCase();
@@ -133,7 +135,7 @@ export async function recordAcademyVideoLink({ title, module, url }) {
   const hits = [];
   for (const [i, t] of ordered.entries()) {
     const range = encodeURIComponent(`'${t.tab}'!A1:Z400`);
-    const { values = [] } = await googleSheetsApi(`${ACADEMY_SHEET_ID}/values/${range}`);
+    const { values = [] } = await api(`${ACADEMY_SHEET_ID}/values/${range}`);
     const header = (values[0] || []).map((h) => String(h).trim().toLowerCase());
     const ti = header.indexOf('lesson title'), li = header.indexOf(t.linkColumn.toLowerCase());
     if (ti < 0 || li < 0) continue;
@@ -155,7 +157,28 @@ export async function recordAcademyVideoLink({ title, module, url }) {
   if (/^https?:\/\//i.test(h.current)) {
     return sameFile(h.current, url) ? { status: 'already', cell } : { status: 'conflict', cell, current: h.current };
   }
-  await googleSheetsApi(`${ACADEMY_SHEET_ID}/values/${encodeURIComponent(cell)}?valueInputOption=USER_ENTERED`, { method: 'PUT', body: { values: [[url]] } });
+  if (onIntent) await onIntent({ cell, previous: h.current, status: 'attempting' });
+  await api(`${ACADEMY_SHEET_ID}/values/${encodeURIComponent(cell)}?valueInputOption=USER_ENTERED`, { method: 'PUT', body: { values: [[url]] } });
   cache = { at: 0, data: null }; // next /academy-lessons read shows it as done
+  if (verify) {
+    const back = await api(`${ACADEMY_SHEET_ID}/values/${encodeURIComponent(cell)}`);
+    if (String(back.values?.[0]?.[0] ?? '').trim() !== url) throw new Error('The Academy sheet link was written but did not read back.');
+    return { status: 'written', cell, lesson: h.lesson, previous: h.current };
+  }
   return { status: 'written', cell, lesson: h.lesson };
+}
+
+/** Undo of recordAcademyVideoLink: put back what the cell held, only while it still holds the link that was written. */
+export async function clearAcademyVideoLink({ cell, url, previous = '' }, { api = googleSheetsApi } = {}) {
+  if (!cell || !url) return { status: 'no-match' };
+  const at = `${ACADEMY_SHEET_ID}/values/${encodeURIComponent(cell)}`;
+  const { values = [] } = await api(at);
+  const current = String(values[0]?.[0] ?? '').trim();
+  if (current === String(previous).trim()) return { status: 'already', cell };
+  if (current !== url) return { status: 'conflict', cell, current };
+  await api(`${at}?valueInputOption=RAW`, { method: 'PUT', body: { values: [[previous]] } });
+  cache = { at: 0, data: null };
+  const back = await api(at);
+  if (String(back.values?.[0]?.[0] ?? '').trim() !== String(previous).trim()) throw new Error('The Academy sheet cell did not read back after it was put back.');
+  return { status: 'cleared', cell };
 }

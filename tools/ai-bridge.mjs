@@ -6,6 +6,7 @@
 //
 // Run: node tools/ai-bridge.mjs   (leave it running while using the side panel's "Draft with AI")
 import http from 'node:http';
+import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -13,21 +14,26 @@ import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ALLOWED_MODULES, canonicalModule, inferModuleFromScript, claudeEnv, extractJson, GROUNDING_CONTRACT, assessGrounding, CLAUDE_NOT_CONNECTED_MSG, CLAUDE_MISSING_MSG, isClaudeAuthError, claudeConnectionError, runCodex, runAgy, runClaude, chatModel, chatEffort, codebaseReachable } from './coverage-scan.mjs';
 import { claudeThenCodex } from './model-fallback.mjs';
-import { pylonGetArticle, pylonUpdateArticleBody, pylonUploadAttachment, pylonCreateArticle, pylonCollectionForModule, pylonListArticles, pylonArticleUrl, PYLON_MODULE_COLLECTION_MAP, PYLON_KNOWLEDGE_BASE_ID, PYLON_COLLECTION_ID, PYLON_OTHER_COLLECTION_ID, checkPylon, resetPylonState } from './pylon.mjs';
+import { pylonGetArticle, pylonUpdateArticleBody, pylonUploadAttachment, pylonCreateArticle, pylonDeleteArticle, pylonCollectionForModule, pylonListArticles, pylonArticleUrl, PYLON_MODULE_COLLECTION_MAP, PYLON_KNOWLEDGE_BASE_ID, PYLON_COLLECTION_ID, PYLON_OTHER_COLLECTION_ID, checkPylon, resetPylonState } from './pylon.mjs';
 import { runPrWatch, FRONTEND_REPO } from './pr-watch.mjs';
-import { googleDriveAuthorizedFetch, googleDriveConfigured, googleDriveUploadVideo, checkGoogleDrive, googleDriveProcessingStatus, googleDriveUploadRecording, googleDriveDownloadRecording, googleDriveUploadDeck, googleDriveListDeckFiles, googleDriveFetchFile, googleDriveDeleteDeck, SLIDE_DECKS_FOLDER_ID, resetGoogleDriveState } from './gdrive.mjs';
-import { getAcademyLessons, recordAcademyVideoLink } from './academy-lessons.mjs';
+import { googleDriveAuthorizedFetch, googleDriveConfigured, googleDriveUploadVideo, checkGoogleDrive, googleDriveProcessingStatus, googleDriveUploadRecording, googleDriveDownloadRecording, googleDriveUploadDeck, googleDriveListDeckFiles, googleDriveFetchFile, googleDriveDeleteDeck, SLIDE_DECKS_FOLDER_ID, resetGoogleDriveState, googleDriveFindVideo, googleDriveTrashFile, googleDriveMotionStore } from './gdrive.mjs';
+import { getAcademyLessons, recordAcademyVideoLink, clearAcademyVideoLink } from './academy-lessons.mjs';
 import { createDeckStudio } from './deck-studio.mjs';
 import { createMotionStudio, freshElevenLabsCredits } from './motion-studio.mjs';
 import { createMotionReview, pngSize } from './motion-review.mjs';
 import { createMotionOpen } from './motion-open.mjs';
 import { createMotionChat } from './motion-chat.mjs';
+import { createMotionPublisher, originRecord } from './motion-publish.mjs';
+import { createMotionBundleAdapter } from './motion-bundle.mjs';
+import { createMotionRecordingUploader } from './motion-recording-upload.mjs';
+import { classicRenderRefusal } from './motion-script.mjs';
 import { createConnectors } from './connectors.mjs';
 import { MOTION_MODEL, MOTION_EFFORT } from './motion-chat-policy.mjs';
 import { withSlideImage, slideVisionOptions, visionPrompt } from './motion-chat-vision.mjs';
 import { createJobsClient, serviceUrlFrom } from './drift/jobs.mjs';
 import { createSlackClient, submitDriftJob as submitDriftJobCore } from './drift/slack.mjs';
 import { executeJob as executeDriftJob, pollOnce as pollDriftJobsOnce, rollbackJob as rollbackDriftJob, localJobState as driftLocalJobState } from './drift/executor.mjs';
+import { acquireLock as acquireDriftLock, DEFAULT_STATE_ROOT as DRIFT_EXEC_STATE_ROOT } from './drift/executor.mjs';
 import { createDriveClient as createDriftDriveClient, createPylonClient as createDriftPylonClient, createLibraryClient as createDriftLibraryClient } from './drift/publish.mjs';
 import { buildDriftMessage } from './drift/slack.mjs';
 import { prepareSubmissions, dedupeAgainst, humanSummary, blocksToText } from './drift/weekly-submit.mjs';
@@ -484,7 +490,9 @@ async function backfillRecipeStartUrl(script) {
 // links: the Recorded tab lost its "Load script" / Drive links, and the next render couldn't find
 // the Drive file to update in place. Keep whatever the saved copy already had unless the incoming
 // script sets the field itself.
-const PUBLISH_LINK_FIELDS = ['pylonArticleId', 'pylonArticleUrl', 'driveVideoId', 'driveVideoUrl'];
+// engine and motionPublish ride along too (M6): the classic editor's copy does not know a script became a Motion video,
+// and a Save from it must not drop the mark drift and the Studio page read.
+const PUBLISH_LINK_FIELDS = ['pylonArticleId', 'pylonArticleUrl', 'driveVideoId', 'driveVideoUrl', 'engine', 'motionPublish'];
 async function carryOverPublishLinks(script) {
   // A Spanish translation (and its own Drive link) rides on the same script; an older panel's save
   // without it must not drop it either (tools/translation.mjs carryOverTranslations).
@@ -2285,9 +2293,14 @@ const motionVoiceList = async () => {
   return [...NARRATION_VOICES.map((v) => ({ value: v.value, label: v.label })), ...customVoices.map((v) => ({ value: `el:${v.id}`, label: v.label }))]
     .filter((v) => /^el:[A-Za-z0-9]{20}$/.test(v.value) && !seen.has(v.value) && seen.add(v.value));
 };
+// M6: the shared Motion project store (Hadrius Academy/_motion/<name>/ on Drive). Reads never create anything; writes only on
+// the publisher Mac (KBS_MOTION_PUBLISHER_HOST = this hostname, or unset on a single-publisher setup).
+const motionWriterAllowed = () => { const host = repoEnv('KBS_MOTION_PUBLISHER_HOST'); return !host || host === os.hostname(); };
+const motionBundleStore = googleDriveMotionStore({ canWrite: motionWriterAllowed });
 const motionOpen = createMotionOpen({
   REPO_ROOT, studio: motionStudio, review: motionReview, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI,
   getScript: motionSavedScript, voices: motionVoiceList, defaultVoice: DEFAULT_NARRATION_VOICE, fetchRecording: fetchRecordingFromDrive,
+  bundle: createMotionBundleAdapter({ store: motionBundleStore, configured: googleDriveConfigured }), originOf: (shared) => originRecord(shared),
 });
 // M5 chat (tools/motion-chat.mjs): describe -> clarify -> grounded plan -> approve -> Hadrius Academy capture -> M2 build
 // -> M3 review, and the per-slide visual chat. Every Claude call is the Claude CLI pinned to claude-opus-5-5 at high
@@ -2328,6 +2341,43 @@ const motionChat = createMotionChat({
   },
 });
 
+// M6 publish (tools/motion-publish.mjs): GET/POST /motion/:id/publish, /publish/prepare, /publish/video.mp4 and POST
+// /motion/:id/unpublish. Publishing is its own reviewed step after Save (never automatic): the request is bound to the
+// exact MP4 SHA-256 and the server-built review hash, and every replace needs its own confirmation token. It writes where
+// a classic render writes (Drive in place with the old revision kept, the Pylon article's video only or a new reviewed
+// draft, the shared script + scripts/ mirror, the Academy sheet) plus the project bundle and the drift baseline, journaled
+// for Undo. The article text is drafted only by POST /prepare: strict Claude claude-opus-5-5 at high effort, no fallback,
+// and a draft whose actual model differs is refused.
+const motionLibraryGet = async (name) => {
+  try {
+    const r = await libraryFetch('GET', { name, fresh: String(Date.now()) }), item = r.item || (r.items || []).find((i) => i.name === name);
+    return item?.script ? { script: item.script, updatedBy: item.updated_by || null, updatedAt: item.updated_at || null } : null;
+  } catch (e) { if (/not found/i.test(String(e?.message || ''))) return null; throw e; }
+};
+async function draftMotionArticle({ title, slides, sourceFile }) {
+  let meta = null;
+  const result = await runClaude(buildKbArticlePrompt(title, slides, sourceFile || undefined), { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, allowedTools: MOTION_CLAUDE_TOOLS, maxTurns: 40, timeout: 600000, onMeta: (m) => { meta = m; } });
+  return { result, model: meta?.model || null, turns: meta?.turns ?? null };
+}
+const motionPublish = createMotionPublisher({
+  REPO_ROOT, studio: motionStudio, reviewService: motionReview, store: motionBundleStore, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI, log: (m) => console.log(m),
+  writerAllowed: motionWriterAllowed, draftArticle: draftMotionArticle, collectionFor: pylonCollectionForModule,
+  classicBusy: (name) => !!render.running || (render.name === name && [render.drive, render.pylon].some((x) => x?.status === 'pending')),
+  driftLock: () => acquireDriftLock(path.join(DRIFT_EXEC_STATE_ROOT, 'executor.lock')),
+  driveConnected: () => checkGoogleDrive({ maxAgeMs: 0 }), libraryConfigured: () => !!LIBRARY_SECRET, pylonConnected: () => checkPylon({ maxAgeMs: 0 }),
+  drive: createDriftDriveClient({ fetchAuthorized: googleDriveAuthorizedFetch }),
+  uploadVideo: googleDriveUploadVideo, findVideo: googleDriveFindVideo, trashFile: (id) => googleDriveTrashFile(id),
+  uploadRecordings: createMotionRecordingUploader({ uploadRecording: googleDriveUploadRecording, downloadRecording: googleDriveDownloadRecording }),
+  pylon: {
+    getArticle: async (id) => { try { return await pylonGetArticle(id); } catch (e) { if (/\b404\b|not found/i.test(String(e?.message || ''))) return null; throw e; } },
+    uploadAttachment: pylonUploadAttachment, updateBody: pylonUpdateArticleBody, articleUrl: pylonArticleUrl, deleteArticle: pylonDeleteArticle,
+    createPrepared: ({ title, bodyHtml, collectionId }) => pylonCreateArticle({ title, bodyHtml, collectionId, isPublished: false }),
+  },
+  library: { get: motionLibraryGet, put: (script) => libraryFetch('POST', null, { script, updated_by: WHOAMI }), remove: (name) => libraryFetch('DELETE', { name }) },
+  scriptPath: driftScriptPath, resolveModule: async (name, script) => (await resolveScriptModule(name, script)).module, formatTitle: formatHumanTitle, driveTitleFor,
+  sheet: { record: recordAcademyVideoLink, clear: clearAcademyVideoLink },
+});
+
 // Studio page Connectors modal (tools/connectors.mjs): GET /connectors (every connection's status), Terminal sign-ins,
 // the Google Drive OAuth loopback, and verified Pylon/ElevenLabs keys. Writes only GOOGLE_REFRESH_TOKEN, PYLON_API_TOKEN
 // and ELEVENLABS_API_KEY to .env (atomic, 0600), then updates process.env and the caches so no restart is needed.
@@ -2355,6 +2405,7 @@ const server = http.createServer(async (req, res) => {
     if (motionChat.owns(u)) return motionChat.handle(req, res, u);          // /motion/chat/** and /motion/:id/slides/:sceneId/chat (M5)
     if (motionOpen.owns(u)) return motionOpen.handle(req, res, u);          // /motion/open and /motion/:id/revoice-all (M4)
     if (await motionOpen.guard(req, res, u)) return undefined;              // whole-video voicing hold, narration lock
+    if (motionPublish.owns(u)) return motionPublish.handle(req, res, u);    // /motion/:id/publish[/prepare|/video.mp4], /unpublish (M6)
     if (await motionReview.handle(req, res, u)) return undefined;
     return motionStudio.handle(req, res, u);
   }
@@ -4110,6 +4161,15 @@ const server = http.createServer(async (req, res) => {
         const scriptPath = path.join(REPO_ROOT, 'scripts', `${name}.script.json`);
         const outDir = path.join(REPO_ROOT, 'out', name);
         const reportPath = path.join(outDir, 'report.json');
+        // M6 decision 12: a classic render (a preview too) wipes out/<name>/, rewrites scripts/<name>.script.json and replaces
+        // the Drive file. For a published Motion video that strands its baseline, so it is refused whatever the flag says.
+        {
+          let saved = null;
+          try { saved = JSON.parse(fs.readFileSync(scriptPath, 'utf8')); } catch (_) {}
+          const shared = LIBRARY_SECRET ? (await motionLibraryGet(name).catch(() => null))?.script : null;   // an outage never blocks a classic preview
+          const refusal = classicRenderRefusal(script.engine === 'motion' ? script : shared?.engine === 'motion' ? shared : saved);
+          if (refusal) throw new Error(refusal);
+        }
         // A translated render's voice pick belongs to that language, not to the English video: keep it
         // on translations.<lang>.voice and leave the script's own (English) voice as it was saved, so a
         // Spanish render in another voice never changes what the next English re-render sounds like.

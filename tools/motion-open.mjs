@@ -211,6 +211,7 @@ export function createMotionOpen(deps) {
   const fetchRecording = deps.fetchRecording || (async () => 0);
   const rebuild = deps.rebuild || null;                          // case (d) adapter; absent: case (d) is refused
   const bundle = deps.bundle || null;                            // M6 adapter { info(name), download(name, dir), base? }
+  const originOf = deps.originOf || null;                        // M6: (sharedScript) -> origin.json record, written once at conversion
   const buildSpecFor = deps.buildSpecFor || ((name, opts) => buildSpecForVideo(name, opts));
   const adopt = deps.adopt || adoptAssets;
   const now = deps.now || (() => new Date().toISOString());
@@ -324,6 +325,7 @@ export function createMotionOpen(deps) {
       writeJson(path.join(stage, 'script.json'), out);
       writeJson(path.join(stage, 'costs.json'), { version: 1, provider: 'elevenlabs', characters: 0, entries: [] });
       noteOpen(stage, 'converted', null);
+      if (originOf) writeJson(path.join(stage, 'origin.json'), originOf(script));   // what the shared script was when this Mac made the project
       writeJson(path.join(stage, 'spec.json'), spec);                         // a project exists once it has a spec
       if (fs.existsSync(final)) throw new Error('A Motion project with this name appeared while converting. Nothing was changed.');
       fs.renameSync(stage, final);
@@ -361,6 +363,7 @@ export function createMotionOpen(deps) {
     writeJson(path.join(dir, 'script.json'), out);
     if (!fs.existsSync(path.join(dir, 'costs.json'))) writeJson(path.join(dir, 'costs.json'), { version: 1, provider: 'elevenlabs', characters: 0, entries: [] });
     noteOpen(dir, 'upgraded', null);
+    if (originOf && !fs.existsSync(path.join(dir, 'origin.json'))) writeJson(path.join(dir, 'origin.json'), originOf(script));
     studio.persistSpec(reservation, spec);
     return { missingCaptures: missing };
   }
