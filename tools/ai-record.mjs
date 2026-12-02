@@ -1315,7 +1315,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       ts: Date.now(),
       capture: true
     };
-    if (planStepMode() && guidance.steps[0]?.action === 'navigate' && guidance.steps[0]?.id) initialStep.planStepId = guidance.steps[0].id;
+    if (planStepMode() && ['navigate', 'view'].includes(guidance.steps[0]?.action) && guidance.steps[0]?.id) initialStep.planStepId = guidance.steps[0].id;   // the opening screen
     await captureSlide(initialStep);
     steps.push(initialStep);
     for (let turn = 0; turn < maxSteps; turn++) {

@@ -180,19 +180,39 @@ export function validateSettings(s, { voices = [], pickModule = () => null } = {
 // ---------- the approved narration onto the captured steps ----------
 // Each narrated plan step goes onto the FIRST captured step the recorder tied to that plan step id; every other step is
 // silent. A narrated plan step with no captured step is a hold: nothing is attached by position or guesswork.
+// Approved lines go on the slide whose action performed their plan step (planStepId from the recorder). A "look" step
+// (view/hover/other: nothing is clicked or typed, so the recorder takes no screenshot of its own) shows the screen that
+// the NEXT captured slide starts on (each slide is the screen just before its action), so its line is spoken on that
+// slide, before the action's own line; look steps after the last action go on the last slide. The approved words are
+// kept exactly; only which slide speaks them follows from the plan order. An action step (click/type/select/...) with
+// no slide of its own still stops the build: that is a capture problem, never guessed.
+const LOOK = new Set(['view', 'hover', 'other']);
 export function attachNarration(script, plan) {
   const out = structuredClone(script);
   const captured = (s) => s && s.capture !== false && s.media?.pre;
   for (const s of out.steps) { s.narration = ''; s.caption = ''; }
-  const missing = [];
-  for (const p of plan.steps) {
-    if (!p.narration) continue;
-    const step = out.steps.find((s) => captured(s) && s.planStepId === p.id);
-    if (!step) { missing.push(p.id); continue; }
-    step.narration = p.narration;
-    step.caption = p.caption || p.narration;
-  }
+  const slideOf = new Map();
+  for (const p of plan.steps) { const st = out.steps.find((s) => captured(s) && s.planStepId === p.id); if (st) slideOf.set(p.id, st); }
+  const missing = [], lines = new Map();
+  const put = (st, p) => { if (!lines.has(st)) lines.set(st, []); lines.get(st).push(p); };
+  plan.steps.forEach((p, i) => {
+    if (!p.narration) return;
+    let st = slideOf.get(p.id);
+    if (!st && LOOK.has(p.action)) {
+      for (let j = i + 1; j < plan.steps.length && !st; j++) st = slideOf.get(plan.steps[j].id);
+      if (!st) { const caps = out.steps.filter(captured); st = caps[caps.length - 1]; }
+    }
+    if (!st) { missing.push(p.id); return; }
+    put(st, p);
+  });
   if (missing.length) no('unmapped', `Nothing was built: the capture did not show which slide the approved line${missing.length > 1 ? 's' : ''} for ${missing.join(', ')} belong${missing.length > 1 ? '' : 's'} to, so no narration was attached by guesswork. Review the plan before trying again.`);
+  for (const [st, ps] of lines) {
+    const ordered = ps.sort((a, b) => plan.steps.indexOf(a) - plan.steps.indexOf(b));
+    st.narration = ordered.map((p) => p.narration).join(' ');
+    const own = ordered.find((p) => slideOf.get(p.id) === st) || ordered[0];
+    st.caption = own.caption || own.narration;
+    st.planLines = ordered.map((p) => p.id);
+  }
   out.title = plan.title; out.name = plan.title;
   return out;
 }

@@ -151,6 +151,32 @@ test('approved narration goes to the step the recorder tied to its plan step, ne
   assert.throws(() => attachNarration(script, plan), /no narration was attached by guesswork/);
 });
 
+test('a "view" step speaks on the next action\'s slide (that slide shows its screen); trailing views go on the last slide; actions are never guessed', () => {
+  const ev = (q) => ({ verified: true, file: 'apps/hadrius-app/src/x.tsx', startLine: 1, endLine: 2, quote: q });
+  const plan = { title: 'T', steps: [
+    { id: 'p01', action: 'view', narration: 'You start in the directory.', caption: 'Directory', evidence: ev('x') },
+    { id: 'p02', action: 'click', narration: 'Click Add.', caption: 'Add', evidence: ev('Add') },
+    { id: 'p03', action: 'view', narration: 'The form opens on Manual.', caption: '', evidence: ev('x') },
+    { id: 'p04', action: 'type', narration: 'Type the name.', caption: 'Name', evidence: ev('x') },
+    { id: 'p05', action: 'view', narration: 'A toast confirms it.', caption: '', evidence: ev('x') },
+  ] };
+  const script = { steps: [
+    { index: 0, action: 'navigate', capture: true, media: { pre: 'a.png' } },
+    { index: 1, action: 'click', capture: true, media: { pre: 'b.png' }, planStepId: 'p02' },
+    { index: 2, action: 'type', capture: true, media: { pre: 'c.png' }, planStepId: 'p04' },
+  ] };
+  const out = attachNarration(script, plan);
+  assert.deepEqual(out.steps.map((s) => s.narration), ['', 'You start in the directory. Click Add.', 'The form opens on Manual. Type the name. A toast confirms it.']);
+  assert.deepEqual(out.steps.map((s) => s.caption), ['', 'Add', 'Name']);
+  assert.deepEqual(out.steps[2].planLines, ['p03', 'p04', 'p05']);
+  // the opening view tied to the first slide by the recorder speaks there
+  script.steps[0].planStepId = 'p01';
+  assert.equal(attachNarration(script, plan).steps[0].narration, 'You start in the directory.');
+  // an action step with no slide still stops the build
+  delete script.steps[2].planStepId;
+  assert.throws(() => attachNarration(script, plan), /p04/);
+});
+
 test('one-slide patch preserves every other scene and every protected field', () => {
   const before = spec(), after = applyOneSlide(before, 's01', { zoom: 2, captionTop: true }, FRAME);
   assert.deepEqual(after.scenes[0], before.scenes[0]);
