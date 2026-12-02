@@ -1208,7 +1208,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
     let consults = 0;
     // Studio v2 chat only (guidance.planStepIds): the approved plan step the current action performs, from the model's
     // own "planStep" field, accepted only when it names a step of the approved plan.
-    let currentPlanStep = null, lastPlanStep = null;
+    let approvedStep = null, lastPlanStep = null;   // NOT currentPlanStep: the turn loop below declares a const of that name (HUD step number)
     const planStepMode = () => !!(guidance && typeof guidance === 'object' && guidance.planStepIds === true && Array.isArray(guidance.steps));
     const planStepOf = (d) => { const id = typeof d?.planStep === 'string' ? d.planStep : ''; return planStepMode() && guidance.steps.some((s) => s?.id === id) ? id : null; };
     // Re-shoot only: how far the take has got through the lesson's numbered steps (see reshootGate).
@@ -1274,7 +1274,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
         ts: Date.now(),
         capture: true,
       };
-      if (planStepMode() && currentPlanStep) step.planStepId = currentPlanStep;
+      if (planStepMode() && approvedStep) step.planStepId = approvedStep;
       await captureSlide(step);
       steps.push(step);
       return step;
@@ -1421,8 +1421,8 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
         continue;
       }
       throwIfCancelled();
-      currentPlanStep = planStepOf(decision);
-      if (currentPlanStep) lastPlanStep = currentPlanStep;
+      approvedStep = planStepOf(decision);
+      if (approvedStep) lastPlanStep = approvedStep;
       const elementId = decision.elementId == null ? null : Number(decision.elementId);
       const label = `${decision.action}${elementId != null ? ' #' + elementId : ''}${decision.text ? ` "${String(decision.text).slice(0, 40)}"` : ''}`;
       onLog(`turn ${turn + 1}: ${label}${reshooting() && decision.step != null ? ` [step ${decision.step}]` : ''} — ${decision.reason || ''}`);
