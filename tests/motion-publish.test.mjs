@@ -567,7 +567,7 @@ test('the owner\'s real saved project (copied to a temp repo) publishes, round-t
   const name = 'Add-a-new-employee-in-the-People-directory';
   const x = world(t, { name: 'Placeholder', spec: { output: 'video' } });
   const dest = path.join(x.root, 'out/_motion', name);
-  fs.cpSync(path.join(REPO, 'out/_motion', name), dest, { recursive: true, filter: (src) => !/\/_build(\/|$)|\/publish(\/|$)|chat\.json$|article-review\.json$/.test(src) });   // the real project's own publish attempts and article draft are not part of this test
+  fs.cpSync(path.join(REPO, 'out/_motion', name), dest, { recursive: true, filter: (src) => !/\/_build(\/|$)|\/publish(\/|$)|chat\.json$|article-review\.json$|(baseline|drive-live|origin|bundle)\.json$/.test(src) });   // the real project's own publish attempts and article draft are not part of this test
   fs.mkdirSync(path.join(x.root, 'assets'), { recursive: true }); fs.writeFileSync(path.join(x.root, 'assets/music_upbeat.wav'), 'music bed');
   // The owner may be editing the real project right now: in the COPY only, mark its render as current for this spec.
   const renderFile = path.join(dest, 'render.json');
