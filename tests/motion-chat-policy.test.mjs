@@ -2,9 +2,10 @@
 // one-slide visual patches and the blocked-screen rule. Pure functions only: no model, browser or network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   MOTION_MODEL, ACADEMY, DRAW_UNAVAILABLE, modelEvidence, checkMessage, appRoute, validatePlan, validateQuestions, validateSettings, attachNarration,
-  visualPatch, applyOneSlide, slideAnswer, captureFallback, HOLD_KINDS, PATCH_FIELDS, planVersionOf, approvalVersionOf, holdSentence,
+  visualPatch, applyOneSlide, applyAllSlides, ALL_SLIDE_FIELDS, zoomMode, slideAnswer, captureFallback, HOLD_KINDS, PATCH_FIELDS, planVersionOf, approvalVersionOf, holdSentence,
 } from '../tools/motion-chat-policy.mjs';
 
 export const VOICE = 'el:vTckqxNLVCsRq5sZsOrw';
@@ -28,6 +29,7 @@ const spec = () => ({ version: 2, name: 'Demo', voice: VOICE, language: 'en', sc
   { id: 's02', type: 'step', dur: 5, image: 'other.png', narration: 'Other', source: 'capture', stepId: 'step_b.png', overlays: [] },
 ] });
 const FRAME = { width: 1920, height: 1080 };
+const top = (x) => { const { scenes, ...rest } = x; return rest; };
 
 test('strict model: only claude-opus-5-5 is accepted as evidence; any other answer is refused', () => {
   assert.equal(MOTION_MODEL, 'claude-opus-5-5');
@@ -179,11 +181,71 @@ test('patch values are bounded; the highlight stays inside the screenshot', () =
     assert.throws(() => applyOneSlide(spec(), 's01', p, FRAME), undefined, JSON.stringify(p));
   }
   assert.throws(() => visualPatch(spec().scenes[1], { zoom: 2 }, null), /could not be measured/);
-  assert.throws(() => applyOneSlide(spec(), 's01', { zoom: null }, FRAME), /already has/);
+  assert.throws(() => applyOneSlide(spec(), 's01', { zoom: null }, FRAME), /already uses Auto zoom.*ask for no zoom/);
+  assert.throws(() => applyOneSlide(spec(), 's01', { dur: 5 }, FRAME), /already has/);
+  // Edges are inside; one pixel over is refused, never clamped.
+  assert.deepEqual(applyOneSlide(spec(), 's01', { target: { x: 1916, y: 1076, width: 4, height: 4 } }, FRAME).scenes[1].target, { x: 1916, y: 1076, width: 4, height: 4 });
+  for (const t of [{ x: 1917, y: 0, width: 4, height: 4 }, { x: 0, y: 1077, width: 4, height: 4 }, { x: 0, y: 0, width: 1921, height: 4 }, { x: 0, y: 0, width: 4, height: 3 }, { x: '1', y: 0, width: 4, height: 4 }]) {
+    assert.throws(() => applyOneSlide(spec(), 's01', { target: t }, FRAME), /outside the screenshot|that highlight/, JSON.stringify(t));
+  }
+});
+
+test('zoom semantics match the player: null/absent = Auto, 1 = whole page (no zoom), above 1 = fixed', () => {
+  assert.equal(zoomMode({}), 'auto');
+  assert.equal(zoomMode({ zoom: null }), 'auto');
+  assert.equal(zoomMode({ zoom: 1 }), 'none');
+  assert.equal(zoomMode({ zoom: 1.5 }), 'fixed');
+  // "remove zoom" on an Auto slide is zoom 1, which is a real change; zoom null back to Auto removes the field.
+  const none = applyOneSlide(spec(), 's01', { zoom: 1 }, FRAME);
+  assert.equal(none.scenes[1].zoom, 1);
+  assert.equal(zoomMode(none.scenes[1]), 'none');
+  const back = applyOneSlide(none, 's01', { zoom: null }, FRAME);
+  assert.equal('zoom' in back.scenes[1] && back.scenes[1].zoom != null, false);
+  // The player reads exactly this: s.zoom ?? auto, and a falsy zoom without a box is the wide view.
+  const player = fs.readFileSync(new URL('../renderer/motion/player.html', import.meta.url), 'utf8');
+  assert.match(player, /const z = s\.zoom \?\? Math\.min\(CAM\.maxZoom/);
+  const reviewUi = fs.readFileSync(new URL('../extension/review.js', import.meta.url), 'utf8');
+  assert.match(reviewUi, /s\.zoom == null \? 'auto' : s\.zoom === 1 \? 'whole' : 'custom'/);
+});
+
+test('scope all: zoom, caption position, transition and voice delay on every step slide, as one spec; never target or dur', () => {
+  assert.deepEqual([...ALL_SLIDE_FIELDS], ['zoom', 'captionTop', 'transition', 'voiceDelay']);
+  const before = spec();
+  const r = applyAllSlides(before, { zoom: 1 });
+  assert.deepEqual(r.slides, ['s01', 's02']);
+  assert.deepEqual(r.changed, ['zoom']);
+  assert.deepEqual(r.spec.scenes.filter((s) => s.type === 'step').map((s) => s.zoom), [1, 1]);
+  assert.deepEqual(r.spec.scenes[0], before.scenes[0], 'the title card is untouched');
+  for (const [i, s] of r.spec.scenes.entries()) {
+    const { zoom, ...rest } = s, { zoom: _z, ...was } = before.scenes[i];
+    assert.deepEqual(rest, was, `${s.id}: nothing but zoom changed`);
+  }
+  assert.deepEqual(top(r.spec), top(before));
+  assert.deepEqual(before, spec(), 'the input is not mutated');
+  // Only slides that differ are listed.
+  const mixed = spec(); mixed.scenes[1].zoom = 1;
+  assert.deepEqual(applyAllSlides(mixed, { zoom: 1 }).slides, ['s02']);
+  const several = applyAllSlides(spec(), { captionTop: true, transition: 'soft', voiceDelay: 0.5 });
+  assert.deepEqual(several.changed, ['captionTop', 'transition', 'voiceDelay']);
+  assert.deepEqual(several.spec.scenes.slice(1).map((s) => [s.captionTop, s.transition, s.voiceDelay]), [[true, 'soft', 0.5], [true, 'soft', 0.5]]);
+  // Nothing to do: refused with the Auto sentence.
+  assert.throws(() => applyAllSlides(spec(), { zoom: null }), /were not changed: they already use Auto zoom/);
+  // Forbidden fields, alone or riding along.
+  for (const p of [{ target: null }, { dur: 4 }, { zoom: 1, target: { x: 0, y: 0, width: 10, height: 10 } }, { zoom: 1, dur: 3 }]) {
+    assert.throws(() => applyAllSlides(spec(), p), /set one slide at a time/, JSON.stringify(p));
+  }
+  for (const key of ['narration', 'caption', 'voice', 'image', 'audio', 'order', 'id', 'overlays']) {
+    assert.throws(() => applyAllSlides(spec(), { zoom: 1, [key]: 'tamper' }), /not something the slide chat can change on every slide/, key);
+  }
+  for (const p of [{ zoom: 4 }, { transition: 'wipe' }, { voiceDelay: -1 }, { captionTop: 'yes' }, {}, null, []]) assert.throws(() => applyAllSlides(spec(), p), undefined, JSON.stringify(p));
 });
 
 test('slide answers: patch, recapture/redraw or a plain refusal; anything else is not understood', () => {
   assert.equal(slideAnswer({ kind: 'patch', patch: { zoom: 2 } }).kind, 'patch');
+  assert.equal(slideAnswer({ kind: 'patch', patch: { zoom: 2 } }).scope, 'slide');
+  assert.equal(slideAnswer({ kind: 'patch', scope: 'slide', patch: { zoom: 2 } }).scope, 'slide');
+  assert.equal(slideAnswer({ kind: 'patch', scope: 'all', patch: { zoom: 1 } }).scope, 'all');
+  for (const scope of ['every', 'ALL', 2, ['all']]) assert.throws(() => slideAnswer({ kind: 'patch', scope, patch: { zoom: 1 } }), /which slides/, String(scope));
   assert.equal(slideAnswer({ kind: 'redraw', reason: 'x' }).kind, 'redraw');
   assert.equal(slideAnswer({ kind: 'refuse', message: '<b>No</b> way' }).message, 'No way');
   assert.throws(() => slideAnswer({ kind: 'html', html: '<div/>' }));

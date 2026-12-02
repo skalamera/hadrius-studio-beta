@@ -643,7 +643,7 @@
     try { r = await call(`/motion/chat?kind=slide&projectId=${enc(pid)}`); } catch { return []; }
     return (Array.isArray(r.chats) ? r.chats : []).filter((x) => x.kind === 'slide' && x.projectId === pid).reverse().map((x) => ({
       key: x.id, chatId: x.id, projectId: pid, sceneId: x.sceneId, slide: slideNo(h, x.sceneId) || '?', text: String(x.request || x.title || ''),
-      state: x.state, sentence: x.error || '', changed: Array.isArray(x.changed) ? x.changed : [], notes: Array.isArray(x.notices) ? x.notices : [], at: x.createdAt, since: x.updatedAt,
+      state: x.state, sentence: x.error || '', changed: Array.isArray(x.changed) ? x.changed : [], slides: Array.isArray(x.slides) ? x.slides : [], scope: x.scope || null, notes: Array.isArray(x.notices) ? x.notices : [], at: x.createdAt, since: x.updatedAt,
     }));
   }
   // From the left column's composer or the review's "Describe a change" box.
@@ -704,6 +704,8 @@
         if (!SLIDE_DONE.has(c.state)) continue;
         if (c.state === 'applied') {
           entry.changed = c.result?.changed || [];
+          entry.slides = Array.isArray(c.result?.slides) ? c.result.slides : [];
+          entry.scope = c.result?.scope || null;
           entry.notes = [...(c.result?.warnings || []), ...(c.result?.notices || [])];
           if (c.result?.reconciled) entry.notes.push('Reload the video to see the change.');
           const h = review();
@@ -722,7 +724,7 @@
   function paintSlides() {
     const h = review(), log = q('#scLog');
     if (!log) return;
-    const sig = JSON.stringify([sc.project, sc.entries.map((e) => [e.key, e.state, e.sentence, e.changed])]);
+    const sig = JSON.stringify([sc.project, sc.entries.map((e) => [e.key, e.state, e.sentence, e.changed, e.scope, e.slides])]);
     if (sig !== sc.sig) {
       sc.sig = sig;
       const items = [];
@@ -734,7 +736,9 @@
         } else if (e.state === 'applied') {
           const box = el('div', 'cc-msg cc-ok');
           const words = (e.changed || []).map((k) => FIELDS[k] || k);
-          box.append(el('p', '', words.length ? `Changed: ${words.join(', ')}` : 'The slide was changed.'));
+          // scope "all" (zoom, caption position, transition, voice delay on every slide): say how many slides changed.
+          const many = e.scope === 'all' ? (e.slides || []).length : 0;
+          box.append(el('p', '', many ? `Changed on ${many} slide${many > 1 ? 's' : ''}${words.length ? `: ${words.join(', ')}` : ''}` : words.length ? `Changed: ${words.join(', ')}` : 'The slide was changed.'));
           for (const n of e.notes || []) box.append(el('p', 'cc-hint', n));
           box.append(el('p', 'cc-hint', 'Undo in the top bar steps back.'));
           items.push(box);

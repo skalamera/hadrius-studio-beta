@@ -63,6 +63,13 @@ function fakeBridge() {
       sc.target = { x: 10, y: 10, width: 40, height: 20 }; sc.zoom = 1.6; bump(p);
       c.state = 'applied'; c.result = { projectRevision: p.revision, projectVersion: p.version, sceneId: c.sceneId, kind: 'patch', undoAvailable: true, changed: ['target', 'zoom'], warnings: [] };
       ev(c, 'state', 'The slide was changed.', { status: 'applied' });
+    } else if (outcome === 'applied-all') {
+      // scope "all": the bridge changed the zoom on every step slide in one transaction
+      const p = s.project, ids = p.spec.scenes.filter((x) => x.type === 'step').map((x) => x.id);
+      for (const x of p.spec.scenes) if (x.type === 'step') x.zoom = 1;
+      bump(p);
+      c.state = 'applied'; c.result = { projectRevision: p.revision, projectVersion: p.version, sceneId: c.sceneId, kind: 'patch', scope: 'all', undoAvailable: true, changed: ['zoom'], slides: ids, warnings: [] };
+      ev(c, 'state', `Changed on ${ids.length} slides.`, { status: 'applied' });
     } else { c.state = 'refused'; c.error = { code: 'refuse', message: 'This slide was not changed: Claude could not find that button on this screenshot.' }; ev(c, 'state', c.error.message, { status: 'refused' }); }
   };
   s.seed = (over) => { const c = newChat(over.kind || 'create', over.text || 'Seeded request'); delete over.text; Object.assign(c, over); return c; };
@@ -85,7 +92,7 @@ function fakeBridge() {
         const rows = Object.values(s.chats).filter((c) => !c.hidden && (!kind || c.kind === kind) && (!pid || c.projectId === pid)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         return { body: { ok: true, enabled: true, more: false, chats: rows.slice(0, 50).map((c) => ({ id: c.id, kind: c.kind, title: clip(c.plan?.title) || clip(c.messages.find((m) => m.role === 'user')?.text) || 'Untitled conversation',
           state: c.state, revision: c.revision, updatedAt: c.updatedAt, createdAt: c.createdAt, projectId: c.projectId || null, sceneId: c.sceneId || null, messages: c.messages.length,
-          ...(c.kind === 'slide' ? { request: c.messages[0].text, error: c.error?.message || null, changed: c.result?.changed || [], notices: c.result?.warnings || [] } : {}) })) } };
+          ...(c.kind === 'slide' ? { request: c.messages[0].text, error: c.error?.message || null, changed: c.result?.changed || [], slides: c.result?.slides || [], scope: c.result?.scope || null, notices: c.result?.warnings || [] } : {}) })) } };
       }
       if (parts[0] === 'chat' && parts.length === 2 && method === 'DELETE') {
         const c = s.chats[parts[1]];
@@ -397,6 +404,27 @@ test('Editor slide chat: flush first, applied reloads and keeps the slide, refus
   assert.match(hist[1], /^Changed: highlight, zoom/);
   assert.match(hist[2], /^Slide 3Click the Save button for me$/);
   assert.match(hist[3], /^This slide was not changed: Claude could not find that button/);
+  assert.deepEqual(env.errors, []);
+});
+
+test('Editor slide chat: an all-slides change says how many slides changed, and keeps saying it after a reload', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page(`studio.html#editor=${DRAFT}`);
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#svStrip .rv-thumb').length === 3 && !document.querySelector('[data-rv=describeText]').disabled);
+  const steps = await studio.evaluate(() => window.studioCurrentReview().state.spec.scenes.filter((s) => s.type === 'step').length);
+  await studio.click('#svStrip .rv-thumb:nth-child(2)');
+  await studio.fill('#scText', 'Remove all zooming on all slides');
+  await studio.press('#scText', 'Enter');
+  await until(studio, () => /^Claude is thinking/.test(document.querySelector('#scLog .cc-thinking')?.textContent || ''));
+  bridge.finishSlide('applied-all');
+  const want = `Changed on ${steps} slide${steps > 1 ? 's' : ''}: zoom`;
+  await until(studio, (w) => document.querySelector('#scLog .cc-ok p')?.textContent === w, want);
+  assert.equal(await studio.locator('#scLog .cc-ok p').first().textContent(), want);
+  await until(studio, () => window.studioCurrentReview().state.spec.scenes.filter((s) => s.type === 'step').every((s) => s.zoom === 1));
+  assert.equal(await studio.locator('.rv-s-right [data-rv=zoomMode]').inputValue(), 'whole');
+  await studio.reload();
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#scLog .cc-msg').length === 2);
+  assert.equal(await studio.locator('#scLog .cc-ok p').first().textContent(), want);
   assert.deepEqual(env.errors, []);
 });
 

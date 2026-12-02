@@ -524,6 +524,12 @@ test('slide chat: one visual patch through M3 (revision+1, Undo available); narr
   assert.equal(g.kind, 'slide');
   assert.equal(h.asks.at(-1).opts.tools, false);
   assert.equal(h.asks.at(-1).opts.purpose, 'slide');
+  // Claude is shown this slide's own screenshot (the real file the review serves), and the slide's zoom mode.
+  const s03 = v.spec.scenes.find((s) => s.id === 's03');
+  assert.equal(h.asks.at(-1).opts.image, fs.realpathSync(path.join(h.root, s03.image)));
+  assert.match(h.asks.at(-1).prompt, /"zoomMode":"auto"/);
+  assert.match(h.asks.at(-1).prompt, /You can see this slide/);
+  assert.deepEqual([g.result.scope, g.result.slides, g.result.changed], ['slide', ['s03'], ['zoom', 'target', 'captionTop']]);
   const after = (await h.call('GET', `/motion/${id}`)).body;
   assert.deepEqual([g.result.projectRevision, g.result.projectVersion, g.result.kind, g.result.undoAvailable], [after.revision, after.version, 'patch', true]);
   assert.equal(after.revision, v.revision + 1);
@@ -613,6 +619,67 @@ test('slide chat: a busy project (whole-video voicing, render) is refused before
   assert.equal(res.status, 409);
   assert.match(res.body.error, /busy \(revoice-all\)/);
   assert.equal(h.asks.length, before);
+});
+
+test('slide chat scope all: zoom on every step slide in ONE review transaction; one Undo reverts all of them', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const steps = v.spec.scenes.filter((s) => s.type === 'step').map((s) => s.id);
+  assert.ok(steps.length >= 3, 'the fake video has several slides');
+  h.replies.push({ text: JSON.stringify({ kind: 'patch', scope: 'all', patch: { zoom: 1 } }) });
+  const r = await ask1(h, id, v, 'Remove all zooming on all slides.');
+  const g = await h.until(r.body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.state, 'applied', JSON.stringify(g.error));
+  assert.match(h.asks.at(-1).prompt, new RegExp(`every one of the video's ${steps.length} step slides`));
+  assert.deepEqual([g.result.scope, g.result.changed, g.result.slides, g.result.undoAvailable], ['all', ['zoom'], steps, true]);
+  assert.ok(g.events.some((e) => e.message === `Changed on ${steps.length} slides.`), JSON.stringify(g.events.map((e) => e.message)));
+  const after = (await h.call('GET', `/motion/${id}`)).body;
+  assert.equal(after.revision, v.revision + 1, 'one transaction');
+  for (const [i, s] of after.spec.scenes.entries()) {
+    const was = v.spec.scenes[i];
+    if (s.type !== 'step') { assert.deepEqual(s, was); continue; }
+    assert.equal(s.zoom, 1, s.id);
+    const { zoom, ...rest } = s, { zoom: _z, ...wasRest } = was;
+    assert.deepEqual(rest, wasRest, `${s.id}: only the zoom changed`);
+  }
+  assert.deepEqual(after.script.steps.map((s) => [s.narration, s.caption]), v.script.steps.map((s) => [s.narration, s.caption]));
+  const listed = (await h.call('GET', `/motion/chat?kind=slide&projectId=${id}`)).body.chats.find((c) => c.id === r.body.chatId);
+  assert.deepEqual([listed.scope, listed.slides, listed.changed], ['all', steps, ['zoom']]);
+  // One Undo steps every slide back.
+  const u = await h.call('POST', `/motion/${id}/undo`, { revision: after.revision, version: after.version, operationId: rid() });
+  assert.equal(u.status, 200);
+  assert.deepEqual(u.body.spec.scenes, v.spec.scenes);
+});
+
+test('slide chat scope all: target, dur or any other field is refused and nothing changes; "remove zoom" answered null says it is Auto', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  for (const patch of [{ target: null }, { dur: 4 }, { zoom: 1, target: { x: 1, y: 1, width: 10, height: 10 } }, { zoom: 1, narration: 'x' }, { captionTop: true, caption: 'x' }]) {
+    h.replies.push({ text: JSON.stringify({ kind: 'patch', scope: 'all', patch }) });
+    const g = await h.until((await ask1(h, id, v, 'Change every slide.')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
+    assert.equal(g.state, 'refused', JSON.stringify(patch));
+    assert.match(g.error.message, /^The slides were not changed: /);
+  }
+  h.replies.push({ text: JSON.stringify({ kind: 'patch', scope: 'everything', patch: { zoom: 1 } }) });
+  let g = await h.until((await ask1(h, id, v, 'x')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.error.code, 'invalid_reply');
+  h.replies.push({ text: JSON.stringify({ kind: 'patch', patch: { zoom: null } }) });
+  g = await h.until((await ask1(h, id, v, 'Remove zoom.')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.error.code, 'unchanged');
+  assert.match(g.error.message, /already uses Auto zoom \(the camera zooms in on the highlight\)\. To show the whole page with no zoom, ask for no zoom\./);
+  const after = (await h.call('GET', `/motion/${id}`)).body;
+  assert.deepEqual([after.revision, after.version], [v.revision, v.version]);
+});
+
+test('slide chat: a screenshot that is not a real file in out/ (a symlink) is never shown to Claude', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const img = path.join(h.root, v.spec.scenes.find((s) => s.id === 's03').image);
+  const elsewhere = path.join(h.root, 'elsewhere.png');
+  fs.renameSync(img, elsewhere);
+  fs.symlinkSync(elsewhere, img);
+  const before = h.asks.length;
+  const g = await h.until((await ask1(h, id, v, 'Highlight Save.')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.state, 'failed');
+  assert.equal(g.error.code, 'unmeasured');
+  assert.equal(h.asks.length, before, 'Claude was not asked');
 });
 
 // ---------------- source pins ----------------

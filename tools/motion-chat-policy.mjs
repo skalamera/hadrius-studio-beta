@@ -7,7 +7,8 @@
 //    recorder adds Academy's company itself and its tenant fence stays the second net.
 //  - plans: typed, source-cited steps with unique p01-style ids; grounding is assessed by the server.
 //  - one-slide visual patch: target, zoom, dur, captionTop, transition, voiceDelay on ONE step scene. Never narration,
-//    caption, voice, files, order, ids or other slides (main plan 9.3).
+//    caption, voice, files, order, ids or other slides (main plan 9.3). Scope "all": only zoom, captionTop, transition,
+//    voiceDelay, on every step slide in one transaction (never target or dur, which are per slide).
 //  - blocked capture: only a typed, attempted, safe blocked screen can ever qualify for a drawn fallback; holds never do.
 import { validateSpecEdit, specVersion } from './motion-spec.mjs';
 import { assessGrounding } from './coverage-scan.mjs';
@@ -198,7 +199,27 @@ export function attachNarration(script, plan) {
 
 // ---------- one-slide visual patch ----------
 export const PATCH_FIELDS = Object.freeze(['target', 'zoom', 'dur', 'captionTop', 'transition', 'voiceDelay']);
+// The fields one answer may set on EVERY step slide at once (scope "all"). The highlight and the length are per slide.
+export const ALL_SLIDE_FIELDS = Object.freeze(['zoom', 'captionTop', 'transition', 'voiceDelay']);
 const num = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
+
+// Zoom, as the player (renderer/motion/player.html plan()) and the review's Zoom menu (extension/review.js) read it:
+// null/absent = Auto (with a highlight the camera zooms in on it, up to 1.6x; without one it shows the whole page),
+// 1 = "Whole page" (no zoom), above 1 = that fixed zoom.
+export function zoomMode(scene) {
+  const z = scene?.zoom;
+  if (z === null || z === undefined) return 'auto';
+  return z === 1 ? 'none' : 'fixed';
+}
+
+// One field's value check (shared by the one-slide and the all-slides patch). Throws PolicyError.
+function checkValue(key, v, bad) {
+  if (key === 'zoom' && !(v === null || num(v, 1, 3))) bad('that zoom');
+  if (key === 'dur' && !num(v, 1, 120)) bad('that length');
+  if (key === 'captionTop' && !(v === null || typeof v === 'boolean')) bad('that caption position');
+  if (key === 'transition' && ![null, 'plain', 'soft'].includes(v)) bad('that transition');
+  if (key === 'voiceDelay' && !(v === null || num(v, 0, 10))) bad('that voice delay');
+}
 
 // frame: { width, height } of the scene's own screenshot (the box's coordinate space). Throws PolicyError.
 export function visualPatch(scene, proposal, frame) {
@@ -208,14 +229,11 @@ export function visualPatch(scene, proposal, frame) {
   const next = structuredClone(scene);
   for (const [key, v] of Object.entries(proposal)) {
     if (!PATCH_FIELDS.includes(key)) bad(key);
-    if (key === 'zoom' && !(v === null || num(v, 1, 3))) bad('that zoom');
-    if (key === 'dur' && !num(v, 1, 120)) bad('that length');
-    if (key === 'captionTop' && !(v === null || typeof v === 'boolean')) bad('that caption position');
-    if (key === 'transition' && ![null, 'plain', 'soft'].includes(v)) bad('that transition');
-    if (key === 'voiceDelay' && !(v === null || num(v, 0, 10))) bad('that voice delay');
+    checkValue(key, v, bad);
     if (key === 'target') {
       if (v !== null) {
         if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).sort().join(',') !== 'height,width,x,y') bad('that highlight');
+        // Out of frame is refused, never clamped.
         if (!num(v.x, 0, frame.width) || !num(v.y, 0, frame.height) || !num(v.width, 4, frame.width) || !num(v.height, 4, frame.height)
           || v.x + v.width > frame.width || v.y + v.height > frame.height) bad('a highlight outside the screenshot');
       }
@@ -229,6 +247,16 @@ export function visualPatch(scene, proposal, frame) {
 
 const PROTECTED = ['id', 'type', 'image', 'audio', 'audioDur', 'audioText', 'narration', 'caption', 'typed', 'source', 'stepId', 'sourceStepId', 'drawn', 'overlays', 'route', 'action', 'viewport'];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const top = (x) => { const { scenes, ...rest } = x; return rest; };
+// Why an answer that changes nothing changed nothing, in the owner's words (seen live: "remove zoom" answered zoom:null,
+// which is Auto, the zoom the slides already had).
+function unchangedSentence(proposal, all) {
+  const what = all ? 'The slides were not changed' : 'The slide was not changed';
+  if (Object.keys(proposal).length === 1 && 'zoom' in proposal && proposal.zoom === null) {
+    return `${what}: ${all ? 'they already use' : 'it already uses'} Auto zoom (the camera zooms in on the highlight). To show the whole page with no zoom, ask for no zoom.`;
+  }
+  return `${what}: the answer asked for what ${all ? 'they already have' : 'it already has'}.`;
+}
 // The candidate spec for one slide's change, canonicalized by the same validator every spec edit uses (motion-spec
 // validateSpecEdit), then proven to differ from `spec` only in that slide's visual fields.
 export function applyOneSlide(spec, sceneId, proposal, frame) {
@@ -238,7 +266,7 @@ export function applyOneSlide(spec, sceneId, proposal, frame) {
   // Only what changes is sent through the validator (an old value that is out of today's range is not re-judged).
   const was = spec.scenes[idx], changed = { id: sceneId };
   for (const k of PATCH_FIELDS) if (!same(patched[k], was[k])) changed[k] = k in patched ? patched[k] : null;
-  if (Object.keys(changed).length === 1) no('unchanged', 'The slide was not changed: the answer asked for what it already has.');
+  if (Object.keys(changed).length === 1) no('unchanged', unchangedSentence(proposal, false));
   const edit = { scenes: spec.scenes.map((s, i) => (i === idx ? changed : { id: s.id })) };
   const v = validateSpecEdit(spec, edit);
   if (!v.ok) no('not_allowed', `The slide was not changed: ${v.error}.`);
@@ -251,15 +279,55 @@ export function applyOneSlide(spec, sceneId, proposal, frame) {
   }
   if (!same(strip(out.scenes[idx]), strip(spec.scenes[idx]))) no('not_allowed', 'The slide was not changed: only its highlight, zoom, length, caption position, transition and voice delay can change here.');
   for (const k of PROTECTED) if (!same(out.scenes[idx][k], spec.scenes[idx][k])) no('not_allowed', `The slide was not changed: its ${k} cannot change here.`);
-  const top = (x) => { const { scenes, ...rest } = x; return rest; };
   if (!same(top(out), top(spec))) no('not_allowed', 'The slide was not changed: the video settings cannot change here.');
   return out;
 }
 
-// What a slide-chat answer is: { kind:'patch', patch } | { kind:'recapture'|'redraw', reason } | { kind:'refuse', message }.
+// Scope "all": the same zoom / caption position / transition / voice delay on EVERY step slide, as ONE spec (the
+// caller commits it in one review transaction, so one Undo steps it all back). Never target or dur, never anything else.
+// Returns { spec, slides: [scene ids that actually change], changed: [fields that change on at least one slide] }.
+export function applyAllSlides(spec, proposal) {
+  const bad = (field) => no('not_allowed', `The slides were not changed: ${field} is not something the slide chat can change on every slide.`);
+  if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal) || !Object.keys(proposal).length) no('not_allowed', 'The slides were not changed: the answer had no change in it.');
+  for (const [key, v] of Object.entries(proposal)) {
+    if (key === 'target' || key === 'dur') no('not_allowed', `The slides were not changed: the ${key === 'target' ? 'highlight' : 'length'} is set one slide at a time. Ask about one slide.`);
+    if (!ALL_SLIDE_FIELDS.includes(key)) bad(key);
+    checkValue(key, v, bad);
+  }
+  const fields = new Set(), slides = [];
+  const edit = { scenes: spec.scenes.map((s) => {
+    if (s.type !== 'step') return { id: s.id };
+    const row = { id: s.id };
+    for (const [key, v] of Object.entries(proposal)) {
+      if (!same(v === null ? undefined : v, s[key] === null ? undefined : s[key])) { row[key] = v; fields.add(key); }
+    }
+    if (Object.keys(row).length > 1) slides.push(s.id);
+    return row;
+  }) };
+  if (!slides.length) no('unchanged', unchangedSentence(proposal, true));
+  const v = validateSpecEdit(spec, edit);
+  if (!v.ok) no('not_allowed', `The slides were not changed: ${v.error}.`);
+  const out = v.spec;
+  // Proof, not trust: the order, every non-step slide, every field outside the four, and the video settings are what they were.
+  if (out.scenes.length !== spec.scenes.length || out.scenes.some((s, i) => s.id !== spec.scenes[i].id)) no('not_allowed', 'The slides were not changed: the order of the slides would change.');
+  const strip = (s) => Object.fromEntries(Object.entries(s).filter(([k]) => !ALL_SLIDE_FIELDS.includes(k)));
+  for (const [i, s] of out.scenes.entries()) {
+    const was = spec.scenes[i];
+    if (was.type !== 'step' || !slides.includes(s.id)) { if (!same(s, was)) no('not_allowed', 'The slides were not changed: a slide outside the change would change.'); continue; }
+    if (!same(strip(s), strip(was))) no('not_allowed', 'The slides were not changed: only zoom, caption position, transition and voice delay can change on every slide.');
+    for (const k of PROTECTED) if (!same(s[k], was[k])) no('not_allowed', `The slides were not changed: a slide's ${k} cannot change here.`);
+  }
+  if (!same(top(out), top(spec))) no('not_allowed', 'The slides were not changed: the video settings cannot change here.');
+  return { spec: out, slides, changed: ALL_SLIDE_FIELDS.filter((k) => fields.has(k)) };
+}
+
+// What a slide-chat answer is: { kind:'patch', scope:'slide'|'all', patch } | { kind:'recapture'|'redraw', reason } | { kind:'refuse', message }.
 export function slideAnswer(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) no('invalid_reply', 'The slide was not changed: the answer was not understood.');
-  if (raw.kind === 'patch') return { kind: 'patch', patch: raw.patch };
+  if (raw.kind === 'patch') {
+    if (raw.scope !== undefined && raw.scope !== null && raw.scope !== 'slide' && raw.scope !== 'all') no('invalid_reply', 'The slide was not changed: the answer did not say which slides it changes.');
+    return { kind: 'patch', scope: raw.scope === 'all' ? 'all' : 'slide', patch: raw.patch };
+  }
   if (raw.kind === 'recapture' || raw.kind === 'redraw') return { kind: raw.kind, reason: typeof raw.reason === 'string' ? raw.reason.slice(0, 300) : '' };
   if (raw.kind === 'refuse') return { kind: 'refuse', message: typeof raw.message === 'string' && raw.message.trim() ? raw.message.trim().slice(0, 400).replace(/<[^>]*>/g, '') : 'Claude could not make that change to this slide.' };
   no('invalid_reply', 'The slide was not changed: the answer was not understood.');

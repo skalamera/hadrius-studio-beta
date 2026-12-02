@@ -33,7 +33,7 @@ import { extractJson } from './coverage-scan.mjs';
 import { planPrompt, planRepairPrompt, slidePrompt } from './motion-chat-prompts.mjs';
 import {
   MOTION_MODEL, MOTION_EFFORT, ACADEMY, DRAW_UNAVAILABLE, PolicyError, modelEvidence, modelRefusal, checkMessage, validatePlan, validateQuestions,
-  planVersionOf, approvalVersionOf, validateSettings, attachNarration, applyOneSlide, slideAnswer, captureFallback, holdSentence,
+  planVersionOf, approvalVersionOf, validateSettings, attachNarration, applyOneSlide, applyAllSlides, slideAnswer, captureFallback, holdSentence,
 } from './motion-chat-policy.mjs';
 import { createChatStore, newChatId, fingerprint, pushEvent, writeAtomic, StoreError, CHAT_ID, UUID, ACTIVE, TERMINAL, MAX_MESSAGES } from './motion-chat-state.mjs';
 
@@ -88,6 +88,16 @@ export function createMotionChat(deps) {
   const store = deps.store || createChatStore({ root: REPO_ROOT, now });
   const jobs = new Map();                                    // chatId -> { opId, abort }
   const abs = (p) => (path.isAbsolute(p) ? p : path.resolve(REPO_ROOT, p));
+  // A slide's screenshot as the review serves it, only when it is a real PNG file inside the repo's out/ folder (relative
+  // path, no symlink, no traversal); its real absolute path, else null.
+  const ownedImage = (ref) => {
+    if (typeof ref !== 'string' || !ref || path.isAbsolute(ref) || !/\.png$/i.test(ref) || ref.split(/[\\/]/).includes('..')) return null;
+    try {
+      const a = abs(ref), real = fs.realpathSync(a), outDir = fs.realpathSync(path.join(REPO_ROOT, 'out'));
+      const rel = path.relative(outDir, real);
+      return !fs.lstatSync(a).isSymbolicLink() && rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.statSync(real).isFile() ? real : null;
+    } catch { return null; }
+  };
   let recovered = false;
 
   // ---------- durable transitions ----------
@@ -379,10 +389,14 @@ export function createMotionChat(deps) {
     if (snap.revision !== c.baseRevision || snap.version !== c.baseVersion) return finish(id, opId, Object.assign((x) => { x.state = 'refused'; x.error = { code: 'conflict', message: SLIDE_CONFLICT }; x.result = { kind: 'conflict', conflict: true }; pushEvent(x, now(), { kind: 'state', message: SLIDE_CONFLICT, status: 'refused' }); }));
     const scene = snap.spec.scenes.find((s) => s.id === sceneId && s.type === 'step');
     if (!scene) return finish(id, opId, failWith('This slide was not changed: it is no longer in this video.', 'scene_missing'));
-    const frame = typeof scene.image === 'string' ? imageSize(abs(scene.image)) : null;
+    // The screenshot Claude may look at: the project's own PNG the review serves for this slide (a real file inside out/,
+    // no symlink). The runner copies it into a private folder and lets Claude read only that copy.
+    const image = ownedImage(scene.image);
+    const frame = image ? imageSize(image) : null;
     if (!frame) return finish(id, opId, failWith('This slide was not changed: its screenshot could not be measured.', 'unmeasured'));
+    const stepCount = snap.spec.scenes.filter((s) => s.type === 'step').length;
     let meta = null, text;
-    try { text = await ask(slidePrompt({ scene, frame, message: c.messages[0].text }), { signal, onMeta: (m) => { meta = m; }, tools: false, purpose: 'slide' }); }
+    try { text = await ask(slidePrompt({ scene, frame, message: c.messages[0].text, slides: stepCount }), { signal, onMeta: (m) => { meta = m; }, tools: false, image, purpose: 'slide' }); }
     catch (e) { return finish(id, opId, failWith(holdSentence('This slide was not changed', signal.aborted ? new Error('cancelled') : e), 'model_error')); }
     const ev = modelEvidence('slide', meta, now());
     const addEv = (x) => { x.modelEvidence = [...x.modelEvidence, ev].slice(-50); };
@@ -392,17 +406,20 @@ export function createMotionChat(deps) {
     try { answer = slideAnswer(extractJson(String(text || ''))); } catch (e) { return finish(id, opId, refuse(e instanceof PolicyError ? e.message : 'This slide was not changed: the answer was not understood.', 'invalid_reply')); }
     if (answer.kind === 'recapture' || answer.kind === 'redraw') return finish(id, opId, refuse(SLIDE_NO_RECAPTURE, answer.kind));
     if (answer.kind === 'refuse') return finish(id, opId, refuse(`This slide was not changed: ${answer.message}`, 'refuse'));
-    try { applyOneSlide(snap.spec, sceneId, answer.patch, frame); }
+    const all = answer.scope === 'all';
+    // scope "all": zoom / caption position / transition / voice delay on every step slide, one transaction, one Undo.
+    const candidate = (spec) => (all ? applyAllSlides(spec, answer.patch) : { spec: applyOneSlide(spec, sceneId, answer.patch, frame), slides: [sceneId], changed: Object.keys(answer.patch) });
+    try { candidate(snap.spec); }
     catch (e) { if (e instanceof PolicyError) return finish(id, opId, refuse(e.message, e.code)); throw e; }
     const held = projectHeld(pid);
     if (held) return finish(id, opId, refuse(`This slide was not changed: this video is busy (${held}). Nothing was applied; ask again when that finishes.`, 'project_busy'));
     const applyOp = uuid();
     const moved = step(id, opId, (x) => { addEv(x); x.state = 'applying'; x.apply = { operationId: applyOp, at: now() }; phase(x, 'Applying the change'); });
     if (!moved) return finish(id, opId, refuse('This slide was not changed: it was cancelled.', 'cancelled'));
-    let out;
+    let out, applied = null;
     try {
-      out = await review.mutate(pid, { revision: c.baseRevision, version: c.baseVersion, operationId: applyOp, kind: 'slide-chat', signal },
-        ({ spec }) => ({ spec: applyOneSlide(spec, sceneId, answer.patch, frame) }));   // the same proof again, on what is committed
+      out = await review.mutate(pid, { revision: c.baseRevision, version: c.baseVersion, operationId: applyOp, kind: all ? 'slide-chat-all' : 'slide-chat', signal },
+        ({ spec }) => { applied = candidate(spec); return { spec: applied.spec }; });   // the same proof again, on what is committed
     } catch (e) {
       if (e?.code === 'conflict') return finish(id, opId, refuse(SLIDE_CONFLICT, 'conflict', { conflict: true }));
       if (e?.code === 'project_busy') return finish(id, opId, refuse('This slide was not changed: this video is busy. Nothing was applied; ask again when that finishes.', 'project_busy'));
@@ -410,15 +427,18 @@ export function createMotionChat(deps) {
       if (e instanceof PolicyError) return finish(id, opId, refuse(e.message, e.code));
       return finish(id, opId, failWith(holdSentence('This slide was not changed', e), 'apply_failed'));
     }
-    const after = out.spec.scenes.find((s) => s.id === sceneId) || {};
-    const warnings = Number.isFinite(after.audioDur) && after.audioDur > 0 && after.dur < after.audioDur + (after.voiceDelay || 0)
-      ? ['The new length is shorter than this slide\'s narration, so the narration may be cut off.'] : [];
+    const cut = (s) => Number.isFinite(s?.audioDur) && s.audioDur > 0 && s.dur < s.audioDur + (s.voiceDelay || 0);
+    const cutOff = out.spec.scenes.filter((s) => applied.slides.includes(s.id) && cut(s));
+    const warnings = !cutOff.length ? [] : all
+      ? [`On ${cutOff.length} slide${cutOff.length > 1 ? 's' : ''} the length is now shorter than the narration, so the narration may be cut off.`]
+      : ['The new length is shorter than this slide\'s narration, so the narration may be cut off.'];
     // Applied is a fact: a cancel that arrives after the commit does not undo it (Undo does).
     return finish(id, opId, (x) => {
       x.state = 'applied'; x.error = null;
-      x.result = { projectRevision: out.revision, projectVersion: out.version, sceneId, kind: 'patch', undoAvailable: !!out.history?.canUndo, changed: Object.keys(answer.patch), warnings,
+      x.result = { projectRevision: out.revision, projectVersion: out.version, sceneId, kind: 'patch', scope: all ? 'all' : 'slide', undoAvailable: !!out.history?.canUndo,
+        changed: applied.changed, slides: applied.slides, warnings,
         ...(x.operation.cancelRequested ? { notices: ['The change was applied before the cancel arrived. Use Undo to step back.'] } : {}) };
-      pushEvent(x, now(), { kind: 'state', message: 'The slide was changed.', status: 'applied' });
+      pushEvent(x, now(), { kind: 'state', message: all ? `Changed on ${applied.slides.length} slide${applied.slides.length > 1 ? 's' : ''}.` : 'The slide was changed.', status: 'applied' });
     }, { truth: true });
   }
 
@@ -580,7 +600,7 @@ export function createMotionChat(deps) {
       if (c.kind === 'slide') {
         const first = msgs.find((m) => m?.role === 'user');
         Object.assign(row, { request: String(first?.text || '').slice(0, 2000), error: c.error?.message || null,
-          changed: Array.isArray(c.result?.changed) ? c.result.changed : [], notices: [...(c.result?.warnings || []), ...(c.result?.notices || [])].map(String) });
+          changed: Array.isArray(c.result?.changed) ? c.result.changed : [], slides: Array.isArray(c.result?.slides) ? c.result.slides : [], scope: c.result?.scope || null, notices: [...(c.result?.warnings || []), ...(c.result?.notices || [])].map(String) });
       }
       return row;
     });

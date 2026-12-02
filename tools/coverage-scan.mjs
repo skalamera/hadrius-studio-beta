@@ -229,19 +229,36 @@ function killProcessGroupSoon(child, timeoutMs, signal) {
   return () => { clearTimeout(timer); signal?.removeEventListener?.('abort', killGroup); };
 }
 
-function runClaudeCli(prompt, { maxTurns = 40, timeout = 600000, allowedTools = ALLOWED_TOOLS, noTools = false, systemPrompt = null, addDirs = null, jsonSchema = null, model = planModel(), effort, signal, onMeta } = {}) {
+/** The extra CLI arguments of a scoped-tools call (the slide chat's screenshot read): exactly these built-in tools
+ *  (`--tools`), the given permission mode, restricted mode (user/project settings ignored, file tools confined to the
+ *  working directory), no MCP servers and no saved session. Empty when none of the options is set. */
+export function scopedToolArgs({ builtinTools = null, permissionMode = null, restricted = false, strictMcp = false, noSessionPersistence = false } = {}) {
+  const args = [];
+  if (Array.isArray(builtinTools)) args.push('--tools', builtinTools.join(','));
+  if (permissionMode) args.push('--permission-mode', String(permissionMode));
+  if (restricted) args.push('--restricted');
+  if (strictMcp) args.push('--strict-mcp-config');
+  if (noSessionPersistence) args.push('--no-session-persistence');
+  return args;
+}
+
+function runClaudeCli(prompt, { maxTurns = 40, timeout = 600000, allowedTools = ALLOWED_TOOLS, noTools = false, systemPrompt = null, addDirs = null, jsonSchema = null, model = planModel(), effort, signal, onMeta,
+  builtinTools = null, permissionMode = null, restricted = false, strictMcp = false, noSessionPersistence = false, cwd = undefined } = {}) {
   return new Promise((resolve, reject) => {
     const args = ['-p', prompt, '--output-format', 'json', '--max-turns', String(maxTurns), '--model', model];
     args.push(...claudeEffortArgs(effort));   // undefined keeps KBS_DECISION_EFFORT, as every existing caller gets today
     // (not --bare: it skips the settings the keychain login lookup needs and reports "Not logged in")
     if (noTools) args.push('--tools', '', '--strict-mcp-config', '--no-session-persistence');
-    else if (allowedTools) args.push('--allowedTools', allowedTools);
+    else {
+      args.push(...scopedToolArgs({ builtinTools, permissionMode, restricted, strictMcp, noSessionPersistence }));
+      if (allowedTools) args.push('--allowedTools', allowedTools);
+    }
     if (Array.isArray(addDirs)) {
       for (const d of [...new Set(addDirs.filter(Boolean))]) args.push('--add-dir', String(d));
     }
     if (jsonSchema) args.push('--json-schema', typeof jsonSchema === 'string' ? jsonSchema : JSON.stringify(jsonSchema));
     if (systemPrompt) args.push('--system-prompt', systemPrompt);
-    const child = execFile('claude', args, { maxBuffer: 1024 * 1024 * 40, timeout, killSignal: 'SIGKILL', detached: true, signal, env: claudeEnv() }, (err, stdout, stderr) => {
+    const child = execFile('claude', args, { maxBuffer: 1024 * 1024 * 40, timeout, killSignal: 'SIGKILL', detached: true, signal, env: claudeEnv(), ...(cwd ? { cwd } : {}) }, (err, stdout, stderr) => {
       clearWatchdog();
       if (err?.name === 'AbortError') return reject(new Error('cancelled'));
       if (err && !stdout) return reject(claudeConnectionError(err, stderr) || cliError(err, stderr, timeout));

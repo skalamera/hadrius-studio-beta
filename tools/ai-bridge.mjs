@@ -24,6 +24,7 @@ import { createMotionOpen } from './motion-open.mjs';
 import { createMotionChat } from './motion-chat.mjs';
 import { createConnectors } from './connectors.mjs';
 import { MOTION_MODEL, MOTION_EFFORT } from './motion-chat-policy.mjs';
+import { withSlideImage, slideVisionOptions, visionPrompt } from './motion-chat-vision.mjs';
 import { createJobsClient, serviceUrlFrom } from './drift/jobs.mjs';
 import { createSlackClient, submitDriftJob as submitDriftJobCore } from './drift/slack.mjs';
 import { executeJob as executeDriftJob, pollOnce as pollDriftJobsOnce, rollbackJob as rollbackDriftJob, localJobState as driftLocalJobState } from './drift/executor.mjs';
@@ -2294,8 +2295,12 @@ const motionOpen = createMotionOpen({
 // answer whose actual model (modelUsage) differs. The capture borrows one AI-recorder browser slot (its own signed-in
 // profile) and gives it back; Academy (company 1150) is fixed inside the controller. Mounted before every other /motion
 // handler. Nothing here publishes, uploads or saves.
-const motionChatAsk = (prompt, { signal, onMeta, tools = false } = {}) => runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta,
-  ...(tools ? { allowedTools: MOTION_CLAUDE_TOOLS, maxTurns: 40, timeout: 600000 } : { noTools: true, maxTurns: 2, timeout: 120000 }) });
+// `image` (the slide chat): Claude may Read exactly one file, a private copy of that slide's screenshot, and nothing else
+// (tools/motion-chat-vision.mjs has the exact limits); same strict model and effort, no fallback.
+const motionChatAsk = (prompt, { signal, onMeta, tools = false, image = null } = {}) => (image
+  ? withSlideImage(image, (file, dir) => runClaude(visionPrompt(prompt, file), { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, ...slideVisionOptions(file, dir) }))
+  : runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta,
+    ...(tools ? { allowedTools: MOTION_CLAUDE_TOOLS, maxTurns: 40, timeout: 600000 } : { noTools: true, maxTurns: 2, timeout: 120000 }) }));
 async function motionRecorderSlot({ signal } = {}) {
   const { slotProfileDir } = await loadAiRecord();
   while (!aiSlots.length) {
