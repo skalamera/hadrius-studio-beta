@@ -75,6 +75,8 @@ export async function checkGoogleDrive({ maxAgeMs = 60000 } = {}) {
 }
 
 let cachedToken = null; // { accessToken, expiresAt }
+/** Forget the cached check and access token (after the Connectors modal saves a new GOOGLE_REFRESH_TOKEN). */
+export function resetGoogleDriveState() { driveState = { connected: null, checkedAt: 0, detail: null }; cachedToken = null; }
 
 async function getAccessToken() {
   if (cachedToken && cachedToken.expiresAt > Date.now() + 30_000) return cachedToken.accessToken;

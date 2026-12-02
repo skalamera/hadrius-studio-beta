@@ -62,6 +62,9 @@ export async function checkPylon({ maxAgeMs = 60000 } = {}) {
   return pylonState;
 }
 
+/** Forget the cached check (after the Connectors modal saves a new PYLON_API_TOKEN). */
+export function resetPylonState() { pylonState = { connected: null, checkedAt: 0, detail: null }; }
+
 function token() {
   const t = (process.env.PYLON_API_TOKEN || '').trim();
   if (!t) throw new Error('PYLON_API_TOKEN is not set (add it to .env)');

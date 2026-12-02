@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="studio.css">
   <link rel="stylesheet" href="draft.css">
   <link rel="stylesheet" href="studio-chat.css">
+  <link rel="stylesheet" href="studio-connectors.css">
 </head>
 <!-- Studio v2 (KBS_STUDIO_V2=1): the Studio page, a normal tab (studio.js / studio.css). Create, Editor, Library, Slides and
      Updates. The Editor places the M3 slide review (review.js, layout 'studio') and the M4 Edit controls (edit.js) in three
@@ -31,6 +32,19 @@
       <button class="sv-tab" role="tab" type="button" data-sv="updates">Updates</button>
     </div>
     <span id="svBridge" class="sv-bridge" role="status">Checking the bridge…</span>
+    <button id="svConnBtn" class="sv-conn-btn" type="button" data-state="checking" aria-haspopup="dialog" aria-controls="svConn" aria-expanded="false" title="Checking connections…"><span class="sv-conn-dot" aria-hidden="true"></span>Connectors</button>
+  </div>
+
+  <!-- Connectors (studio-connectors.js, GET /connectors): every connection Studio depends on, with Connect actions. -->
+  <div id="svConn" class="modal-backdrop cx-backdrop" hidden>
+    <div class="cx-modal" role="dialog" aria-modal="true" aria-labelledby="svConnTitle" aria-describedby="svConnSummary">
+      <div class="cx-head">
+        <div><strong id="svConnTitle">Connectors</strong><p id="svConnSummary" class="muted">Checking connections…</p></div>
+        <button id="svConnClose" class="cx-x" type="button" aria-label="Close">&#10005;</button>
+      </div>
+      <ul id="svConnList" class="cx-list"></ul>
+      <div class="cx-foot"><span class="muted">Keys you paste are checked first, then saved only in this Mac's .env.</span><button id="svConnCheck" class="secondary" type="button">Check again</button></div>
+    </div>
   </div>
 
   <main id="svOff" class="sv-view sv-off" hidden>
@@ -163,5 +177,6 @@
   <script src="edit.js"></script>
   <script src="motion-settings.js"></script>
   <script src="studio-chat.js"></script>
+  <script src="studio-connectors.js"></script>
 </body>
 </html>

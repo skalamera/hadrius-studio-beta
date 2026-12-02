@@ -13,15 +13,16 @@ import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ALLOWED_MODULES, canonicalModule, inferModuleFromScript, claudeEnv, extractJson, GROUNDING_CONTRACT, assessGrounding, CLAUDE_NOT_CONNECTED_MSG, CLAUDE_MISSING_MSG, isClaudeAuthError, claudeConnectionError, runCodex, runAgy, runClaude, chatModel, chatEffort, codebaseReachable } from './coverage-scan.mjs';
 import { claudeThenCodex } from './model-fallback.mjs';
-import { pylonGetArticle, pylonUpdateArticleBody, pylonUploadAttachment, pylonCreateArticle, pylonCollectionForModule, pylonListArticles, pylonArticleUrl, PYLON_MODULE_COLLECTION_MAP, PYLON_KNOWLEDGE_BASE_ID, PYLON_COLLECTION_ID, PYLON_OTHER_COLLECTION_ID, checkPylon } from './pylon.mjs';
+import { pylonGetArticle, pylonUpdateArticleBody, pylonUploadAttachment, pylonCreateArticle, pylonCollectionForModule, pylonListArticles, pylonArticleUrl, PYLON_MODULE_COLLECTION_MAP, PYLON_KNOWLEDGE_BASE_ID, PYLON_COLLECTION_ID, PYLON_OTHER_COLLECTION_ID, checkPylon, resetPylonState } from './pylon.mjs';
 import { runPrWatch, FRONTEND_REPO } from './pr-watch.mjs';
-import { googleDriveAuthorizedFetch, googleDriveConfigured, googleDriveUploadVideo, checkGoogleDrive, googleDriveProcessingStatus, googleDriveUploadRecording, googleDriveDownloadRecording, googleDriveUploadDeck, googleDriveListDeckFiles, googleDriveFetchFile, googleDriveDeleteDeck, SLIDE_DECKS_FOLDER_ID } from './gdrive.mjs';
+import { googleDriveAuthorizedFetch, googleDriveConfigured, googleDriveUploadVideo, checkGoogleDrive, googleDriveProcessingStatus, googleDriveUploadRecording, googleDriveDownloadRecording, googleDriveUploadDeck, googleDriveListDeckFiles, googleDriveFetchFile, googleDriveDeleteDeck, SLIDE_DECKS_FOLDER_ID, resetGoogleDriveState } from './gdrive.mjs';
 import { getAcademyLessons, recordAcademyVideoLink } from './academy-lessons.mjs';
 import { createDeckStudio } from './deck-studio.mjs';
 import { createMotionStudio, freshElevenLabsCredits } from './motion-studio.mjs';
 import { createMotionReview, pngSize } from './motion-review.mjs';
 import { createMotionOpen } from './motion-open.mjs';
 import { createMotionChat } from './motion-chat.mjs';
+import { createConnectors } from './connectors.mjs';
 import { MOTION_MODEL, MOTION_EFFORT } from './motion-chat-policy.mjs';
 import { createJobsClient, serviceUrlFrom } from './drift/jobs.mjs';
 import { createSlackClient, submitDriftJob as submitDriftJobCore } from './drift/slack.mjs';
@@ -2322,6 +2323,20 @@ const motionChat = createMotionChat({
   },
 });
 
+// Studio page Connectors modal (tools/connectors.mjs): GET /connectors (every connection's status), Terminal sign-ins,
+// the Google Drive OAuth loopback, and verified Pylon/ElevenLabs keys. Writes only GOOGLE_REFRESH_TOKEN, PYLON_API_TOKEN
+// and ELEVENLABS_API_KEY to .env (atomic, 0600), then updates process.env and the caches so no restart is needed.
+const connectors = createConnectors({
+  repoRoot: REPO_ROOT, envPath: path.join(REPO_ROOT, '.env'), profileDir: PROFILE_DIR, port: PORT, env: process.env, getEnv: repoEnv,
+  checks: { claude: checkClaudeAuth, codebase: checkCodebaseMcp, drive: checkGoogleDrive, pylon: checkPylon },
+  codebaseMissingHint: CODEBASE_MCP_MISSING_HINT, execFile,
+  onSaved: (key) => {
+    if (key === 'GOOGLE_REFRESH_TOKEN') resetGoogleDriveState();
+    if (key === 'PYLON_API_TOKEN') resetPylonState();
+    if (key === 'ELEVENLABS_API_KEY') elCreditsCache = { at: 0, value: null };
+  },
+});
+
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
@@ -2329,6 +2344,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   const u = new URL(req.url, 'http://x');
   loadDotEnv();
+  if (u.pathname === '/connectors' || u.pathname.startsWith('/connectors/')) return connectors.handle(req, res, u);
   if (u.pathname === '/decks' || u.pathname.startsWith('/decks/')) return deckStudio.handle(req, res, u);
   if (u.pathname === '/motion' || u.pathname.startsWith('/motion/')) {
     if (motionChat.owns(u)) return motionChat.handle(req, res, u);          // /motion/chat/** and /motion/:id/slides/:sceneId/chat (M5)
