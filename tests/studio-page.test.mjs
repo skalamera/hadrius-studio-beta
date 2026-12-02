@@ -133,7 +133,7 @@ test('flag on: popup with two buttons, minimal side panel with the Motion pill, 
   const opened = env.ctx.waitForEvent('page', { predicate: (x) => x.url().includes('/studio.html'), timeout: 10000 });
   await popup.click('#ppRecordClaude');
   const studio = await opened;
-  await until(studio, () => !document.querySelector('#svCreate').hidden && !document.querySelector('#svMotionBadge').hidden);
+  await until(studio, () => document.querySelector('#svCreate')?.hidden === false && document.querySelector('#svMotionBadge')?.hidden === false);   // the page may still be parsing its head
   assert.match(studio.url(), /studio\.html#create/);
   assert.match(await studio.locator('#svVersion').textContent(), /^v0\.1\.0\+7/);
   assert.deepEqual(env.errors, []);
