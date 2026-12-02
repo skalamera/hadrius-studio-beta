@@ -151,3 +151,31 @@
 .cc-claude-mark{width:18px;height:18px;flex-shrink:0;animation:cc-claude-spin 2.4s ease-in-out infinite}
 @keyframes cc-claude-spin{0%,100%{transform:rotate(0) scale(1)}50%{transform:rotate(45deg) scale(1.08)}}
 @media (prefers-reduced-motion:reduce){.cc-claude-mark{animation:none}}
+
+/* ---- collapsible chat columns (studio-chat-collapse.js) ---- */
+.cc-collapse{margin-left:auto;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border-radius:6px;border:1px solid transparent;background:none;color:var(--muted);flex-shrink:0}
+.sv-chat-head .cc-collapse{margin-left:6px}
+.cc-collapse:hover,.cc-rail-open:hover{background:var(--purple-soft,#f5f3ff);color:var(--purple);border-color:var(--purple-border,#ddd6fe)}
+.sv-create.cc-collapsed-create{grid-template-columns:48px minmax(0,1fr)}
+.sv-work.cc-collapsed-editor{grid-template-columns:48px minmax(0,1fr) var(--sv-right)}
+.sv-chat.cc-is-collapsed > :not(.cc-rail){display:none!important}
+.sv-chat.cc-is-collapsed{padding:0;overflow:hidden}
+.cc-rail{height:100%;display:flex;justify-content:center;padding-top:10px}
+.cc-rail-open{display:flex;flex-direction:column;align-items:center;gap:10px;width:36px;padding:8px 0 12px;border-radius:8px;border:1px solid transparent;background:none;color:var(--muted);position:relative;cursor:pointer}
+.cc-rail-mark{width:18px;height:18px}
+.cc-rail-label{writing-mode:vertical-rl;transform:rotate(180deg);font-size:12px;font-weight:600;white-space:nowrap;color:var(--ink)}
+.cc-rail-dot{position:absolute;top:30px;right:5px;width:8px;height:8px;border-radius:50%;background:var(--purple);box-shadow:0 0 0 2px #fff}
+.cc-rail-dot.working{animation:cc-rail-pulse 1.2s ease-in-out infinite}
+@keyframes cc-rail-pulse{0%,100%{opacity:1}50%{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.cc-rail-dot.working{animation:none}}
+
+/* drag handle on the chat column's right edge */
+.sv-chat{position:relative}
+.sv-create.cc-sized:not(.cc-collapsed-create){grid-template-columns:var(--cc-width) minmax(0,1fr)}
+.cc-resize{position:absolute;top:0;right:-4px;width:8px;height:100%;cursor:col-resize;z-index:6;touch-action:none}
+.cc-resize::after{content:"";position:absolute;top:0;bottom:0;left:3px;width:2px;background:transparent;transition:background .12s}
+.cc-resize:hover::after,.cc-resize:focus-visible::after,body.cc-resizing .cc-resize::after{background:var(--purple)}
+.cc-resize:focus-visible{outline:none}
+.sv-chat.cc-is-collapsed .cc-resize{display:none}
+body.cc-resizing{cursor:col-resize;user-select:none}
+body.cc-resizing iframe{pointer-events:none}

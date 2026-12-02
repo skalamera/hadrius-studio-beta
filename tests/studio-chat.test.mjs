@@ -400,6 +400,64 @@ test('Editor slide chat: flush first, applied reloads and keeps the slide, refus
   assert.deepEqual(env.errors, []);
 });
 
+test('chat columns: collapse to a rail and back (remembered), drag the edge to resize (remembered, clamped), double-click resets', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  let studio = await env.page('studio.html#create');
+  await until(studio, () => !document.querySelector('#svCreate').hidden && document.querySelector('#svCreate .cc-collapse'));
+  const col = (p, sel) => p.evaluate((s) => Math.round(document.querySelector(s).getBoundingClientRect().width), sel);
+  const w0 = await col(studio, '#svCreate .sv-chat');
+  assert.ok(w0 >= 300, `create chat ${w0}`);
+  // drag the right edge 200 px wider
+  const h = await studio.locator('#svCreate .cc-resize').boundingBox();
+  await studio.mouse.move(h.x + h.width / 2, h.y + 200); await studio.mouse.down();
+  await studio.mouse.move(h.x + h.width / 2 + 100, h.y + 200, { steps: 4 }); await studio.mouse.move(h.x + h.width / 2 + 200, h.y + 200, { steps: 4 });
+  await studio.mouse.up();
+  const w1 = await col(studio, '#svCreate .sv-chat');
+  assert.ok(Math.abs(w1 - (w0 + 200)) <= 3, `${w0} -> ${w1}`);
+  // clamped: never narrower than 240 px, never wider than 55% of the view
+  await studio.focus('#svCreate .cc-resize');
+  for (let i = 0; i < 40; i++) await studio.keyboard.press('Shift+ArrowLeft');
+  assert.equal(await col(studio, '#svCreate .sv-chat'), 240);
+  for (let i = 0; i < 60; i++) await studio.keyboard.press('Shift+ArrowRight');
+  const vw = await studio.evaluate(() => document.querySelector('#svCreate').getBoundingClientRect().width);
+  assert.ok(Math.abs(await col(studio, '#svCreate .sv-chat') - Math.round(vw * 0.55)) <= 1);
+  await studio.keyboard.press('Shift+ArrowLeft');
+  const w2 = await col(studio, '#svCreate .sv-chat');
+  // collapse: a 48 px rail with the Claude mark; the composer is hidden
+  await studio.click('#svCreate .cc-collapse');
+  assert.equal(await col(studio, '#svCreate .sv-chat'), 48);
+  assert.deepEqual(await studio.evaluate(() => [!!document.querySelector('#svCreate .cc-rail:not([hidden]) .cc-rail-mark'), document.querySelector('#ccText').checkVisibility(), document.activeElement?.className]), [true, false, 'cc-rail-open']);
+  await studio.screenshot({ path: path.join(SHOTS, 'chat-collapsed-1440.png') });
+  // reload: still collapsed; expanding restores the dragged width and focuses the composer
+  await studio.reload();
+  await until(studio, () => !document.querySelector('#svCreate').hidden && document.querySelector('#svCreate .cc-rail:not([hidden])'));
+  assert.equal(await col(studio, '#svCreate .sv-chat'), 48);
+  await studio.click('#svCreate .cc-rail-open');
+  assert.equal(await col(studio, '#svCreate .sv-chat'), w2);
+  assert.equal(await studio.evaluate(() => document.activeElement?.id), 'ccText');
+  await studio.screenshot({ path: path.join(SHOTS, 'chat-resized-1440.png') });
+  // double-click resets to the default width
+  await studio.dblclick('#svCreate .cc-resize');
+  assert.equal(await col(studio, '#svCreate .sv-chat'), w0);
+  // Editor: its own collapse and width, independent of Create
+  await studio.goto(`chrome-extension://${env.id}/studio.html#editor=${DRAFT}`);
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#svStrip .rv-thumb').length === 3);
+  const e0 = await col(studio, '#svEditor .sv-chat-slot');
+  const eh = await studio.locator('#svEditor .cc-resize').boundingBox();
+  await studio.mouse.move(eh.x + 4, eh.y + 200); await studio.mouse.down(); await studio.mouse.move(eh.x + 104, eh.y + 200, { steps: 5 }); await studio.mouse.up();
+  assert.ok(Math.abs(await col(studio, '#svEditor .sv-chat-slot') - (e0 + 100)) <= 3);
+  await studio.click('#svEditor .cc-collapse');
+  assert.equal(await col(studio, '#svEditor .sv-chat-slot'), 48);
+  const stage = await studio.evaluate(() => Math.round(document.querySelector('.sv-center').getBoundingClientRect().width));
+  assert.ok(stage > 700, `center ${stage}`);
+  assert.equal(await studio.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  await studio.screenshot({ path: path.join(SHOTS, 'chat-editor-collapsed-1440.png') });
+  await studio.click('#svEditor .cc-rail-open');
+  assert.ok(Math.abs(await col(studio, '#svEditor .sv-chat-slot') - (e0 + 100)) <= 3);
+  assert.deepEqual(env.muts(), []);
+  assert.deepEqual(env.errors, []);
+});
+
 test('flag off: the Studio page shows only its notice and no chat route is called', async (t) => {
   const bridge = fakeBridge(); bridge.enabled = false;
   const env = await launch(t, bridge);
