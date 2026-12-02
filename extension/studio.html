@@ -106,7 +106,7 @@
         <div id="svTopReview" class="sv-top-review"></div>
         <span id="edChip" class="ed-chip sv-edit-only"></span>
         <button id="edRender" class="primary sv-edit-only" type="button">Render this version</button>
-        <span class="sv-publish" title="Publishing to Drive and Pylon comes in a later version of Studio">Publishing comes later</span>
+        <button id="edPublish" class="primary sv-edit-only pb-open" type="button" aria-haspopup="dialog" aria-controls="pbSheet" title="Review this exact video and what publishing changes, then publish it">Publish…</button>
       </div>
       <aside class="sv-chat sv-chat-slot" aria-label="Claude chat about the slides">
         <div class="sv-chat-head"><strong class="sv-chat-title">Claude</strong><span class="cc-tag">Slide changes</span></div>
@@ -131,7 +131,7 @@
           <p id="edSaveText"></p>
           <div id="edProgress" hidden><div class="ed-bar"><i id="edFill"></i></div><span id="edPhase" class="muted"></span></div>
           <video id="edVideo" controls preload="metadata" hidden></video>
-          <p class="muted">Publishing to Drive and Pylon comes in a later version of Studio. Rendering here changes nothing that is published.</p>
+          <p class="muted">Rendering here changes nothing that is published. Publish… shows this exact video and everything publishing would change, and asks before anything is replaced.</p>
         </section>
       </aside>
     </section>
@@ -173,6 +173,54 @@
   <main id="svSlides" class="sv-view sv-single" hidden><div class="sv-frame-host" data-embed="slides"></div></main>
   <main id="svUpdates" class="sv-view sv-single" hidden><div class="sv-frame-host" data-embed="updates"></div></main>
 
+
+  <!-- Publish (studio-publish.js, M6 routes /motion/:id/publish*): the exact reviewed MP4, what will change, what stops it,
+       the Claude article draft (text only), the confirmations, progress by stage, the result and Unpublish. -->
+  <div id="pbSheet" class="modal-backdrop pb-backdrop" hidden>
+    <div class="pb-modal" role="dialog" aria-modal="true" aria-labelledby="pbTitle" aria-describedby="pbSub">
+      <div class="pb-head">
+        <div class="pb-head-text"><h2 id="pbTitle">Publish this video</h2><p id="pbSub" class="muted"></p></div>
+        <span id="pbChip" class="pb-chip" data-state="busy">Checking</span>
+        <button id="pbClose" class="cx-x pb-x" type="button" aria-label="Close">&#10005;</button>
+      </div>
+      <div class="pb-body">
+        <section class="pb-left">
+          <div class="pb-player"><video id="pbVideo" controls preload="metadata" hidden></video><p id="pbNoVideo" class="pb-novideo muted">There is no rendered video to watch yet.</p></div>
+          <p id="pbVideoMeta" class="pb-video-meta"></p>
+          <div id="pbChangesBox" class="pb-card" hidden><h3>What will change</h3><ul id="pbChanges" class="pb-changes"></ul></div>
+        </section>
+        <section class="pb-right">
+          <div id="pbResult" class="pb-result" role="status" hidden></div>
+          <div id="pbProgress" class="pb-card pb-progress" hidden><h3>Publishing</h3><div class="ed-bar"><i id="pbFill"></i></div><p id="pbStageNow" class="pb-stage-now"></p><ol id="pbStages" class="pb-stages"></ol><p class="muted">You can close this sheet; publishing keeps going and the sheet shows it when you open it again.</p></div>
+          <div id="pbStop" class="pb-card pb-stop" hidden><h3>Before it can be published</h3><ul id="pbRefusals" class="pb-refusals"></ul></div>
+          <div id="pbArticle" class="pb-card pb-article" hidden><h3>The new Pylon article</h3><div id="pbArticleBody"></div></div>
+          <div id="pbDrawnBox" class="pb-card" hidden><h3>Drawn slides</h3><ul id="pbDrawn" class="pb-drawn"></ul><p class="muted">Drawn slides are published as they are. They never stop a publish; drift does not check them.</p></div>
+          <ul id="pbNotices" class="pb-notices" hidden></ul>
+          <div id="pbConfirmBox" class="pb-card pb-confirm" hidden>
+            <h3>Your go-ahead</h3>
+            <div id="pbConfirms" class="pb-confirms"></div>
+            <label id="pbReviewedRow" class="pb-check pb-reviewed"><input id="pbReviewed" type="checkbox"><span>I watched this video and it is the one to publish.</span></label>
+          </div>
+        </section>
+      </div>
+      <div class="pb-foot">
+        <p id="pbStatus" class="pb-status" role="status"></p>
+        <button id="pbUnpublish" class="secondary pb-unpublish" type="button" hidden>Unpublish…</button>
+        <button id="pbDone" class="secondary" type="button">Close</button>
+        <button id="pbGo" class="primary" type="button" disabled>Publish</button>
+      </div>
+      <div id="pbAsk" class="pb-ask" role="alertdialog" aria-modal="true" aria-labelledby="pbAskTitle" aria-describedby="pbAskWhy" hidden>
+        <div class="pb-ask-card">
+          <strong id="pbAskTitle">Unpublish this video?</strong>
+          <p id="pbAskWhy"></p>
+          <ul id="pbAskList" class="pb-ask-list"></ul>
+          <p class="muted">Uploaded capture and project files stay on Google Drive; they change nothing anyone sees. Your project on this Mac is not changed.</p>
+          <div class="ed-actions"><button id="pbAskGo" class="primary pb-danger" type="button">Unpublish</button><button id="pbAskNo" class="secondary" type="button">Keep it published</button></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast" hidden></div>
 
   <script src="studio.js"></script>
@@ -182,5 +230,6 @@
   <script src="studio-chat.js"></script>
   <script src="studio-chat-collapse.js"></script>
   <script src="studio-connectors.js"></script>
+  <script src="studio-publish.js"></script>
 </body>
 </html>

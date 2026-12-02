@@ -1,7 +1,8 @@
 // Studio v2 (KBS_STUDIO_V2=1): the Edit tab (M4). Reopen a video saved on this Mac in the slide review (extension/review.js),
 // convert a classic video into a Motion project, voice the whole video again in one voice, and render it to watch it.
 // Talks to the bridge's /motion/open and /motion/:id/revoice-all (tools/motion-open.mjs) and, through the review, to the
-// review routes. Publishing (M6) does not exist yet: nothing here publishes, and the panel says so.
+// review routes. Nothing here publishes: on the Studio page, Publish… (studio-publish.js, M6) is pressed by hand and is
+// offered for a saved video only, never while a render or a voicing runs here.
 // Uses sidepanel.js globals: $, api, esc, BRIDGE, switchView, toast, pylon, formatHumanTitle, renderPylonArticles.
 // With the flag off (or an older bridge) the tab stays hidden, nothing is drawn and no route but GET /motion/open is asked.
 (() => {
@@ -188,6 +189,7 @@
     try { ed.review?.dispose(); } catch { /* gone either way */ }
     ed.review = null; ed.id = null; ed.voice = null; ed.rendering = false; ed.voicing = false;
     $('#edVoice').hidden = true;
+    if ($('#pbSheet') && !$('#pbSheet').hidden) window.studioPublish?.close?.();
     const v = $('#edVideo'); try { v.pause(); } catch { /* none */ } v.removeAttribute('src'); v.hidden = true;
     return ed.gen;
   }
@@ -211,6 +213,8 @@
     const btn = $('#edRender');
     btn.disabled = ed.rendering || ed.voicing || busy || uncertain || fresh;
     btn.textContent = ed.rendering ? 'Rendering…' : fresh ? 'This version is rendered' : 'Render this version';
+    const pub = $('#edPublish');                                   // Studio page only
+    if (pub) { pub.disabled = !ed.id || ed.rendering || ed.voicing || busy; pub.title = pub.disabled ? 'Publish when the render or voicing has finished' : 'Review this exact video and what publishing changes, then publish it'; }
     const video = $('#edVideo');
     if (fresh && !ed.rendering) {
       const src = `${BRIDGE}${url(ed.id, '/video.mp4')}?v=${enc(r.specVersion || st.version)}`;
@@ -366,7 +370,10 @@
     if (!ed.name) { show('edList'); loadList(); }
   };
   // leave(): the Studio page closes the open video (a job the bridge runs keeps running) before it opens a new draft.
-  window.studioEdit = { get enabled() { return ed.enabled; }, open: openVideo, get review() { return ed.review; }, leave: () => { leave(); ed.name = null; } };
+  // id / title / busy / render(): the Studio page's Publish sheet (studio-publish.js) asks which saved video is open, and
+  // its "Render it first" runs the same render as the Render button.
+  window.studioEdit = { get enabled() { return ed.enabled; }, open: openVideo, get review() { return ed.review; }, leave: () => { leave(); ed.name = null; },
+    get id() { return ed.id; }, get title() { return ed.title; }, get busy() { return ed.rendering || ed.voicing || !!ed.review?.state?.review?.busy; }, render: renderNow };
   // The tab and the Recorded tab's Edit buttons exist only when the bridge says the new Studio is on. An unreachable
   // bridge is asked again a few times; it is never taken as "on".
   (async () => {
