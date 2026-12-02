@@ -32,3 +32,13 @@ SLIDE_DATA
 ${JSON.stringify({ scene: view, frame, request: message })}
 END_SLIDE_DATA`;
 }
+
+// One repair turn for a plan whose shape failed validation (a field too long, markup, a missing field). No tools: the
+// evidence must come back byte-identical (the caller checks), so only wording and shape can change.
+export function planRepairPrompt(plan, problem) {
+  return `Your plan JSON below was rejected by Hadrius Studio's validator: ${problem}.
+Return the same plan with ONLY that problem fixed. Keep every step id, action, route, label and every evidence object (file, startLine, endLine, quote, verified) exactly as they are. Plain text only: no HTML or JSX tags anywhere outside evidence quotes. Length limits (characters): title 120, summary 600, each prerequisite 300, instruction 400, label 200, narration 600, caption 200, completion 400.
+Reply with exactly {"kind":"plan","plan":{...}} and nothing else.
+
+${JSON.stringify(plan)}`;
+}

@@ -30,7 +30,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { extractJson } from './coverage-scan.mjs';
-import { planPrompt, slidePrompt } from './motion-chat-prompts.mjs';
+import { planPrompt, planRepairPrompt, slidePrompt } from './motion-chat-prompts.mjs';
 import {
   MOTION_MODEL, MOTION_EFFORT, ACADEMY, DRAW_UNAVAILABLE, PolicyError, modelEvidence, modelRefusal, checkMessage, validatePlan, validateQuestions,
   planVersionOf, approvalVersionOf, validateSettings, attachNarration, applyOneSlide, slideAnswer, captureFallback, holdSentence,
@@ -224,9 +224,22 @@ export function createMotionChat(deps) {
         }));
       }
       if (reply?.kind === 'plan') {
-        const plan = validatePlan(reply.plan, { turns: ev.turns });
-        const planVersion = planVersionOf(plan, [ev]);
+        let plan, extra = [];
+        try { plan = validatePlan(reply.plan, { turns: ev.turns }); }
+        catch (e) {
+          // A grounded plan with a shape problem (too long, markup, a missing field) gets ONE repair turn instead of being
+          // thrown away: no tools, same strict model, and every evidence object must come back byte-identical, so the
+          // repair can change wording and shape but never what the plan claims the source says. Ungrounded or
+          // off-app plans are never repaired.
+          if (!(e instanceof PolicyError) || e.code !== 'invalid_plan' || signal.aborted) throw e;
+          const fixed = await repairPlan(reply.plan, e.message, ev.turns, signal);
+          if (!fixed) throw e;
+          plan = fixed.plan; extra = [fixed.ev];
+        }
+        const planVersion = planVersionOf(plan, [ev, ...extra]);
+        if (extra.length) ev.repaired = true;
         return finish(id, opId, withEvidence((x) => {
+          if (extra.length) x.modelEvidence = [...x.modelEvidence, ...extra].slice(-50);
           x.state = 'awaiting_approval'; x.error = null; x.plan = plan; x.planVersion = planVersion; x.planEvidence = ev;
           x.messages.push({ role: 'assistant', kind: 'plan', text: 'Here is the plan. Check the steps and narration, choose the settings, then approve it to start the capture in Hadrius Academy.', at: now() });
           x.progress = { phase: 'Waiting for your approval', steps: plan.steps.map((s) => ({ id: s.id, instruction: s.instruction, status: 'pending' })) };
@@ -239,6 +252,18 @@ export function createMotionChat(deps) {
       return finish(id, opId, withEvidence(failWith(`Nothing was planned: ${why}. Add detail and send it again.`, e.code)));
     }
     return finish(id, opId, withEvidence(failWith('Nothing was planned: Claude\'s answer was not understood. Send the request again.', 'invalid_reply')));
+  }
+
+  const evidenceKey = (p) => JSON.stringify([p?.start_route_evidence ?? null, ...(Array.isArray(p?.steps) ? p.steps : []).map((st) => [st?.id ?? null, st?.evidence ?? null])]);
+  async function repairPlan(raw, problem, turns, signal) {
+    let meta = null, text;
+    try { text = await ask(planRepairPrompt(raw, problem), { signal, onMeta: (m) => { meta = m; }, tools: false, purpose: 'plan-repair' }); }
+    catch { return null; }
+    const rev = modelEvidence('plan-repair', meta, now());
+    if (!rev.ok) return null;
+    let r; try { r = extractJson(String(text || '')); } catch { return null; }
+    if (r?.kind !== 'plan' || evidenceKey(r.plan) !== evidenceKey(raw)) return null;
+    try { return { plan: validatePlan(r.plan, { turns }), ev: rev }; } catch { return null; }
   }
 
   // ---------- approved: capture in Academy, then build with M2 ----------

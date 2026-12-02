@@ -99,7 +99,10 @@ test('over-long display text is shortened, not a reason to discard the plan; spo
   for (const f of [(q) => { q.steps[0].narration = 'x '.repeat(400); }, (q) => { q.steps[0].caption = 'y '.repeat(150); }]) {
     const q = goodPlan(); f(q); assert.throws(() => validatePlan(q, { turns: 5 }), /too long/);
   }
-  const q = goodPlan(); q.prerequisites = ['<b>admin</b> role']; assert.throws(() => validatePlan(q, { turns: 5 }), /markup/);
+  const q = goodPlan(); q.prerequisites = ['<b>admin</b> role', 'a <Modal/> or </Button> 1 < 2']; q.steps[0].narration = 'Click <Button>Save</Button>.';
+  assert.throws(() => validatePlan(q, { turns: 5 }), /markup/, 'spoken narration with markup stays a failure');
+  q.steps[0].narration = 'Click Save.';
+  assert.deepEqual(validatePlan(q, { turns: 5 }).prerequisites, ['admin role', 'a Modal or 1 < 2']);
 });
 
 test('clarifying questions: one to three', () => {

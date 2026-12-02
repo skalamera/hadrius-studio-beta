@@ -208,6 +208,8 @@ test('Record with Claude: describe -> clarify (choices) -> plan + settings -> ap
   assert.equal(await studio.locator('#ccSend').isDisabled(), true);
   await sleep(2200);
   assert.match(await text(studio, '#ccLog .cc-thinking'), /Claude is thinking · 0:0[1-9]/);
+  assert.deepEqual(await studio.evaluate(() => { const i = document.querySelector('#ccLog .cc-thinking img.cc-claude-mark'); return [i?.getAttribute('src'), i?.complete && i.naturalWidth > 0, i?.offsetWidth]; }), ['icons/status/claude-connected.svg', true, 18]);
+  await studio.locator('#ccLog .cc-thinking').screenshot({ path: path.join(process.env.HOME, '.hermes/cache/scratch/chat-thinking-mark.png') }).catch(() => {});
   assert.equal(await env.sw.evaluate(async () => (await chrome.storage.local.get('studioChat')).studioChat.id), bridge.last.id);
   // clarifying: the question with its choices
   bridge.toClarifying();

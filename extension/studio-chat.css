@@ -147,3 +147,7 @@
 .rv-studio .rv-describe [data-rv=describeSend]{flex-shrink:0;width:34px;height:34px;padding:0;font-size:15px}
 .rv-studio .rv-describe .rv-muted{font-size:11px}
 @media (max-width:1360px){.cc-right{grid-template-columns:minmax(0,1fr) 270px}}
+
+.cc-claude-mark{width:18px;height:18px;flex-shrink:0;animation:cc-claude-spin 2.4s ease-in-out infinite}
+@keyframes cc-claude-spin{0%,100%{transform:rotate(0) scale(1)}50%{transform:rotate(45deg) scale(1.08)}}
+@media (prefers-reduced-motion:reduce){.cc-claude-mark{animation:none}}

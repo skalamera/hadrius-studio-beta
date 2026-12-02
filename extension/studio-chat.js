@@ -64,6 +64,8 @@
   }
 
   // ---------------------------------------------------------------- small DOM helpers (text only)
+  // The Claude mark next to "Claude is thinking" (the same icon as the Claude connector).
+  function claudeMark() { const i = el('img', 'cc-claude-mark'); i.src = 'icons/status/claude-connected.svg'; i.alt = ''; i.setAttribute('aria-hidden', 'true'); return i; }
   function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
   function button(text, cls, fn) { const b = el('button', cls, text); b.type = 'button'; if (fn) b.addEventListener('click', fn); return b; }
   function note(sel, text, kind = '') { const n = q(sel); if (!n) return; n.hidden = !text; n.textContent = text || ''; n.className = `cc-note${kind ? ` ${kind}` : ''}`; }
@@ -397,7 +399,7 @@
         }
         items.push(box);
       });
-      if (c.state === 'thinking') { const t = el('div', 'cc-thinking'); t.append(el('span', 'cc-dots'), el('span', 'cc-think-text', 'Claude is thinking')); t.dataset.since = c.updatedAt || ''; items.push(t); }
+      if (c.state === 'thinking') { const t = el('div', 'cc-thinking'); t.append(claudeMark(), el('span', 'cc-dots'), el('span', 'cc-think-text', 'Claude is thinking')); t.dataset.since = c.updatedAt || ''; items.push(t); }
       if (c.state === 'capturing' || c.state === 'building' || c.state === 'cancelling') items.push(el('div', 'cc-msg cc-sys', c.state === 'cancelling' ? 'Stopping…' : c.state === 'building' ? 'Building the video. The progress is on the right.' : 'Recording in Hadrius Academy. The progress is on the right.'));
       if (['failed', 'interrupted', 'cancelled'].includes(c.state)) {
         const box = el('div', `cc-msg ${c.state === 'cancelled' ? 'cc-sys' : 'cc-err'}`);
@@ -727,7 +729,7 @@
       for (const e of sc.entries) {
         const u = el('div', 'cc-msg cc-user'); u.append(el('span', 'cc-slide-tag', `Slide ${e.slide}`), document.createTextNode(e.text)); items.push(u);
         if (!SLIDE_DONE.has(e.state)) {
-          const t = el('div', 'cc-thinking'); t.append(el('span', 'cc-dots'), el('span', 'cc-think-text', e.state === 'applying' ? 'Applying the change' : e.state === 'saving' ? 'Saving your edits first' : 'Claude is thinking'));
+          const t = el('div', 'cc-thinking'); t.append(...(e.state === 'applying' || e.state === 'saving' ? [] : [claudeMark()]), el('span', 'cc-dots'), el('span', 'cc-think-text', e.state === 'applying' ? 'Applying the change' : e.state === 'saving' ? 'Saving your edits first' : 'Claude is thinking'));
           t.dataset.since = e.since || e.at; items.push(t);
         } else if (e.state === 'applied') {
           const box = el('div', 'cc-msg cc-ok');

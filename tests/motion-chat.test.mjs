@@ -265,6 +265,57 @@ test('an ungrounded plan or one naming a page outside the app never reaches appr
   assert.equal((await h.until(a.body.id, h.stateIs('failed'))).error.code, 'ungrounded', 'one turn: the source was never read');
 });
 
+test('a grounded plan with a shape problem gets ONE tool-free repair turn; evidence must come back unchanged', async (t) => {
+  const bad = () => { const p = plan(); p.steps[0].caption = 'x '.repeat(150); return p; };   // caption too long (strict field)
+  // repaired: same evidence, fixed caption -> awaiting approval, both answers recorded
+  {
+    const h = await harness(t);
+    const fixed = plan();
+    h.replies.push({ text: planReply(bad()) }, { text: planReply(fixed) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('awaiting_approval'));
+    assert.equal(h.asks.length, 2);
+    assert.deepEqual([h.asks[1].opts.purpose, h.asks[1].opts.tools], ['plan-repair', false]);
+    assert.match(h.asks[1].prompt, /caption is too long/);
+    assert.equal(g.plan.steps[0].caption, fixed.steps[0].caption);
+    assert.deepEqual(g.modelEvidence.map((e) => e.purpose), ['plan', 'plan-repair']);
+  }
+  // a repair that changes any evidence is not used
+  {
+    const h = await harness(t);
+    const forged = plan(); forged.steps[1].evidence = { ...forged.steps[1].evidence, startLine: forged.steps[1].evidence.startLine + 1, endLine: forged.steps[1].evidence.endLine + 1 };
+    h.replies.push({ text: planReply(bad()) }, { text: planReply(forged) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('failed'));
+    assert.equal(g.error.code, 'invalid_plan'); assert.equal(g.plan, null);
+  }
+  // a repair from another model is not used; a still-broken repair fails with the original reason
+  for (const r of [{ text: planReply(plan()), meta: { model: 'claude-sonnet-x', turns: 1 } }, { text: planReply(bad()) }]) {
+    const h = await harness(t);
+    h.replies.push({ text: planReply(bad()) }, r);
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('failed'));
+    assert.match(g.error.message, /caption is too long/); assert.equal(h.asks.length, 2);
+  }
+  // ungrounded or off-app plans are never repaired (no second ask)
+  {
+    const h = await harness(t);
+    h.replies.push({ text: planReply(plan({ start_route: 'https://evil.example/x' })) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    await h.until(a.body.id, h.stateIs('failed'));
+    assert.equal(h.asks.length, 1);
+  }
+  // markup in display text (a toast name) is cleaned, not a failure, and needs no repair
+  {
+    const h = await harness(t);
+    h.replies.push({ text: planReply(plan({ completion: 'A <Toast> saying <b>Member added</b> appears.' })) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('awaiting_approval'));
+    assert.equal(g.plan.completion, 'A Toast saying Member added appears.');
+    assert.equal(h.asks.length, 1);
+  }
+});
+
 test('approve -> Academy capture -> M2 build (narrate:false, approved lines) -> ready draft in the shared review', async (t) => {
   const h = await harness(t);
   const g = await toApproval(h);

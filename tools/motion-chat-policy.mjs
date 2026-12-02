@@ -78,8 +78,13 @@ const str = (v, max, what, { empty = false } = {}) => {
 // so an over-long line is shortened at a sentence or word boundary instead of throwing away a whole grounded plan
 // (seen on the first real run: a 300+ character prerequisite discarded a 15-turn plan). Spoken narration, captions and
 // source labels stay strict: they are never cut.
+// Display text that names a component or toast in angle brackets (<Toast>, </Button>) keeps the name and loses the
+// brackets; any other '<' becomes '‹'. It is shown as text, never parsed, so this is cosmetic, not a security boundary.
+const unmark = (v) => (typeof v === 'string'
+  ? v.replace(/<\/?\s*([A-Za-z][\w.:-]*)[^<>]*\/?>/g, (_, name) => (/^[A-Z]/.test(name) && !/^\//.test(_.slice(1).trim()) ? name : '')).replace(/<(?=\s*[a-z!/?])/gi, '‹').replace(/ {2,}/g, ' ')
+  : v);
 const clip = (v, max, what, opts) => {
-  const t = str(v, Number.MAX_SAFE_INTEGER, what, opts);
+  const t = str(unmark(v), Number.MAX_SAFE_INTEGER, what, opts);
   if (t.length <= max) return t;
   const head = t.slice(0, max - 1);
   const sentence = head.match(/^[\s\S]*[.!?](?=\s)/);
