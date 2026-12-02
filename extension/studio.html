@@ -16,6 +16,8 @@
   <link rel="stylesheet" href="draft.css">
   <link rel="stylesheet" href="studio-chat.css">
   <link rel="stylesheet" href="studio-connectors.css">
+  <link rel="stylesheet" href="studio-dark.css">
+  <script src="studio-theme.js"></script>
 </head>
 <!-- Studio v2 (KBS_STUDIO_V2=1): the Studio page, a normal tab (studio.js / studio.css). Create, Editor, Library, Slides and
      Updates. The Editor places the M3 slide review (review.js, layout 'studio') and the M4 Edit controls (edit.js) in three
@@ -33,6 +35,7 @@
     </div>
     <span id="svBridge" class="sv-bridge" role="status">Checking the bridge…</span>
     <button id="svConnBtn" class="sv-conn-btn" type="button" data-state="checking" aria-haspopup="dialog" aria-controls="svConn" aria-expanded="false" title="Checking connections…"><span class="sv-conn-dot" aria-hidden="true"></span>Connectors</button>
+    <button id="svTheme" class="sv-theme-btn" type="button" aria-label="Dark mode" aria-pressed="false" title="Dark mode"><svg class="sv-theme-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7z" fill="currentColor"/></svg><svg class="sv-theme-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4.2" fill="currentColor"/><g stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></svg></button>
   </div>
 
   <!-- Connectors (studio-connectors.js, GET /connectors): every connection Studio depends on, with Connect actions. -->

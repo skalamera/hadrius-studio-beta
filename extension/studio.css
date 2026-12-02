@@ -105,3 +105,11 @@ body.sv .toast{bottom:20px}
 .sv-lib-one{flex:1;min-height:0;max-width:1100px;width:100%}
 .sv-lib-hint{margin:0}
 .sv-library #edList{display:none!important}
+
+/* dark mode toggle, the header's far right (studio-theme.js; the dark theme is studio-dark.css) */
+.sv-theme-btn{flex-shrink:0;width:32px;height:32px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:#fff;border:1px solid var(--line);color:var(--muted);margin-left:-10px}
+.sv-theme-btn:hover{color:var(--purple);border-color:var(--purple-border);background:var(--purple-soft)}
+.sv-theme-btn:focus-visible{outline:2px solid var(--purple);outline-offset:2px}
+.sv-theme-sun{display:none}
+html[data-theme=dark] .sv-theme-sun{display:block}
+html[data-theme=dark] .sv-theme-moon{display:none}
