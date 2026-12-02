@@ -1,0 +1,608 @@
+// M5 chat controller end to end with fakes only: strict Claude (fake runner), the recorder (fake, writes PNGs into a
+// temporary repo), M2's real buildDraft with a fake Python builder, M3's real review service. No model, browser,
+// ElevenLabs, Drive, MCP or network call is made; every file lives under os.tmpdir().
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { createMotionStudio } from '../tools/motion-studio.mjs';
+import { createMotionReview } from '../tools/motion-review.mjs';
+import { createMotionChat, INTERRUPTED, SLIDE_CONFLICT, SLIDE_NO_RECAPTURE } from '../tools/motion-chat.mjs';
+import { DRAW_UNAVAILABLE } from '../tools/motion-chat-policy.mjs';
+
+const VOICE = 'el:vTckqxNLVCsRq5sZsOrw';
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+const OPUS = { model: 'claude-opus-5-5', turns: 6 };
+const rid = () => crypto.randomUUID();
+const settle = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+
+function plan(over = {}) {
+  return {
+    title: 'Assign a risk score', module: 'Marketing', start_route: '/marketing',
+    start_route_evidence: { verified: true, file: 'apps/hadrius-app/pages/marketing/index.tsx', startLine: 1, endLine: 2, quote: 'export { default } from "src/pages/coreloop/marketing"' },
+    summary: 'Assign a risk score to a marketing item.', prerequisites: [],
+    steps: [
+      { id: 'p01', instruction: 'Open the marketing list.', label: '', action: 'navigate', route: '/marketing', narration: 'Start on the marketing list.', caption: 'Marketing list',
+        evidence: { verified: true, file: 'apps/hadrius-app/src/pages/coreloop/marketing/List.tsx', startLine: 10, endLine: 12, quote: '<PageTitle>Marketing</PageTitle>' } },
+      { id: 'p02', instruction: 'Click Assign risk.', label: 'Assign risk', action: 'click', route: '', narration: 'Click Assign risk to score the item.', caption: 'Assign risk',
+        evidence: { verified: true, file: 'apps/hadrius-app/src/pages/coreloop/marketing/Item.tsx', startLine: 40, endLine: 41, quote: '<Button>Assign risk</Button>' } },
+    ],
+    completion: 'A toast says Risk score saved.', ...over,
+  };
+}
+const planReply = (p = plan()) => JSON.stringify({ kind: 'plan', plan: p });
+
+async function harness(t, over = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'motion-chat-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const flag = { on: over.enabled ?? true };
+  // ---- fake Claude (strict runner) ----
+  const asks = [];
+  const replies = [];
+  const ask = async (prompt, opts) => {
+    asks.push({ prompt, opts });
+    const r = replies.shift();
+    if (!r) throw new Error('no fake reply queued');
+    if (r.gate) await r.gate;
+    if (opts.signal?.aborted) throw new Error('cancelled');
+    if (r.error) throw r.error;
+    opts.onMeta?.(r.meta || OPUS);
+    return r.text;
+  };
+  // ---- fake recorder: real-shaped { script } with PNGs on disk ----
+  const records = [];
+  const rec = { mode: 'ok', gate: null, models: ['claude-opus-5-5'] };
+  const record = async (item, opts) => {
+    records.push({ item, opts });
+    for (const m of rec.models) opts.modelOptions?.onMeta?.({ model: m, turns: 1 });
+    if (rec.gate) await Promise.race([rec.gate, new Promise((r) => opts.signal.addEventListener('abort', r, { once: true }))]);
+    if (opts.signal.aborted) throw new Error('cancelled');
+    const id = crypto.randomUUID(), dir = path.join(root, 'out', '_recordings', id);
+    fs.mkdirSync(dir, { recursive: true });
+    const steps = [];
+    const shot = (fields) => {
+      const captureId = crypto.randomBytes(6).toString('hex'), file = `step_${captureId}.png`;
+      fs.writeFileSync(path.join(dir, file), Buffer.concat([PNG, Buffer.from(file)]));
+      const s = { index: steps.length, ...fields, url: `https://app.hadrius.com${fields.route || '/marketing'}?company_id=1150`, route: fields.route || '/marketing', title: '', ts: 1, capture: true, captureId, media: { pre: file } };
+      steps.push(s);
+      opts.onCapture?.({ captureId, file, action: s.action, index: s.index, planStepId: s.planStepId ?? null });
+    };
+    shot({ action: 'navigate', planStepId: 'p01' });
+    if (rec.mode === 'blocked' || rec.mode === 'login') {
+      const reason = rec.mode === 'login' ? 'the Hadrius session expired during the take' : 'the Assign risk dialog never opened';
+      opts.onBlocked?.({ kind: rec.mode === 'login' ? 'login_required' : 'blocked_screen', attempted: true, planStepId: 'p02', reason, safetyHold: rec.mode === 'login', neighbors: [steps[0].captureId], lastSafeRoute: '/marketing' });
+      throw new Error(reason);
+    }
+    if (rec.mode === 'tenant') throw new Error('tenant fence: the browser requested company 7 (GET /x) while recording in company 1150; the run was stopped');
+    shot({ action: 'click', target: { name: 'Item' } });                       // a helper action: silent
+    shot({ action: 'click', target: { name: 'Assign risk' }, planStepId: rec.mode === 'unmapped' ? undefined : 'p02' });
+    shot({ action: 'view', endFrame: true });
+    return { script: { name: item.title, title: item.title, recording: { id, recordedAt: 'x' }, environment: { startUrl: 'https://app.hadrius.com/marketing?company_id=1150' }, steps } };
+  };
+  // ---- fake M2 Python builder ----
+  const py = { requests: [], gate: null };
+  const runPython = async (request, { onLine = () => {}, signal } = {}) => {
+    py.requests.push(request);
+    onLine('[build] phase: Voicing narration');
+    if (py.gate) await Promise.race([py.gate, new Promise((r) => signal?.addEventListener('abort', r, { once: true }))]);
+    if (signal?.aborted) return { ok: false, cancelled: true, error: 'The build was cancelled.' };
+    const doc = fs.existsSync(request.spendFile) ? JSON.parse(fs.readFileSync(request.spendFile, 'utf8')) : { version: 1, recordingId: request.recordingId, entries: [] };
+    const slides = request.steps.map((st) => {
+      const image = `assets/slides/${st.id}.png`;
+      fs.mkdirSync(path.join(request.dir, 'assets', 'slides'), { recursive: true });
+      fs.writeFileSync(path.join(request.dir, image), PNG);
+      const line = (st.narration || '').trim();
+      const s = { id: st.id, image, target: { x: 10, y: 10, width: 40, height: 20 }, viewport: { width: 1600, height: 900 }, narration: line, caption: st.caption || line, route: st.route || '', action: st.action, audio: null, audioDur: 0, dur: 3, characters: 0, cached: false };
+      if (line) {
+        s.audio = `assets/takes/${st.id}-el-${'a'.repeat(16)}.mp3`;
+        fs.mkdirSync(path.join(request.dir, 'assets', 'takes'), { recursive: true });
+        fs.writeFileSync(path.join(request.dir, s.audio), 'mp3');
+        s.audioDur = 2; s.characters = line.length; s.operationId = crypto.randomUUID().replace(/-/g, '');
+        doc.entries.push({ operationId: s.operationId, status: 'committed', expectedCharacters: line.length, characters: line.length, cached: false, at: 'x', by: 'build', sceneId: st.id, voice: request.voice, model: 'eleven_multilingual_v2', buildId: request.buildId });
+      }
+      return s;
+    });
+    for (const f of ['assets/cards/logo_card.mp4', 'assets/cards/support_card.mp4']) { fs.mkdirSync(path.dirname(path.join(request.dir, f)), { recursive: true }); fs.writeFileSync(path.join(request.dir, f), 'x'); }
+    fs.mkdirSync(path.dirname(request.spendFile), { recursive: true }); fs.writeFileSync(request.spendFile, JSON.stringify(doc));
+    return { ok: true, voice: request.voice, model: 'eleven_multilingual_v2', voiceFilter: '', moduleLabel: 'Marketing', slides, cards: { logo: 'assets/cards/logo_card.mp4', support: 'assets/cards/support_card.mp4' } };
+  };
+  const narrate = async () => { throw new Error('narration must not be rewritten for an approved chat video'); };
+  const studio = createMotionStudio({ REPO_ROOT: root, enabled: () => flag.on, exec: async () => '', drafts: {
+    hasElevenLabsKey: () => true, defaultVoice: () => VOICE, acceptVoice: async (v) => v, lookupVoice: async () => ({ name: 'Elena' }), credits: async () => ({ remaining: 5000 }),
+    pickedModule: (m) => (m === 'Marketing' ? m : null), alive: () => false, resolveModule: async () => 'Marketing', fetchRecording: async () => 0, narrate, claude: async () => '{}', runPython } });
+  const review = createMotionReview({ studio, REPO_ROOT: root, enabled: () => flag.on, imageSize: () => ({ width: 1920, height: 1080 }), voiceLine: async () => ({ ok: false, error: 'no voice in tests' }), duration: async () => 1, verifyRender: async () => ({ ok: true }) });
+  const slots = { taken: 0 };
+  const deps = {
+    REPO_ROOT: root, studio, review, enabled: () => flag.on, ask, sourceReachable: async () => over.source ?? true, record,
+    recorderSlot: async () => { slots.taken++; return { profileDir: path.join(root, 'profile'), release: () => { slots.taken--; } }; },
+    voices: async () => [{ value: VOICE }], pickModule: (m) => (m === 'Marketing' ? 'Marketing' : null), imageSize: () => ({ width: 1920, height: 1080 }),
+    bootId: over.bootId || 'boot-1', ...over.deps,
+  };
+  const chat = createMotionChat(deps);
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://x');
+    if (chat.owns(u)) return chat.handle(req, res, u);
+    if (await review.handle(req, res, u)) return undefined;
+    return studio.handle(req, res, u);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (method, p, body, raw) => {
+    const r = await fetch(base + p, { method, headers: body !== undefined ? { 'Content-Type': 'application/json' } : {}, body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined) });
+    return { status: r.status, body: await r.json() };
+  };
+  const until = async (id, pred, n = 300) => { for (let i = 0; i < n; i++) { const g = (await call('GET', `/motion/chat/${id}`)).body; if (pred(g)) return g; await settle(10); } throw new Error(`state never reached; last ${JSON.stringify((await call('GET', `/motion/chat/${id}`)).body.state)}`); };
+  const stateIs = (...s) => (g) => s.includes(g.state);
+  return { root, flag, asks, replies, records, rec, py, studio, review, chat, call, until, stateIs, slots, deps };
+}
+
+const SETTINGS = { language: 'en', voice: VOICE, output: 'video', module: 'Marketing' };
+async function toApproval(h) {
+  h.replies.push({ text: planReply() });
+  const a = await h.call('POST', '/motion/chat', { message: 'Show how to assign a risk score.', requestId: rid() });
+  assert.equal(a.status, 202);
+  const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+  assert.equal(g.state, 'awaiting_approval', JSON.stringify(g.error));
+  return g;
+}
+async function toReady(h) {
+  const g = await toApproval(h);
+  const ap = await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  assert.equal(ap.status, 202, JSON.stringify(ap.body));
+  const done = await h.until(g.id, h.stateIs('ready', 'failed', 'cancelled'));
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  return done;
+}
+
+test('flag off: every chat route answers enabled:false and nothing is written or asked', async (t) => {
+  const h = await harness(t, { enabled: false });
+  for (const [m, p, b] of [['POST', '/motion/chat', { message: 'x', requestId: rid() }], ['GET', '/motion/chat/c0123456789ab'], ['POST', '/motion/chat/c0123456789ab/approve', {}], ['POST', '/motion/chat/c0123456789ab/cancel', {}], ['POST', '/motion/Demo/slides/s01/chat', {}]]) {
+    const r = await h.call(m, p, b);
+    assert.deepEqual([r.status, r.body], [200, { ok: true, enabled: false }], p);
+  }
+  assert.equal(fs.existsSync(path.join(h.root, 'out', '_motion', '_chats')), false);
+  assert.equal(h.asks.length, 0);
+});
+
+test('describe -> clarify -> answer -> grounded plan; nothing is captured before approval', async (t) => {
+  const h = await harness(t);
+  h.replies.push({ text: JSON.stringify({ kind: 'clarify', questions: ['Should this start as an admin?'] }) });
+  const a = await h.call('POST', '/motion/chat', { message: 'Show how to assign a risk score.', requestId: rid() });
+  assert.equal(a.status, 202);
+  assert.deepEqual(Object.keys(a.body).sort(), ['id', 'ok', 'revision', 'state']);
+  assert.match(a.body.id, /^c[0-9a-f]{12}$/);
+  assert.equal(a.body.state, 'thinking');
+  let g = await h.until(a.body.id, h.stateIs('clarifying'));
+  assert.equal(g.messages.at(-1).kind, 'questions');
+  assert.deepEqual(g.messages.at(-1).questions, ['Should this start as an admin?']);
+  assert.equal(h.asks[0].opts.purpose, 'plan');
+  assert.equal(h.asks[0].opts.tools, true);
+  assert.match(h.asks[0].prompt, /GROUNDING CONTRACT/);
+  h.replies.push({ text: planReply() });
+  const c = await h.call('POST', '/motion/chat', { id: g.id, message: 'Yes, as an admin.', revision: g.revision, requestId: rid() });
+  assert.equal(c.status, 202);
+  g = await h.until(g.id, h.stateIs('awaiting_approval'));
+  assert.match(h.asks[1].prompt, /Show how to assign a risk score\..*Yes, as an admin\./s, 'the follow-up carries the whole conversation');
+  assert.equal(g.plan.steps.length, 2);
+  assert.match(g.planVersion, /^[0-9a-f]{16}$/);
+  assert.deepEqual(g.modelEvidence.map((e) => [e.purpose, e.actual, e.effort, e.ok]), [['plan', 'claude-opus-5-5', 'high', true], ['plan', 'claude-opus-5-5', 'high', true]]);
+  assert.equal(h.records.length, 0, 'no capture before approval');
+  assert.equal(fs.existsSync(path.join(h.root, 'out', '_motion', '_drafts')), false, 'no draft folder');
+  const list = await h.call('GET', '/motion');
+  assert.deepEqual(list.body.drafts, [], 'a conversation is not a draft');
+  // GET is read-only and paged by seq.
+  const before = fs.readFileSync(path.join(h.root, 'out', '_motion', '_chats', g.id, 'chat.json'), 'utf8');
+  const paged = await h.call('GET', `/motion/chat/${g.id}?after=${g.lastSeq - 1}`);
+  assert.equal(paged.body.events.length, 1);
+  assert.equal(fs.readFileSync(path.join(h.root, 'out', '_motion', '_chats', g.id, 'chat.json'), 'utf8'), before);
+  assert.equal(paged.body.requests, undefined, 'request fingerprints are not shown');
+});
+
+test('requestId: an exact retry answers once; the same id with another body is a conflict', async (t) => {
+  const h = await harness(t);
+  const gate = { open: null };
+  h.replies.push({ text: planReply(), gate: new Promise((r) => { gate.open = r; }) });
+  const id = rid();
+  const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: id });
+  const b = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: id });
+  assert.equal(b.status, 202);
+  assert.equal(b.body.id, a.body.id);
+  assert.equal(b.body.replayed, true);
+  const c = await h.call('POST', '/motion/chat', { message: 'Something else.', requestId: id });
+  assert.equal(c.status, 409);
+  assert.equal(c.body.code, 'request_mismatch');
+  gate.open();
+  await h.until(a.body.id, h.stateIs('awaiting_approval'));
+  assert.equal(h.asks.length, 1, 'one model call');
+});
+
+test('strict model: an answer from any other model is refused and recorded, never used', async (t) => {
+  for (const model of ['gpt-6.1-sol', 'gemini-4-hydrogen-medium', 'claude-sonnet-5']) {
+    const h = await harness(t);
+    h.replies.push({ text: planReply(), meta: { model, turns: 5 } });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('failed'));
+    assert.equal(g.plan, null);
+    assert.equal(g.error.code, 'model_refused');
+    assert.match(g.error.message, /did not come from claude-opus-5-5/);
+    assert.equal(g.modelEvidence[0].actual, model);
+    assert.equal(g.modelEvidence[0].ok, false);
+  }
+});
+
+test('operational holds: no source access means no plan and no model call; a Claude outage is a plain hold', async (t) => {
+  const h = await harness(t, { source: false });
+  const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('failed'));
+  assert.equal(g.error.code, 'source_unavailable');
+  assert.equal(h.asks.length, 0);
+  const h2 = await harness(t);
+  h2.replies.push({ error: new Error('Not logged in · Please run /login') });
+  const b = await h2.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+  const g2 = await h2.until(b.body.id, h2.stateIs('failed'));
+  assert.match(g2.error.message, /^Nothing was planned: Claude is not signed in on this Mac/);
+});
+
+test('an ungrounded plan or one naming a page outside the app never reaches approval', async (t) => {
+  for (const [p, code] of [[plan({ start_route: 'https://evil.example/x' }), 'invalid_route'], [plan({ steps: [{ ...plan().steps[1], evidence: { ...plan().steps[1].evidence, quote: 'nothing' } }] }), 'ungrounded']]) {
+    const h = await harness(t);
+    h.replies.push({ text: planReply(p) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('failed'));
+    assert.equal(g.error.code, code);
+    assert.equal(g.plan, null);
+  }
+  const h = await harness(t);
+  h.replies.push({ text: planReply(), meta: { model: 'claude-opus-5-5', turns: 1 } });
+  const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+  assert.equal((await h.until(a.body.id, h.stateIs('failed'))).error.code, 'ungrounded', 'one turn: the source was never read');
+});
+
+test('approve -> Academy capture -> M2 build (narrate:false, approved lines) -> ready draft in the shared review', async (t) => {
+  const h = await harness(t);
+  const g = await toApproval(h);
+  const stale = await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision - 1, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  assert.equal(stale.status, 409);
+  const wrongPlan = await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: '0000000000000000', settings: SETTINGS, requestId: rid() });
+  assert.equal(wrongPlan.status, 409);
+  const es = await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: { ...SETTINGS, language: 'es', output: 'video+article' }, requestId: rid() });
+  assert.equal(es.status, 400);
+  assert.match(es.body.error, /Spanish videos are video only/);
+  const smuggle = await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, plan: plan(), requestId: rid() });
+  assert.equal(smuggle.status, 400, 'no plan text is accepted in an approval');
+  h.py.gate = new Promise(() => {});      // hold the build to see the building state, then release below
+  let release; h.py.gate = new Promise((r) => { release = r; });
+  const reqId = rid();
+  const [ap, twice] = await Promise.all([
+    h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: reqId }),
+    h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() }),
+  ]);
+  assert.deepEqual([ap.status, twice.status].sort(), [202, 409], 'two approvals: one operation');
+  const first = ap.status === 202 ? ap : twice;
+  assert.equal(first.body.state, 'capturing');
+  assert.equal(first.body.projectId, null);
+  assert.match(first.body.approvalVersion, /^[0-9a-f]{16}$/);
+  const building = await h.until(g.id, h.stateIs('building', 'failed'));
+  assert.equal(building.state, 'building', JSON.stringify(building.error));
+  release();
+  const done = await h.until(g.id, h.stateIs('ready', 'failed'));
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  assert.equal(h.records.length, 1, 'one capture');
+  const { item, opts } = h.records[0];
+  assert.deepEqual([opts.companyId, opts.stagingBase, item.start_route], ['1150', 'https://app.hadrius.com', '/marketing']);
+  assert.deepEqual({ strict: opts.modelOptions.strict, model: opts.modelOptions.model, effort: opts.modelOptions.effort }, { strict: true, model: 'claude-opus-5-5', effort: 'high' });
+  assert.equal(opts.lockPlan, true);
+  assert.equal(opts.plan.planStepIds, true);
+  assert.deepEqual(opts.plan.steps.map((s) => s.id), ['p01', 'p02']);
+  assert.equal(opts.endFrame, true);
+  // M2 built it with the approved lines only (narrate:false: the narration writer would have thrown).
+  const id = done.projectId;
+  assert.match(id, /^d[0-9a-f]{12}$/);
+  assert.deepEqual(done.result.projectId, id);
+  const py = h.py.requests[0];
+  assert.equal(py.voice, VOICE);
+  assert.deepEqual(py.steps.map((s) => s.narration), ['Start on the marketing list.', '', 'Click Assign risk to score the item.', '']);
+  const view = await h.call('GET', `/motion/${id}`);
+  assert.equal(view.status, 200);
+  assert.equal(view.body.spec.version, 2);
+  assert.equal(view.body.spec.voice, VOICE);
+  assert.deepEqual(view.body.spec.scenes.filter((s) => s.type === 'step').map((s) => s.source), ['capture', 'capture', 'capture', 'capture']);
+  assert.equal(view.body.costs.characters, 'Start on the marketing list.'.length + 'Click Assign risk to score the item.'.length);
+  const snap = JSON.parse(fs.readFileSync(path.join(h.root, 'out', '_motion', '_drafts', id, 'chat.json'), 'utf8'));
+  assert.equal(snap.chatId, g.id);
+  assert.equal(snap.approval.settings.voice, VOICE);
+  assert.equal(snap.approval.model.name, 'claude-opus-5-5');
+  assert.ok(done.events.some((e) => e.kind === 'capture' && e.stepId === 'p02'));
+  assert.equal(h.slots.taken, 0, 'the recorder browser slot is returned');
+  // Replaying the original approval answers the original acknowledgement and starts nothing.
+  const replay = await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: ap.status === 202 ? reqId : JSON.parse(JSON.stringify(reqId)) });
+  if (ap.status === 202) { assert.equal(replay.status, 202); assert.equal(replay.body.replayed, true); }
+  assert.equal(h.records.length, 1);
+});
+
+test('the recorder answering with any other model stops the capture; nothing is built', async (t) => {
+  const h = await harness(t);
+  h.rec.models = ['claude-opus-5-5', 'gpt-6.1-sol'];
+  const g = await toApproval(h);
+  await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  const done = await h.until(g.id, h.stateIs('failed', 'ready'));
+  assert.equal(done.error.code, 'model_refused');
+  assert.equal(h.py.requests.length, 0);
+  const ev = done.modelEvidence.find((e) => e.purpose === 'capture');
+  assert.equal(ev.ok, false);
+  assert.deepEqual(ev.models, ['claude-opus-5-5', 'gpt-6.1-sol']);
+});
+
+test('a safe blocked screen stops with the plain no-drawing sentence; holds never count as blocked screens', async (t) => {
+  const h = await harness(t);
+  h.rec.mode = 'blocked';
+  const g = await toApproval(h);
+  await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  const done = await h.until(g.id, h.stateIs('failed', 'ready'));
+  assert.equal(done.error.message, DRAW_UNAVAILABLE);
+  assert.equal(done.error.code, 'draw_unavailable');
+  assert.equal(done.progress.steps.find((s) => s.id === 'p02').status, 'blocked');
+  assert.equal(h.py.requests.length, 0, 'nothing was built');
+  assert.equal(done.projectId, null);
+  for (const mode of ['login', 'tenant']) {
+    const h2 = await harness(t);
+    h2.rec.mode = mode;
+    const g2 = await toApproval(h2);
+    await h2.call('POST', `/motion/chat/${g2.id}/approve`, { revision: g2.revision, planVersion: g2.planVersion, settings: SETTINGS, requestId: rid() });
+    const d2 = await h2.until(g2.id, h2.stateIs('failed', 'ready'));
+    assert.notEqual(d2.error.message, DRAW_UNAVAILABLE, mode);
+    assert.equal(h2.py.requests.length, 0);
+    if (mode === 'tenant') assert.match(d2.error.message, /Hadrius Academy company/);
+  }
+});
+
+test('a capture whose actions cannot be tied to the approved steps holds instead of guessing narration', async (t) => {
+  const h = await harness(t);
+  h.rec.mode = 'unmapped';
+  const g = await toApproval(h);
+  await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  const done = await h.until(g.id, h.stateIs('failed', 'ready'));
+  assert.equal(done.error.code, 'unmapped');
+  assert.equal(h.py.requests.length, 0);
+});
+
+test('cancel during the capture stops it (cancelling -> cancelled); cancel is idempotent; nothing is built', async (t) => {
+  const h = await harness(t);
+  h.rec.gate = new Promise(() => {});
+  const g = await toApproval(h);
+  const ap = await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  await h.until(g.id, () => h.records.length === 1);
+  const stale = await h.call('POST', `/motion/chat/${g.id}/cancel`, { revision: ap.body.revision - 1, requestId: rid() });
+  assert.equal(stale.status, 409);
+  const cur = (await h.call('GET', `/motion/chat/${g.id}`)).body;
+  const c = await h.call('POST', `/motion/chat/${g.id}/cancel`, { revision: cur.revision, requestId: rid() });
+  assert.equal(c.status, 200);
+  assert.equal(c.body.state, 'cancelling');
+  assert.equal(h.records[0].opts.signal.aborted, true, 'the recorder was told to stop');
+  const done = await h.until(g.id, h.stateIs('cancelled', 'failed', 'ready'));
+  assert.equal(done.state, 'cancelled');
+  const again = await h.call('POST', `/motion/chat/${g.id}/cancel`, { revision: 0, requestId: rid() });
+  assert.deepEqual([again.status, again.body.state], [200, 'cancelled']);
+  assert.equal(h.py.requests.length, 0);
+  assert.equal(h.slots.taken, 0);
+  // A cancelled conversation does not take new messages.
+  const more = await h.call('POST', '/motion/chat', { id: g.id, message: 'again', revision: done.revision, requestId: rid() });
+  assert.equal(more.status, 409);
+});
+
+test('after a restart an active job is marked interrupted and never replayed; a finished build is reconciled from its receipt', async (t) => {
+  const h = await harness(t);
+  h.rec.gate = new Promise(() => {});
+  const g = await toApproval(h);
+  await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  await h.until(g.id, () => h.records.length === 1);
+  // A second bridge (new boot id) over the same folder: the first one "died" mid-capture.
+  const chat2 = createMotionChat({ ...h.deps, bootId: 'boot-2', record: async () => { throw new Error('must not be called'); } });
+  const res = { writeHead() {}, end(b) { this.body = JSON.parse(b); }, headersSent: false };
+  await chat2.handle({ method: 'GET', on() {} }, res, new URL(`http://x/motion/chat/${g.id}`));
+  assert.equal(res.body.state, 'interrupted');
+  assert.equal(res.body.error.message, INTERRUPTED);
+  // building + M2 receipt + draft spec -> ready; building without them -> interrupted.
+  const store = chat2.store;
+  const fake = (state, extra) => {
+    const id = `c${crypto.randomBytes(6).toString('hex')}`;
+    store.create({ schema: 1, id, revision: 1, state, kind: 'create', projectId: null, sceneId: null, baseRevision: null, baseVersion: null, messages: [], plan: null, planVersion: null, approval: null,
+      progress: { phase: '', steps: [] }, modelEvidence: [], events: [], nextSeq: 1, requests: {}, operation: { id: rid(), epoch: 1, owner: 'boot-0', cancelRequested: false }, build: null, apply: null, result: null, error: null, ...extra });
+    return id;
+  };
+  const draftRoot = h.root;
+  const op = rid();
+  const draftId = 'd0123456789ab';
+  fs.mkdirSync(path.join(draftRoot, 'out', '_motion', '_operations'), { recursive: true });
+  fs.writeFileSync(path.join(draftRoot, 'out', '_motion', '_operations', `${op}.json`), JSON.stringify({ operationId: op, hash: 'h', id: draftId }));
+  const ddir = path.join(draftRoot, 'out', '_motion', '_drafts', draftId);
+  fs.mkdirSync(ddir, { recursive: true });
+  fs.writeFileSync(path.join(ddir, 'spec.json'), JSON.stringify({ version: 2, name: 'X', scenes: [{ id: 'title', type: 'title', title: 'X' }] }));
+  const withReceipt = fake('building', { build: { operationId: op } });
+  const without = fake('building', { build: { operationId: rid() } });
+  const chat3 = createMotionChat({ ...h.deps, bootId: 'boot-3' });
+  chat3.recover();
+  assert.equal(chat3.view(withReceipt).state, 'ready');
+  assert.equal(chat3.view(withReceipt).projectId, draftId);
+  assert.equal(chat3.view(without).state, 'interrupted');
+});
+
+test('route matrix: unknown sub-routes, malformed ids and encodings, extra fields and oversized bodies are refused', async (t) => {
+  const h = await harness(t);
+  const cases = [
+    ['GET', '/motion/chat/nope', undefined, 404], ['GET', '/motion/chat/c0123456789ab', undefined, 404], ['GET', '/motion/chat/c0123456789ab/extra', undefined, 404],
+    ['POST', '/motion/chat/c0123456789ab/delete', {}, 404], ['GET', '/motion/chat', undefined, 404], ['POST', '/motion/chat/%E0%A4%A/approve', {}, 400],
+    ['POST', '/motion/chat', { message: 'x', requestId: 'not-a-uuid' }, 400], ['POST', '/motion/chat', { message: 'x', requestId: rid(), voice: VOICE }, 400],
+    ['POST', '/motion/chat', { message: '', requestId: rid() }, 400], ['POST', '/motion/chat', { message: 'token: abcdefghijkl', requestId: rid() }, 400],
+    ['GET', '/motion/Demo/slides/s01/chat', undefined, 404], ['POST', '/motion/Nope/slides/s01/chat', { projectRevision: 0, projectVersion: 'x', message: 'm', requestId: rid() }, 404],
+  ];
+  for (const [m, p, b, status] of cases) assert.equal((await h.call(m, p, b)).status, status, `${m} ${p}`);
+  assert.equal((await h.call('POST', '/motion/chat', undefined, '[1]')).status, 400);
+  assert.equal((await h.call('POST', '/motion/chat', undefined, '{bad')).status, 400);
+  assert.equal((await h.call('POST', '/motion/chat', undefined, JSON.stringify({ message: 'x'.repeat(70000), requestId: rid() }))).status, 413);
+  assert.equal(h.asks.length, 0);
+});
+
+// ---------------- the per-slide chat ----------------
+async function slideSetup(t) {
+  const h = await harness(t);
+  const done = await toReady(h);
+  const id = done.projectId;
+  const v = (await h.call('GET', `/motion/${id}`)).body;
+  return { h, id, v };
+}
+const ask1 = (h, id, v, message, over = {}) => h.call('POST', `/motion/${id}/slides/s03/chat`, { projectRevision: v.revision, projectVersion: v.version, message, requestId: rid(), ...over });
+
+test('slide chat: one visual patch through M3 (revision+1, Undo available); narration, caption, voice, order and other slides untouched', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  h.replies.push({ text: JSON.stringify({ kind: 'patch', patch: { zoom: 2, target: { x: 100, y: 120, width: 300, height: 60 }, captionTop: true } }) });
+  const r = await ask1(h, id, v, 'Zoom in on the Assign risk button.');
+  assert.equal(r.status, 202);
+  assert.deepEqual(Object.keys(r.body).sort(), ['chatId', 'ok', 'projectId', 'projectRevision', 'projectVersion', 'revision', 'sceneId', 'state']);
+  assert.deepEqual([r.body.projectId, r.body.sceneId, r.body.projectRevision, r.body.projectVersion, r.body.state], [id, 's03', v.revision, v.version, 'thinking']);
+  const g = await h.until(r.body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.state, 'applied', JSON.stringify(g.error));
+  assert.equal(g.kind, 'slide');
+  assert.equal(h.asks.at(-1).opts.tools, false);
+  assert.equal(h.asks.at(-1).opts.purpose, 'slide');
+  const after = (await h.call('GET', `/motion/${id}`)).body;
+  assert.deepEqual([g.result.projectRevision, g.result.projectVersion, g.result.kind, g.result.undoAvailable], [after.revision, after.version, 'patch', true]);
+  assert.equal(after.revision, v.revision + 1);
+  const s0 = v.spec.scenes, s1 = after.spec.scenes;
+  assert.deepEqual(s1.map((s) => s.id), s0.map((s) => s.id), 'order unchanged');
+  for (const [i, s] of s1.entries()) if (s.id !== 's03') assert.deepEqual(s, s0[i], `${s.id} unchanged`);
+  const a = s0.find((s) => s.id === 's03'), b = s1.find((s) => s.id === 's03');
+  for (const k of ['narration', 'caption', 'audio', 'audioText', 'image', 'stepId', 'source']) assert.deepEqual(b[k], a[k], k);
+  assert.deepEqual([b.zoom, b.captionTop, b.target], [2, true, { x: 100, y: 120, width: 300, height: 60 }]);
+  assert.equal(after.spec.voice, v.spec.voice);
+  assert.deepEqual(after.script.steps.map((s) => [s.narration, s.caption]), v.script.steps.map((s) => [s.narration, s.caption]));
+  // Undo is M3's own route.
+  const u = await h.call('POST', `/motion/${id}/undo`, { revision: after.revision, version: after.version, operationId: rid() });
+  assert.equal(u.status, 200);
+  assert.deepEqual(u.body.spec.scenes, v.spec.scenes);
+});
+
+test('slide chat: a patch that touches narration, caption, voice or files is refused and nothing changes', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  for (const patch of [{ narration: 'New words' }, { caption: 'x' }, { zoom: 2, voice: 'el:AAAAAAAAAAAAAAAAAAAA' }, { image: '/etc/passwd' }, { overlays: [] }]) {
+    h.replies.push({ text: JSON.stringify({ kind: 'patch', patch }) });
+    const r = await ask1(h, id, v, 'Change it.');
+    const g = await h.until(r.body.chatId, h.stateIs('applied', 'refused', 'failed'));
+    assert.equal(g.state, 'refused', JSON.stringify(patch));
+  }
+  const after = (await h.call('GET', `/motion/${id}`)).body;
+  assert.deepEqual([after.revision, after.version], [v.revision, v.version]);
+});
+
+test('slide chat: stale tokens are refused up front; an edit made while Claude answers turns the answer into a conflict, never replayed', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const stale = await ask1(h, id, v, 'Zoom in.', { projectVersion: '0000000000000000' });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.conflict, true);
+  let open;
+  h.replies.push({ text: JSON.stringify({ kind: 'patch', patch: { zoom: 2 } }), gate: new Promise((r) => { open = r; }) });
+  const r = await ask1(h, id, v, 'Zoom in.');
+  await h.until(r.body.chatId, () => h.asks.length >= 1 && h.asks.at(-1).opts.purpose === 'slide');
+  // The person edits the caption of another slide in the review meanwhile.
+  const spec = structuredClone(v.spec);
+  spec.scenes.find((s) => s.id === 's02').dur = 4.5;
+  const e = await h.call('POST', `/motion/${id}/spec`, { revision: v.revision, version: v.version, operationId: rid(), spec });
+  assert.equal(e.status, 200, JSON.stringify(e.body));
+  open();
+  const g = await h.until(r.body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.state, 'refused');
+  assert.equal(g.error.message, SLIDE_CONFLICT);
+  const after = (await h.call('GET', `/motion/${id}`)).body;
+  assert.equal(after.revision, v.revision + 1, 'only the person\'s edit landed');
+  assert.equal(after.spec.scenes.find((s) => s.id === 's03').zoom, v.spec.scenes.find((s) => s.id === 's03').zoom);
+});
+
+test('slide chat: other models, recapture/redraw and refusals change nothing; requestId dedupes', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  h.replies.push({ text: JSON.stringify({ kind: 'patch', patch: { zoom: 2 } }), meta: { model: 'gpt-6.1-sol', turns: 1 } });
+  let g = await h.until((await ask1(h, id, v, 'Zoom.')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.error.code, 'model_refused');
+  h.replies.push({ text: JSON.stringify({ kind: 'redraw', reason: 'x' }) });
+  g = await h.until((await ask1(h, id, v, 'Redraw it.')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.error.message, SLIDE_NO_RECAPTURE);
+  h.replies.push({ text: JSON.stringify({ kind: 'refuse', message: 'Narration is edited in the review.' }) });
+  g = await h.until((await ask1(h, id, v, 'Change the narration.')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.error.message, 'This slide was not changed: Narration is edited in the review.');
+  const after = (await h.call('GET', `/motion/${id}`)).body;
+  assert.deepEqual([after.revision, after.version], [v.revision, v.version]);
+  const reqId = rid();
+  h.replies.push({ text: JSON.stringify({ kind: 'patch', patch: { zoom: 2 } }) });
+  const a = await h.call('POST', `/motion/${id}/slides/s03/chat`, { projectRevision: v.revision, projectVersion: v.version, message: 'Zoom.', requestId: reqId });
+  const b = await h.call('POST', `/motion/${id}/slides/s03/chat`, { projectRevision: v.revision, projectVersion: v.version, message: 'Zoom.', requestId: reqId });
+  assert.equal(b.body.chatId, a.body.chatId);
+  const c = await h.call('POST', `/motion/${id}/slides/s03/chat`, { projectRevision: v.revision, projectVersion: v.version, message: 'Zoom more.', requestId: reqId });
+  assert.equal(c.status, 409);
+  const done = await h.until(a.body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(done.state, 'applied');
+  const missing = await h.call('POST', `/motion/${id}/slides/s99/chat`, { projectRevision: done.result.projectRevision, projectVersion: done.result.projectVersion, message: 'Zoom.', requestId: rid() });
+  assert.equal(missing.status, 404);
+});
+
+test('slide chat: a busy project (whole-video voicing, render) is refused before Claude is asked', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const chat = createMotionChat({ ...h.deps, projectHeld: () => 'revoice-all' });
+  const res = { writeHead(s) { this.status = s; }, end(b) { this.body = JSON.parse(b); }, headersSent: false };
+  const body = JSON.stringify({ projectRevision: v.revision, projectVersion: v.version, message: 'Zoom.', requestId: rid() });
+  const req = { method: 'POST', on(ev, fn) { if (ev === 'data') fn(body); if (ev === 'end') fn(); } };
+  const before = h.asks.length;
+  await chat.handle(req, res, new URL(`http://x/motion/${id}/slides/s03/chat`));
+  assert.equal(res.status, 409);
+  assert.match(res.body.error, /busy \(revoice-all\)/);
+  assert.equal(h.asks.length, before);
+});
+
+// ---------------- source pins ----------------
+test('a draft cannot be saved under a name the /motion routes keep (chat, drafts, fonts, open)', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const spec = structuredClone(v.spec);
+  spec.scenes[0].title = 'Chat';
+  const e = await h.call('POST', `/motion/${id}/spec`, { revision: v.revision, version: v.version, operationId: rid(), spec });
+  assert.equal(e.status, 200, JSON.stringify(e.body));
+  assert.equal(e.body.spec.name, 'Chat');
+  const s = await h.call('POST', `/motion/${id}/save`, { revision: e.body.revision, version: e.body.version, operationId: rid() });
+  assert.equal(s.status, 409);
+  assert.match(s.body.error, /keeps for itself/);
+});
+
+test('motion-chat never writes a project\'s spec, script, review, costs or assets directly', () => {
+  const src = fs.readFileSync(new URL('../tools/motion-chat.mjs', import.meta.url), 'utf8');
+  for (const f of ['spec.json', 'script.json', 'costs.json']) assert.ok(!src.includes(`'${f}'`), f);
+  assert.ok(!/writeFileSync|copyFileSync|renameSync|rmSync|persistSpec|writeSpec|commitHeld|noteHeld|addSlide/.test(src), 'no direct project writes');
+  assert.equal((src.match(/writeAtomic\(/g) || []).length, 1, 'one write: the draft\'s private chat.json');
+  assert.match(src, /writeAtomic\(path\.join\(studio\.dirOf\(projectId\), 'chat\.json'\)/);
+  assert.match(src, /review\.mutate\(pid, \{ revision: c\.baseRevision, version: c\.baseVersion/);
+  assert.match(src, /narrate: false/);
+  assert.ok(!/ai-bridge/.test(src));
+});
+
+test('the bridge mounts the chat first, wires strict Claude and Academy, and declares everything before use', () => {
+  const src = fs.readFileSync(new URL('../tools/ai-bridge.mjs', import.meta.url), 'utf8');
+  const dispatch = src.indexOf("if (u.pathname === '/motion' || u.pathname.startsWith('/motion/')) {");
+  assert.ok(dispatch > 0);
+  const block = src.slice(dispatch, src.indexOf('\n  }\n', dispatch));
+  const order = ['motionChat.owns(u)', 'motionOpen.owns(u)', 'motionOpen.guard(', 'motionReview.handle(', 'motionStudio.handle('].map((s) => block.indexOf(s));
+  assert.ok(order.every((i) => i > 0), JSON.stringify(order));
+  assert.deepEqual([...order].sort((a, b) => a - b), order, 'chat before open, guard, review and studio');
+  const make = src.indexOf('const motionChat = createMotionChat(');
+  assert.ok(make > src.indexOf('const motionOpen = createMotionOpen('), 'built after the one studio/review/open');
+  const wiring = src.slice(make, src.indexOf('\n});', make));
+  for (const name of ['motionStudio', 'motionReview', 'motionOpen', 'motionChatAsk', 'motionRecorderSlot', 'motionVoiceList', 'explicitModule', 'codebaseReachable', 'loadAiRecord']) {
+    assert.ok(wiring.includes(name), `${name} is wired`);
+    const decl = new RegExp(`(const|let|function|async function|import \\{[^}]*)\\s*\\b${name}\\b`).exec(src);
+    assert.ok(decl && decl.index < make, `${name} is declared before the chat is built`);
+  }
+  const ask = src.slice(src.indexOf('const motionChatAsk'), src.indexOf('\n', src.indexOf('const motionChatAsk')) + 400);
+  assert.match(ask, /strict: true/);
+  assert.match(ask, /MOTION_MODEL/);
+  assert.match(ask, /MOTION_EFFORT/);
+  assert.doesNotMatch(ask, /fallback/i);
+});

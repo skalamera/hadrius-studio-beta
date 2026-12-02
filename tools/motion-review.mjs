@@ -616,6 +616,7 @@ export function createMotionReview(deps) {
   // ---- POST /motion/:id/save : render on this Mac; a draft is then promoted to out/_motion/<name>/ ----
   function nameProblem(name) {
     if (typeof name !== 'string' || !SAVED_NAME.test(name) || name.includes('..') || DRAFT_ID.test(name)) return 'Nothing was saved: the video name cannot be used as a folder name.';
+    if (/^(chat|drafts|fonts|open)$/i.test(name)) return `Nothing was saved: ${name} is a name Studio keeps for itself. Give the video another title.`;   // /motion/<name> routes
     if (fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', name)) || fs.existsSync(path.join(REPO_ROOT, 'out', name)) || nameExists(name)) {
       return `Nothing was saved: a video named ${name} already exists on this Mac. Nothing was overwritten.`;
     }

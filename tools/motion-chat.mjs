@@ -1,0 +1,576 @@
+// Hadrius Studio Motion chat (M5): describe a video, answer Claude's questions, approve a source-grounded plan and its
+// settings, capture the real workflow in Hadrius Academy, build it with M2, then review it in M3's shared review. Also
+// a per-slide chat that changes ONE slide's visuals through M3's transaction (Undo is M3's own).
+//
+// Routes (behind KBS_STUDIO_V2=1; off, every one answers 200 { ok:true, enabled:false } and touches nothing):
+//   POST /motion/chat                     new { message, requestId } | continue { id, message, revision, requestId }
+//   GET  /motion/chat/:id[?after=<seq>]   the conversation, its plan, progress and events (no model, browser or network)
+//   POST /motion/chat/:id/approve         { revision, planVersion, settings:{language,voice,output,module}, requestId }
+//   POST /motion/chat/:id/cancel          { revision, requestId }
+//   POST /motion/:id/slides/:sceneId/chat { projectRevision, projectVersion, message, requestId }
+// The bridge dispatches these BEFORE motionOpen, motionReview and motionStudio (owns(u)).
+//
+// Safety rules this module keeps (main plan 9 and 10.1, owner decisions 2026-12-01):
+//  - Claude: every call is the injected strict runner, pinned to claude-opus-5-5 at high effort, no fallback; an answer
+//    whose actual model (onMeta, from the CLI's modelUsage) is anything else is refused and recorded as evidence.
+//  - Capture: only after an explicit approval that binds plan + settings + model evidence; only Hadrius Academy
+//    (company 1150 on https://app.hadrius.com, fixed here, never from a request); model-proposed routes are relative
+//    app paths only. Missing source/auth/balance/model/tenant fence is an operational hold, never a reason to draw.
+//  - Build: M2's own draft builder through motionStudio.startDraft (same queue, checks and ledger as POST /motion/drafts)
+//    with narrate:false and the approved per-step narration; ElevenLabs in the picked voice only.
+//  - Files: this module writes only out/_motion/_chats/** and a ready draft's private chat.json. It never writes a
+//    project's spec/script/review/costs or assets; slide changes go through review.mutate with the snapshot's tokens.
+//  - Drawn screens: a safe, individually identified blocked screen is recognized (policy captureFallback), but drawing
+//    is not available yet, so the chat stops with DRAW_UNAVAILABLE. Nothing is drawn and nothing is built.
+//  - Restart: an active job is never resumed. It is marked interrupted (or reconciled from a server receipt).
+//  - Save is not Publish: nothing here saves, renders, publishes or uploads.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { extractJson } from './coverage-scan.mjs';
+import { planPrompt, slidePrompt } from './motion-chat-prompts.mjs';
+import {
+  MOTION_MODEL, MOTION_EFFORT, ACADEMY, DRAW_UNAVAILABLE, PolicyError, modelEvidence, modelRefusal, checkMessage, validatePlan, validateQuestions,
+  planVersionOf, approvalVersionOf, validateSettings, attachNarration, applyOneSlide, slideAnswer, captureFallback, holdSentence,
+} from './motion-chat-policy.mjs';
+import { createChatStore, newChatId, fingerprint, pushEvent, writeAtomic, StoreError, CHAT_ID, UUID, ACTIVE, TERMINAL, MAX_MESSAGES } from './motion-chat-state.mjs';
+
+const BODY_LIMIT = 64 * 1024;
+const DRAFT_ID = /^d[0-9a-f]{12}$/;
+const SCENE_ID = /^s\d+$/;
+export const INTERRUPTED = 'Studio stopped before this video was ready. Nothing was published. Review the plan before trying again.';
+export const SLIDE_INTERRUPTED = 'Studio stopped before this change was applied. The slide was not changed.';
+export const SLIDE_CONFLICT = 'This slide was not changed: the video was edited while Claude was answering. Nothing was applied; reload it and ask again.';
+export const SLIDE_NO_RECAPTURE = 'This slide was not changed: capturing or drawing one slide again is not available from the slide chat yet.';
+
+const send = (res, status, body) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); };
+const fail = (status, code, error, extra = {}) => ({ status, body: { ok: false, code, error, ...extra } });
+const readBody = (req) => new Promise((resolve, reject) => {
+  let data = '', over = false;
+  req.on('data', (c) => { if (over) return; data += c; if (data.length > BODY_LIMIT) { over = true; reject(Object.assign(new Error('too large'), { tooLarge: true })); req.resume(); } });
+  req.on('end', () => { if (over) return; try { resolve(data ? JSON.parse(data) : {}); } catch { reject(new Error('invalid JSON')); } });
+  req.on('error', reject);
+});
+const exactKeys = (body, allowed) => Object.keys(body).filter((k) => !allowed.includes(k));
+
+export function createMotionChat(deps) {
+  const { REPO_ROOT, studio, review } = deps;
+  if (!REPO_ROOT || !studio || !review) throw new Error('createMotionChat needs REPO_ROOT, the bridge motion studio and the review');
+  const enabled = deps.enabled || (() => true);
+  const now = deps.now || (() => new Date().toISOString());
+  const uuid = deps.uuid || (() => crypto.randomUUID());
+  const bootId = deps.bootId || crypto.randomUUID();
+  const ask = deps.ask;                                     // (prompt, { signal, onMeta, tools, purpose }) -> text  (strict runner)
+  const sourceReachable = deps.sourceReachable || (async () => false);
+  const record = deps.record;                               // runAiRecord(item, options)
+  const recorderSlot = deps.recorderSlot || (async () => ({ profileDir: undefined, release: () => {} }));
+  const voices = deps.voices || (async () => []);
+  const pickModule = deps.pickModule || (() => null);
+  const preflight = deps.preflight || (async () => null);   // (settings) -> null | sentence (ElevenLabs key/balance ...)
+  const projectHeld = deps.projectHeld || (() => null);     // M4's held(id): whole-video voicing or recovery
+  const imageSize = deps.imageSize || (() => null);
+  const store = deps.store || createChatStore({ root: REPO_ROOT, now });
+  const jobs = new Map();                                    // chatId -> { opId, abort }
+  const abs = (p) => (path.isAbsolute(p) ? p : path.resolve(REPO_ROOT, p));
+  let recovered = false;
+
+  // ---------- durable transitions ----------
+  // A worker's change lands only while its operation is still the chat's current one and still active.
+  const live = (c, opId) => c.operation.id === opId && ACTIVE.has(c.state);
+  function step(id, opId, fn) {
+    try { return store.update(id, (c) => (live(c, opId) && !c.operation.cancelRequested ? (fn(c), c) : null)); } catch { return null; }
+  }
+  // The terminal transition of a worker. A cancel that was asked for wins unless `truth` says something already happened.
+  function finish(id, opId, fn, { truth = false } = {}) {
+    try {
+      return store.update(id, (c) => {
+        if (!live(c, opId)) return null;
+        if (c.operation.cancelRequested && !truth) {
+          c.state = 'cancelled'; c.error = null;
+          pushEvent(c, now(), { kind: 'state', message: 'Cancelled.', status: 'cancelled' });
+          fn.onCancel?.(c);
+          return c;
+        }
+        fn(c);
+        return c;
+      });
+    } catch { return null; }
+  }
+  const failWith = (sentence, code = 'failed') => Object.assign((c) => {
+    c.state = 'failed'; c.error = { code, message: sentence };
+    pushEvent(c, now(), { kind: 'state', message: sentence, status: 'failed' });
+  });
+  const phase = (c, p) => { c.progress = { ...c.progress, phase: p }; pushEvent(c, now(), { kind: 'phase', message: p }); };
+
+  // ---------- restart: never resume, never guess ----------
+  function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
+  function recover() {
+    if (recovered) return;
+    recovered = true;
+    for (const chat of store.list()) {
+      if (!ACTIVE.has(chat.state) || chat.operation?.owner === bootId) continue;
+      try {
+        store.update(chat.id, (c) => {
+          if (!ACTIVE.has(c.state) || c.operation.owner === bootId) return null;
+          const at = now();
+          if (c.state === 'cancelling') { c.state = 'cancelled'; pushEvent(c, at, { kind: 'state', message: 'Cancelled.', status: 'cancelled' }); return c; }
+          if (c.kind === 'slide') {
+            // The M3 transaction receipt says whether the change was committed before the stop; it is never applied again.
+            const op = c.apply?.operationId;
+            const meta = op && c.projectId ? readJson(path.join(studio.dirOf(c.projectId), 'review.json')) : null;
+            const r = meta?.operations?.[String(op).toLowerCase()];
+            if (r?.status === 'done') {
+              c.state = 'applied';
+              c.result = { projectRevision: null, projectVersion: null, sceneId: c.sceneId, kind: 'patch', undoAvailable: true, reconciled: true };
+              pushEvent(c, at, { kind: 'state', message: 'The change was applied before Studio stopped. Reload the video to see it.', status: 'applied' });
+            } else {
+              c.state = 'interrupted'; c.error = { code: 'interrupted', message: SLIDE_INTERRUPTED };
+              pushEvent(c, at, { kind: 'state', message: SLIDE_INTERRUPTED, status: 'interrupted' });
+            }
+            return c;
+          }
+          // A build that finished before the stop is ready only when M2's own build receipt for this operation names the
+          // draft and that draft's spec exists; a folder alone proves nothing.
+          if (c.state === 'building' && c.build?.operationId && UUID.test(c.build.operationId)) {
+            const receipt = readJson(path.join(REPO_ROOT, 'out', '_motion', '_operations', `${c.build.operationId.toLowerCase()}.json`));
+            const draftId = receipt?.operationId === c.build.operationId.toLowerCase() && DRAFT_ID.test(String(receipt?.id)) ? receipt.id : null;
+            let ok = false;
+            try { ok = !!(draftId && studio.lookup(draftId)?.cur); } catch { ok = false; }
+            if (ok) {
+              c.state = 'ready'; c.projectId = draftId; c.result = { projectId: draftId, notices: ['Studio restarted while this video was being finished; it was found complete.'], reconciled: true };
+              pushEvent(c, at, { kind: 'state', message: 'The video is ready to review.', status: 'ready' });
+              return c;
+            }
+          }
+          c.state = 'interrupted'; c.error = { code: 'interrupted', message: INTERRUPTED };
+          pushEvent(c, at, { kind: 'state', message: INTERRUPTED, status: 'interrupted' });
+          return c;
+        });
+      } catch { /* a damaged journal stays as it is */ }
+    }
+  }
+
+  // ---------- the GET shape ----------
+  function view(c, after = null) {
+    const events = after === null ? c.events.slice(-100) : c.events.filter((e) => e.seq > after);
+    const truncated = after !== null && (events.length > 100 || (c.events.length && c.events[0].seq > after + 1));
+    return {
+      ok: true, id: c.id, kind: c.kind, revision: c.revision, state: c.state, messages: c.messages, plan: c.plan, planVersion: c.planVersion,
+      settings: c.approval?.settings || null, approval: c.approval ? { planVersion: c.approval.planVersion, approvalVersion: c.approval.approvalVersion, at: c.approval.at } : null,
+      progress: c.progress, events: events.slice(-100), eventsTruncated: !!truncated, lastSeq: c.nextSeq - 1,
+      projectId: c.projectId, sceneId: c.sceneId, projectRevision: c.baseRevision, projectVersion: c.baseVersion,
+      result: c.result, error: c.error, modelEvidence: c.modelEvidence, cancelRequested: !!c.operation.cancelRequested,
+      model: { name: MOTION_MODEL, effort: MOTION_EFFORT }, createdAt: c.createdAt, updatedAt: c.updatedAt,
+    };
+  }
+
+  function blank(id, kind, text, requestId, fp, ack) {
+    const at = now();
+    return {
+      schema: 1, id, revision: 1, state: 'thinking', kind, projectId: null, sceneId: null, baseRevision: null, baseVersion: null,
+      messages: [{ role: 'user', text, at }], plan: null, planVersion: null, approval: null,
+      progress: { phase: 'Reading the request', steps: [] }, modelEvidence: [], events: [], nextSeq: 1,
+      requests: { [requestId.toLowerCase()]: { fingerprint: fp, ack } },
+      operation: { id: uuid(), epoch: 1, owner: bootId, cancelRequested: false }, build: null, apply: null, result: null, error: null, createdAt: at, updatedAt: at,
+    };
+  }
+  function launch(id, worker) {
+    const c = store.get(id);
+    const abort = new AbortController();
+    jobs.set(id, { opId: c.operation.id, abort });
+    setImmediate(() => {
+      Promise.resolve().then(() => worker(id, c.operation.id, abort.signal)).catch((e) => finish(id, c.operation.id, failWith(holdSentence('Nothing was done', e))))
+        .finally(() => { if (jobs.get(id)?.opId === c.operation.id) jobs.delete(id); });
+    });
+  }
+
+  // ---------- describe / clarify / plan ----------
+  async function think(id, opId, signal) {
+    if (!(await sourceReachable())) {
+      return finish(id, opId, failWith('Nothing was planned: the Hadrius source code (the codebase MCP) could not be reached, so a plan would not be grounded. Try again when it is back.', 'source_unavailable'));
+    }
+    const c = store.get(id);
+    let meta = null, text;
+    try { text = await ask(planPrompt(c.messages), { signal, onMeta: (m) => { meta = m; }, tools: true, purpose: 'plan' }); }
+    catch (e) { return finish(id, opId, failWith(holdSentence('Nothing was planned', signal.aborted ? new Error('cancelled') : e), 'model_error')); }
+    const ev = modelEvidence('plan', meta, now());
+    const withEvidence = (fn) => Object.assign((x) => { x.modelEvidence = [...x.modelEvidence, ev].slice(-50); fn(x); }, { onCancel: (x) => { x.modelEvidence = [...x.modelEvidence, ev].slice(-50); } });
+    if (!ev.ok) return finish(id, opId, withEvidence(failWith(modelRefusal('Nothing was planned', ev.actual), 'model_refused')));
+    let reply;
+    try { reply = extractJson(String(text || '')); } catch { reply = null; }
+    try {
+      if (reply?.kind === 'clarify') {
+        const questions = validateQuestions(reply.questions);
+        return finish(id, opId, withEvidence((x) => {
+          x.state = 'clarifying'; x.error = null;
+          x.messages.push({ role: 'assistant', kind: 'questions', text: questions.join('\n'), questions, at: now() });
+          phase(x, 'Waiting for your answer');
+        }));
+      }
+      if (reply?.kind === 'plan') {
+        const plan = validatePlan(reply.plan, { turns: ev.turns });
+        const planVersion = planVersionOf(plan, [ev]);
+        return finish(id, opId, withEvidence((x) => {
+          x.state = 'awaiting_approval'; x.error = null; x.plan = plan; x.planVersion = planVersion; x.planEvidence = ev;
+          x.messages.push({ role: 'assistant', kind: 'plan', text: 'Here is the plan. Check the steps and narration, choose the settings, then approve it to start the capture in Hadrius Academy.', at: now() });
+          x.progress = { phase: 'Waiting for your approval', steps: plan.steps.map((s) => ({ id: s.id, instruction: s.instruction, status: 'pending' })) };
+          pushEvent(x, now(), { kind: 'phase', message: 'Waiting for your approval' });
+        }));
+      }
+    } catch (e) {
+      if (!(e instanceof PolicyError)) throw e;
+      const why = e.code === 'invalid_route' ? `it named a page outside the Hadrius app (${e.message})` : e.code === 'ungrounded' ? `it could not be proven from the source code (${e.message})` : `its answer was not usable (${e.message})`;
+      return finish(id, opId, withEvidence(failWith(`Nothing was planned: ${why}. Add detail and send it again.`, e.code)));
+    }
+    return finish(id, opId, withEvidence(failWith('Nothing was planned: Claude\'s answer was not understood. Send the request again.', 'invalid_reply')));
+  }
+
+  // ---------- approved: capture in Academy, then build with M2 ----------
+  async function produce(id, opId, signal) {
+    const c0 = store.get(id);
+    const plan = c0.plan, settings = c0.approval.settings;
+    const capture = { purpose: 'capture', requested: MOTION_MODEL, effort: MOTION_EFFORT, actual: null, models: [], calls: 0, at: now(), ok: true };
+    const evFn = (x) => { x.modelEvidence = [...x.modelEvidence.filter((e) => !(e.purpose === 'capture' && e.operationId === opId)), { ...capture, operationId: opId }].slice(-50); };
+    const failCapture = (sentence, code) => Object.assign((x) => { evFn(x); failWith(sentence, code)(x); }, { onCancel: evFn });
+    let slot = null, blocked = null, wrongModel = null;
+    const ctl = new AbortController();
+    const relay = () => ctl.abort();
+    signal.addEventListener('abort', relay, { once: true });
+    try {
+      step(id, opId, (x) => phase(x, 'Waiting for a recording browser'));
+      try { slot = await recorderSlot({ signal }); } catch (e) { return finish(id, opId, failCapture(holdSentence('Nothing was captured', signal.aborted ? new Error('cancelled') : e), 'hold')); }
+      if (signal.aborted) return finish(id, opId, failCapture('Nothing was captured: it was cancelled.', 'cancelled'));
+      step(id, opId, (x) => phase(x, 'Capturing in Hadrius Academy'));
+      const guidance = {
+        exists: true, planStepIds: true, summary: plan.summary, prerequisites: plan.prerequisites, completion: plan.completion, notes: '',
+        steps: plan.steps.map(({ id: sid, instruction, label, action, route }) => ({ id: sid, instruction, label, action, route })),
+      };
+      const onMeta = (m) => {
+        capture.calls += 1;
+        const a = typeof m?.model === 'string' ? m.model : null;
+        if (!capture.models.includes(a)) capture.models.push(a);
+        capture.actual = a;
+        if (a !== MOTION_MODEL) { capture.ok = false; wrongModel = a ?? 'unknown'; ctl.abort(); }
+      };
+      const onCapture = (e) => step(id, opId, (x) => {
+        const sid = typeof e?.planStepId === 'string' ? e.planStepId : null;
+        x.progress.steps = (x.progress.steps || []).map((s) => (s.id === sid ? { ...s, status: 'captured' } : s));
+        pushEvent(x, now(), { kind: 'capture', stepId: sid, message: sid ? `Captured a screen for ${sid}.` : 'Captured a screen.', status: 'captured' });
+      });
+      let result;
+      try {
+        result = await record({ title: plan.title, description: plan.summary, start_route: plan.start_route }, {
+          signal: ctl.signal, profileDir: slot?.profileDir, stagingBase: ACADEMY.stagingBase, companyId: ACADEMY.companyId, plan: guidance, endFrame: true, lockPlan: true,
+          modelOptions: { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, onMeta }, onCapture, onBlocked: (r) => { blocked = r; }, onLog: () => {},
+        });
+      } catch (e) {
+        if (wrongModel) return finish(id, opId, failCapture(`${modelRefusal('The capture was stopped', wrongModel)} Nothing was built.`, 'model_refused'));
+        if (signal.aborted) return finish(id, opId, failCapture('Nothing was built: the capture was cancelled. Anything already done in Hadrius Academy stays there; nothing was published.', 'cancelled'));
+        if (blocked?.kind === 'blocked_screen' && !blocked.safetyHold) {
+          const p = plan.steps.find((s) => s.id === blocked.planStepId);
+          let drawable = false;
+          try { captureFallback({ ...blocked, evidence: p ? [p.evidence] : [] }); drawable = true; } catch { drawable = false; }
+          const mark = (x) => {
+            if (p) x.progress.steps = (x.progress.steps || []).map((s) => (s.id === p.id ? { ...s, status: 'blocked' } : s));
+            pushEvent(x, now(), { kind: 'blocked', stepId: p?.id || null, message: `The capture could not reach this screen (${String(blocked.reason).slice(0, 200)}).`, status: 'blocked' });
+          };
+          if (drawable) return finish(id, opId, Object.assign((x) => { mark(x); failCapture(DRAW_UNAVAILABLE, 'draw_unavailable')(x); }, { onCancel: evFn }));
+          return finish(id, opId, Object.assign((x) => { mark(x); failCapture(`Nothing was built: the capture stopped before the workflow finished (${String(blocked.reason).slice(0, 200)}). Nothing was drawn and nothing was published.`, 'capture_failed')(x); }, { onCancel: evFn }));
+        }
+        return finish(id, opId, failCapture(holdSentence('Nothing was built: the capture did not finish', e), blocked?.kind || 'capture_failed'));
+      }
+      if (wrongModel) return finish(id, opId, failCapture(`${modelRefusal('The capture was stopped', wrongModel)} Nothing was built.`, 'model_refused'));
+      const script = result?.script;
+      if (!script || !Array.isArray(script.steps) || typeof script.recording?.id !== 'string') return finish(id, opId, failCapture('Nothing was built: the capture returned no recording.', 'capture_failed'));
+      let narrated;
+      try { narrated = attachNarration(script, plan); }
+      catch (e) { if (e instanceof PolicyError) return finish(id, opId, failCapture(e.message, e.code)); throw e; }
+      // ---- build (M2) ----
+      const buildOp = uuid();
+      const moved = step(id, opId, (x) => {
+        evFn(x);
+        x.state = 'building'; x.build = { operationId: buildOp, recordingId: script.recording.id, at: now() };
+        x.progress.steps = (x.progress.steps || []).map((s) => (s.status === 'pending' ? { ...s, status: 'done' } : s.status === 'captured' ? { ...s, status: 'done' } : s));
+        phase(x, 'Building the video');
+      });
+      if (!moved) return finish(id, opId, failCapture('Nothing was built: it was cancelled after the capture. The recording is kept on this Mac.', 'cancelled'));
+      const started = await studio.startDraft({ script: narrated, voice: settings.voice, language: settings.language, output: settings.output, module: settings.module, narrate: false, operationId: buildOp }, {
+        signal,
+        onProgress: (p) => step(id, opId, (x) => {
+          const b = {};
+          for (const k of ['phase', 'slides', 'lines', 'characters', 'creditsLeft', 'spent', 'unresolvedCharges']) if (k in p) b[k] = p[k];
+          x.progress.build = { ...(x.progress.build || {}), ...b };
+          if (b.phase) pushEvent(x, now(), { kind: 'build', message: String(b.phase) });
+        }),
+      });
+      if (started.code !== 200 || !started.body?.ok) return finish(id, opId, failWith(String(started.body?.error || 'No draft was made.'), 'build_refused'));
+      const projectId = started.body.id;
+      step(id, opId, (x) => { x.projectId = projectId; x.build.projectId = projectId; });
+      const done = await started.done;
+      if (done.status === 'ready') {
+        // The project's private chat.json (9.1): a snapshot of what was approved, written before the chat says ready.
+        let snapshotOk = true;
+        try {
+          const c = store.get(id);
+          writeAtomic(path.join(studio.dirOf(projectId), 'chat.json'), { schema: 1, chatId: id, messages: c.messages, plan: c.plan, planVersion: c.planVersion, approval: c.approval, modelEvidence: c.modelEvidence, build: c.build, at: now() });
+        } catch { snapshotOk = false; }
+        const notices = [...(done.notices || []), ...(snapshotOk ? [] : ['The conversation could not be stored with the draft; the draft itself is complete.'])];
+        return finish(id, opId, Object.assign((x) => {
+          x.state = 'ready'; x.projectId = projectId; x.error = null;
+          x.result = { projectId, spent: done.spent ?? null, notices };
+          pushEvent(x, now(), { kind: 'state', message: 'The video is ready to review.', status: 'ready' });
+        }, { onCancel: (x) => { x.projectId = projectId; x.result = { projectId, spent: done.spent ?? null, notices: [...notices, 'The video was already built when the cancel arrived, so it is kept as a draft. Dismiss it in the review if you do not want it.'] }; } }));
+      }
+      if (done.status === 'cancelled') return finish(id, opId, Object.assign((x) => { x.projectId = null; x.state = 'cancelled'; x.error = null; pushEvent(x, now(), { kind: 'state', message: 'Cancelled. No draft was made.', status: 'cancelled' }); }, { onCancel: (x) => { x.projectId = null; } }), { truth: true });
+      const spentNote = done.spent ? ` ${done.spent} ElevenLabs characters were used.` : '';
+      return finish(id, opId, Object.assign((x) => { x.projectId = null; failWith(`${String(done.error || 'No draft was made.')}${done.unresolvedCharges ? ' A narration charge is unresolved.' : ''}${spentNote && !String(done.error || '').includes('characters') ? spentNote : ''}`, 'build_failed')(x); }, { onCancel: (x) => { x.projectId = null; } }));
+    } finally {
+      signal.removeEventListener('abort', relay);
+      try { slot?.release?.(); } catch { /* the slot goes back either way */ }
+    }
+  }
+
+  // ---------- one slide ----------
+  async function slideJob(id, opId, signal) {
+    const c = store.get(id), pid = c.projectId, sceneId = c.sceneId;
+    let snap;
+    try { snap = review.snapshot(pid); } catch (e) { return finish(id, opId, failWith(holdSentence('This slide was not changed', e), 'not_found')); }
+    if (snap.revision !== c.baseRevision || snap.version !== c.baseVersion) return finish(id, opId, Object.assign((x) => { x.state = 'refused'; x.error = { code: 'conflict', message: SLIDE_CONFLICT }; x.result = { kind: 'conflict', conflict: true }; pushEvent(x, now(), { kind: 'state', message: SLIDE_CONFLICT, status: 'refused' }); }));
+    const scene = snap.spec.scenes.find((s) => s.id === sceneId && s.type === 'step');
+    if (!scene) return finish(id, opId, failWith('This slide was not changed: it is no longer in this video.', 'scene_missing'));
+    const frame = typeof scene.image === 'string' ? imageSize(abs(scene.image)) : null;
+    if (!frame) return finish(id, opId, failWith('This slide was not changed: its screenshot could not be measured.', 'unmeasured'));
+    let meta = null, text;
+    try { text = await ask(slidePrompt({ scene, frame, message: c.messages[0].text }), { signal, onMeta: (m) => { meta = m; }, tools: false, purpose: 'slide' }); }
+    catch (e) { return finish(id, opId, failWith(holdSentence('This slide was not changed', signal.aborted ? new Error('cancelled') : e), 'model_error')); }
+    const ev = modelEvidence('slide', meta, now());
+    const addEv = (x) => { x.modelEvidence = [...x.modelEvidence, ev].slice(-50); };
+    const refuse = (message, code, extra = {}) => Object.assign((x) => { addEv(x); x.state = 'refused'; x.error = { code, message }; x.result = { kind: code, ...extra }; pushEvent(x, now(), { kind: 'state', message, status: 'refused' }); }, { onCancel: addEv });
+    if (!ev.ok) return finish(id, opId, refuse(modelRefusal('This slide was not changed', ev.actual), 'model_refused'));
+    let answer;
+    try { answer = slideAnswer(extractJson(String(text || ''))); } catch (e) { return finish(id, opId, refuse(e instanceof PolicyError ? e.message : 'This slide was not changed: the answer was not understood.', 'invalid_reply')); }
+    if (answer.kind === 'recapture' || answer.kind === 'redraw') return finish(id, opId, refuse(SLIDE_NO_RECAPTURE, answer.kind));
+    if (answer.kind === 'refuse') return finish(id, opId, refuse(`This slide was not changed: ${answer.message}`, 'refuse'));
+    try { applyOneSlide(snap.spec, sceneId, answer.patch, frame); }
+    catch (e) { if (e instanceof PolicyError) return finish(id, opId, refuse(e.message, e.code)); throw e; }
+    const held = projectHeld(pid);
+    if (held) return finish(id, opId, refuse(`This slide was not changed: this video is busy (${held}). Nothing was applied; ask again when that finishes.`, 'project_busy'));
+    const applyOp = uuid();
+    const moved = step(id, opId, (x) => { addEv(x); x.state = 'applying'; x.apply = { operationId: applyOp, at: now() }; phase(x, 'Applying the change'); });
+    if (!moved) return finish(id, opId, refuse('This slide was not changed: it was cancelled.', 'cancelled'));
+    let out;
+    try {
+      out = await review.mutate(pid, { revision: c.baseRevision, version: c.baseVersion, operationId: applyOp, kind: 'slide-chat', signal },
+        ({ spec }) => ({ spec: applyOneSlide(spec, sceneId, answer.patch, frame) }));   // the same proof again, on what is committed
+    } catch (e) {
+      if (e?.code === 'conflict') return finish(id, opId, refuse(SLIDE_CONFLICT, 'conflict', { conflict: true }));
+      if (e?.code === 'project_busy') return finish(id, opId, refuse('This slide was not changed: this video is busy. Nothing was applied; ask again when that finishes.', 'project_busy'));
+      if (e?.code === 'cancelled') return finish(id, opId, refuse('This slide was not changed: it was cancelled.', 'cancelled'));
+      if (e instanceof PolicyError) return finish(id, opId, refuse(e.message, e.code));
+      return finish(id, opId, failWith(holdSentence('This slide was not changed', e), 'apply_failed'));
+    }
+    const after = out.spec.scenes.find((s) => s.id === sceneId) || {};
+    const warnings = Number.isFinite(after.audioDur) && after.audioDur > 0 && after.dur < after.audioDur + (after.voiceDelay || 0)
+      ? ['The new length is shorter than this slide\'s narration, so the narration may be cut off.'] : [];
+    // Applied is a fact: a cancel that arrives after the commit does not undo it (Undo does).
+    return finish(id, opId, (x) => {
+      x.state = 'applied'; x.error = null;
+      x.result = { projectRevision: out.revision, projectVersion: out.version, sceneId, kind: 'patch', undoAvailable: !!out.history?.canUndo, changed: Object.keys(answer.patch), warnings,
+        ...(x.operation.cancelRequested ? { notices: ['The change was applied before the cancel arrived. Use Undo to step back.'] } : {}) };
+      pushEvent(x, now(), { kind: 'state', message: 'The slide was changed.', status: 'applied' });
+    }, { truth: true });
+  }
+
+  // ---------- routes ----------
+  const deduped = (prior, fp) => (prior ? (prior.fingerprint === fp ? { status: 202, body: { ...prior.ack, replayed: true } } : fail(409, 'request_mismatch', 'Nothing was done: that request id was already used for a different request.')) : null);
+  const okRequestId = (v) => typeof v === 'string' && UUID.test(v);
+
+  async function postChat(body) {
+    if (typeof body.id === 'string' || body.revision !== undefined) return continueChat(body);
+    const extra = exactKeys(body, ['message', 'requestId']);
+    if (extra.length) return fail(400, 'bad_request', `Nothing was sent: the request has fields Studio does not use (${extra.join(', ')}).`);
+    if (!okRequestId(body.requestId)) return fail(400, 'bad_request', 'Nothing was sent: the request has no valid request id.');
+    const text = checkMessage(body.message);
+    const fp = fingerprint({ route: 'new', message: text });
+    const prior = store.readRequest(body.requestId);
+    if (prior) return deduped(prior, fp);
+    let id = newChatId();
+    while (store.get(id)) id = newChatId();
+    const ack = { ok: true, id, revision: 1, state: 'thinking' };
+    store.create(blank(id, 'create', text, body.requestId, fp, ack));
+    store.writeRequest(body.requestId, { fingerprint: fp, ack, chatId: id, at: now() });
+    launch(id, think);
+    return { status: 202, body: ack };
+  }
+
+  function continueChat(body) {
+    const extra = exactKeys(body, ['id', 'message', 'revision', 'requestId']);
+    if (extra.length) return fail(400, 'bad_request', `Nothing was sent: the request has fields Studio does not use (${extra.join(', ')}).`);
+    if (!okRequestId(body.requestId) || !Number.isSafeInteger(body.revision) || typeof body.id !== 'string' || !CHAT_ID.test(body.id)) return fail(400, 'bad_request', 'Nothing was sent: the request does not say which conversation and version it continues.');
+    const text = checkMessage(body.message);
+    const fp = fingerprint({ route: 'continue', id: body.id, message: text, revision: body.revision });
+    const cur = store.get(body.id);
+    if (!cur || cur.kind !== 'create') return fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+    const prior = deduped(cur.requests[body.requestId.toLowerCase()], fp);
+    if (prior) return prior;
+    if (!['clarifying', 'awaiting_approval', 'failed', 'interrupted'].includes(cur.state)) return fail(409, 'busy', `Nothing was sent: this conversation is ${cur.state === 'ready' ? 'finished; start a new one for another video' : cur.state === 'cancelled' ? 'cancelled; start a new one' : 'still working'}.`);
+    if (cur.revision !== body.revision) return fail(409, 'stale', 'Nothing was sent: this conversation changed. Reload it and send your message again.', { revision: cur.revision });
+    if (cur.messages.length >= MAX_MESSAGES) return fail(409, 'too_long', 'Nothing was sent: this conversation is too long. Start a new conversation for this video.');
+    let ack;
+    const next = store.update(body.id, (c) => {
+      if (c.revision !== body.revision) throw new StoreError(409, 'stale', 'Nothing was sent: this conversation changed. Reload it and send your message again.');
+      c.messages.push({ role: 'user', text, at: now() });
+      Object.assign(c, { state: 'thinking', plan: null, planVersion: null, planEvidence: null, approval: null, error: null, result: null, projectId: null, build: null });
+      c.operation = { id: uuid(), epoch: c.operation.epoch + 1, owner: bootId, cancelRequested: false };
+      c.progress = { phase: 'Reading your answer', steps: [] };
+      pushEvent(c, now(), { kind: 'phase', message: 'Reading your answer' });
+      ack = { ok: true, id: c.id, revision: c.revision + 1, state: 'thinking' };
+      c.requests[body.requestId.toLowerCase()] = { fingerprint: fp, ack };
+      return c;
+    });
+    launch(next.id, think);
+    return { status: 202, body: ack };
+  }
+
+  async function approve(id, body) {
+    const extra = exactKeys(body, ['revision', 'planVersion', 'settings', 'requestId']);
+    if (extra.length) return fail(400, 'bad_request', `Nothing was approved: the request has fields Studio does not use (${extra.join(', ')}).`);
+    if (!okRequestId(body.requestId) || !Number.isSafeInteger(body.revision) || typeof body.planVersion !== 'string') return fail(400, 'bad_request', 'Nothing was approved: the request does not say which plan it approves.');
+    const fp = fingerprint({ route: 'approve', revision: body.revision, planVersion: body.planVersion, settings: body.settings ?? null });
+    const cur = store.get(id);
+    if (!cur || cur.kind !== 'create') return fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+    const prior = deduped(cur.requests[body.requestId.toLowerCase()], fp);
+    if (prior) return prior;
+    if (cur.state !== 'awaiting_approval' || !cur.plan) return fail(409, 'not_awaiting', 'Nothing was approved: there is no plan waiting for approval.');
+    if (cur.revision !== body.revision || cur.planVersion !== body.planVersion) return fail(409, 'stale', 'Nothing was approved: the plan changed. Review the plan again before approving it.', { revision: cur.revision });
+    if (!cur.planEvidence?.ok || cur.planEvidence.actual !== MOTION_MODEL) return fail(409, 'model_refused', `Nothing was approved: the plan was not written by ${MOTION_MODEL}.`);
+    let settings;
+    try { settings = validateSettings(body.settings, { voices: await voices(), pickModule }); } catch (e) { if (e instanceof PolicyError) return fail(400, 'bad_request', e.message); throw e; }
+    const held = await preflight(settings);
+    if (held) return fail(409, 'hold', String(held));
+    let ack;
+    const next = store.update(id, (c) => {
+      if (c.revision !== body.revision || c.state !== 'awaiting_approval' || c.planVersion !== body.planVersion) throw new StoreError(409, 'stale', 'Nothing was approved: the plan changed. Review the plan again before approving it.');
+      const operationId = uuid();
+      const approvalVersion = approvalVersionOf(c.planVersion, settings);
+      c.approval = { planVersion: c.planVersion, approvalVersion, settings, at: now(), operationId, model: { name: MOTION_MODEL, effort: MOTION_EFFORT, evidence: c.planEvidence } };
+      c.state = 'capturing'; c.projectId = null; c.error = null; c.result = null;
+      c.operation = { id: operationId, epoch: c.operation.epoch + 1, owner: bootId, cancelRequested: false };
+      c.messages.push({ role: 'user', kind: 'approval', text: 'Approved the plan and settings.', at: now() });
+      c.progress = { phase: 'Starting the capture in Hadrius Academy', steps: c.plan.steps.map((s) => ({ id: s.id, instruction: s.instruction, status: 'pending' })) };
+      pushEvent(c, now(), { kind: 'phase', message: 'Approved. Starting the capture in Hadrius Academy.' });
+      ack = { ok: true, id, revision: c.revision + 1, state: 'capturing', approvalVersion, projectId: null };
+      c.requests[body.requestId.toLowerCase()] = { fingerprint: fp, ack };
+      return c;
+    });
+    launch(next.id, produce);
+    return { status: 202, body: ack };
+  }
+
+  function cancel(id, body) {
+    const extra = exactKeys(body, ['revision', 'requestId']);
+    if (extra.length) return fail(400, 'bad_request', `Nothing was cancelled: the request has fields Studio does not use (${extra.join(', ')}).`);
+    if (!okRequestId(body.requestId) || !Number.isSafeInteger(body.revision)) return fail(400, 'bad_request', 'Nothing was cancelled: the request does not say which version it cancels.');
+    const cur = store.get(id);
+    if (!cur) return fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+    const fp = fingerprint({ route: 'cancel', revision: body.revision });
+    const prior = deduped(cur.requests[body.requestId.toLowerCase()], fp);
+    if (prior) return { status: 200, body: prior.body };
+    const answer = (c) => ({ status: 200, body: { ok: true, id: c.id, revision: c.revision, state: c.state, projectId: c.projectId } });
+    if (TERMINAL.has(cur.state) || cur.state === 'cancelling') return answer(cur);   // idempotent; a ready project is kept
+    if (cur.revision !== body.revision) return fail(409, 'stale', 'Nothing was cancelled: this conversation changed. Reload it first.', { revision: cur.revision });
+    const job = jobs.get(id);
+    const next = store.update(id, (c) => {
+      if (c.revision !== body.revision) throw new StoreError(409, 'stale', 'Nothing was cancelled: this conversation changed. Reload it first.');
+      const working = ACTIVE.has(c.state) && job && job.opId === c.operation.id;
+      c.operation = { ...c.operation, cancelRequested: true };
+      c.state = working ? 'cancelling' : 'cancelled';
+      pushEvent(c, now(), { kind: 'state', message: working ? 'Stopping…' : 'Cancelled.', status: c.state });
+      c.requests[body.requestId.toLowerCase()] = { fingerprint: fp, ack: { ok: true, id: c.id, revision: c.revision + 1, state: c.state, projectId: c.projectId } };
+      return c;
+    });
+    if (next.state === 'cancelling') job.abort.abort();
+    return answer(next);
+  }
+  async function slideChat(projectId, sceneId, body) {
+    const extra = exactKeys(body, ['projectRevision', 'projectVersion', 'message', 'requestId']);
+    if (extra.length) return fail(400, 'bad_request', `Nothing was sent: the request has fields Studio does not use (${extra.join(', ')}).`);
+    if (!okRequestId(body.requestId) || !Number.isSafeInteger(body.projectRevision) || typeof body.projectVersion !== 'string') return fail(400, 'bad_request', 'Nothing was sent: the request does not say which version of the video it changes.');
+    if (!SCENE_ID.test(sceneId)) return fail(404, 'scene_missing', 'This slide is not in this video.');
+    const text = checkMessage(body.message);
+    const fp = fingerprint({ route: 'slide', projectId, sceneId, projectRevision: body.projectRevision, projectVersion: body.projectVersion, message: text });
+    const prior = store.readRequest(body.requestId);
+    if (prior) return deduped(prior, fp);
+    let snap;
+    try { studio.dirOf(projectId); snap = review.snapshot(projectId); }
+    catch (e) { return fail(e?.status === 409 ? 409 : 404, 'not_found', 'There is no Motion video with that id on this Mac.'); }
+    if (!(Number(snap.spec?.version) >= 2)) return fail(409, 'not_review', 'This video is not edited in the review, so its slides cannot be changed here.');
+    if (snap.revision !== body.projectRevision || snap.version !== body.projectVersion) return fail(409, 'conflict', 'Nothing was sent: this video changed. Reload it before asking about a slide.', { conflict: true, projectRevision: snap.revision, projectVersion: snap.version });
+    if (!snap.spec.scenes.some((s) => s.id === sceneId && s.type === 'step')) return fail(404, 'scene_missing', 'This slide is not in this video.');
+    const held = projectHeld(projectId) || (studio.rendering(projectId) ? 'rendering' : null);
+    if (held) return fail(409, 'project_busy', `Nothing was sent: this video is busy (${held}). Try again when that finishes.`);
+    let id = newChatId();
+    while (store.get(id)) id = newChatId();
+    const ack = { ok: true, chatId: id, revision: 1, state: 'thinking', projectId, sceneId, projectRevision: snap.revision, projectVersion: snap.version };
+    const rec = blank(id, 'slide', text, body.requestId, fp, ack);
+    Object.assign(rec, { projectId, sceneId, baseRevision: snap.revision, baseVersion: snap.version, progress: { phase: 'Asking Claude about this slide', steps: [] } });
+    store.create(rec);
+    store.writeRequest(body.requestId, { fingerprint: fp, ack, chatId: id, at: now() });
+    launch(id, slideJob);
+    return { status: 202, body: ack };
+  }
+
+  // ---------- dispatch ----------
+  const rawParts = (u) => u.pathname.replace(/\/+$/, '').split('/').slice(2);
+  function owns(u) {
+    const p = rawParts(u).map((x) => { try { return decodeURIComponent(x); } catch { return '\u0000'; } });
+    return p[0] === 'chat' || (p.length === 4 && p[1] === 'slides' && p[3] === 'chat');
+  }
+  async function handle(req, res, u) {
+    try {
+      if (!enabled()) return send(res, 200, { ok: true, enabled: false });
+      let parts;
+      try { parts = rawParts(u).map((x) => decodeURIComponent(x)); } catch { return send(res, 400, { ok: false, code: 'bad_request', error: 'The address is not valid.' }); }
+      if (parts.some((p) => !p || p.includes('/') || p.includes('\u0000'))) return send(res, 400, { ok: false, code: 'bad_request', error: 'The address is not valid.' });
+      recover();
+      const m = req.method;
+      const body = async () => {
+        let b;
+        try { b = await readBody(req); } catch (e) { return { error: fail(e.tooLarge ? 413 : 400, 'bad_request', e.tooLarge ? 'Nothing was done: the request is too large.' : 'Nothing was done: the request is not valid JSON.') }; }
+        if (!b || typeof b !== 'object' || Array.isArray(b)) return { error: fail(400, 'bad_request', 'Nothing was done: the request is not a JSON object.') };
+        return { b };
+      };
+      let out;
+      if (parts[0] === 'chat') {
+        if (parts.length === 1 && m === 'POST') { const r = await body(); out = r.error || await postChat(r.b); }
+        else if (parts.length === 2 && m === 'GET') {
+          if (!CHAT_ID.test(parts[1])) out = fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+          else {
+            const c = store.get(parts[1]);
+            const after = u.searchParams.has('after') ? Number(u.searchParams.get('after')) : null;
+            if (after !== null && (!Number.isSafeInteger(after) || after < 0)) out = fail(400, 'bad_request', 'The after value must be a whole number.');
+            else out = c ? { status: 200, body: view(c, after) } : fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+          }
+        } else if (parts.length === 3 && m === 'POST' && (parts[2] === 'approve' || parts[2] === 'cancel')) {
+          if (!CHAT_ID.test(parts[1])) out = fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+          else { const r = await body(); out = r.error || (parts[2] === 'approve' ? await approve(parts[1], r.b) : cancel(parts[1], r.b)); }
+        } else out = fail(404, 'not_found', 'not found');
+      } else if (parts.length === 4 && parts[1] === 'slides' && parts[3] === 'chat') {
+        if (m !== 'POST') out = fail(404, 'not_found', 'not found');
+        else if (!/^[\w.-]+$/.test(parts[0]) || /^[._]/.test(parts[0])) out = fail(404, 'not_found', 'There is no Motion video with that id on this Mac.');
+        else { const r = await body(); out = r.error || await slideChat(parts[0], parts[2], r.b); }
+      } else return false;
+      send(res, out.status, out.body);
+      return true;
+    } catch (e) {
+      if (!res.headersSent) {
+        if (e instanceof PolicyError) send(res, 400, { ok: false, code: e.code, error: e.message });
+        else if (e instanceof StoreError) send(res, e.status, { ok: false, code: e.code, error: e.message });
+        else send(res, 500, { ok: false, code: 'error', error: holdSentence('Nothing was done', e) });
+      }
+      return true;
+    }
+  }
+
+  return { handle, owns, recover, view: (id) => { const c = store.get(id); return c ? view(c) : null; }, jobs, store };
+}

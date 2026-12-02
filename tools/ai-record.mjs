@@ -866,9 +866,39 @@ Rules:
 - Never use the company switcher (the button at the top of the sidebar that shows the company's name) and never pick another company anywhere in the app: this recording stays in the company it started in. Where the workflow names an item after another company, use the item on the page that carries this company's name.`;
   // A re-shoot's replies carry the plan step each action performs: shown in the reply shapes themselves,
   // because a field described only in prose is the one the model leaves out.
-  return guidance?.reshoot
-    ? prompt.replace(/^(- \{"action":"(?:click|type|press|upload|hover)".*?),"reason":"why"\}/gm, '$1,"step":<plan step number, or 0>,"reason":"why"}')
-    : prompt;
+  if (guidance?.reshoot) return prompt.replace(/^(- \{"action":"(?:click|type|press|upload|hover)".*?),"reason":"why"\}/gm, '$1,"step":<plan step number, or 0>,"reason":"why"}');
+  // Studio v2 chat (opt-in, guidance.planStepIds): each action names the approved plan step it performs, so the
+  // approved narration is attached to that step's slide by data, never by position. Other plans are unchanged.
+  if (guidance?.planStepIds === true) {
+    return `${prompt}\n- Add "planStep" to your JSON on every click, type, press, upload and hover: the [id] of the plan step that action performs (for example "p03"), or "" for a helper action that is not one of the plan's steps.`
+      .replace(/^(- \{"action":"(?:click|type|press|upload|hover)".*?),"reason":"why"\}/gm, '$1,"planStep":"<plan step id, or empty>","reason":"why"}');
+  }
+  return prompt;
+}
+
+/**
+ * Studio v2 chat (opt-in): the scoped model settings for one recorder call. Without `modelOptions` the call's own
+ * defaults are returned as they are (the same object), so every existing caller is unchanged. With them, only the
+ * model, effort, strict flag and an extra onMeta observer are taken; tools, turns and time budgets stay the call's own.
+ */
+export function scopedModelOptions(defaults, modelOptions = null) {
+  if (!modelOptions) return defaults;
+  const out = { ...defaults };
+  for (const k of ['model', 'effort', 'strict']) if (modelOptions[k] !== undefined) out[k] = modelOptions[k];
+  if (typeof modelOptions.onMeta === 'function') {
+    const own = defaults.onMeta;
+    out.onMeta = (m) => { try { own?.(m); } finally { modelOptions.onMeta(m); } };
+  }
+  return out;
+}
+
+/** Why a take stopped unfinished, as a type (never parsed from free text by the caller). */
+export function classifyStop(reason) {
+  const r = String(reason || '');
+  if (/third-party service|third-party sign-in/i.test(r)) return 'third_party_auth';
+  if (/session expired|sign in|sign-in/i.test(r)) return 'login_required';
+  if (/^model error|usage limit|spend limit|rate limit/i.test(r)) return 'model_error';
+  return 'blocked_screen';
 }
 
 /**
@@ -877,7 +907,7 @@ Rules:
  * route, exact labels, prerequisites/gates, and what "done" looks like. Plain text, ≤ ~12 lines.
  * `failure`: a previous attempt's give-up reason, so the second plan addresses it.
  */
-export async function planFromCodebase(item, { signal, failure = null, previous = null } = {}) {
+export async function planFromCodebase(item, { signal, failure = null, previous = null, modelOptions = null } = {}) {
   // The CLI does not fail when its MCP server is down — it runs anyway with the server marked
   // failed, and the model then answers without ever reading the source. Refuse up front rather than
   // spend 3 x 300s producing something ungrounded.
@@ -909,7 +939,7 @@ If a codebase search tool call errors (e.g. "Invalid regular expression"), that 
   const REGEX_WARNING = 'IMPORTANT — a previous attempt on this exact workflow failed because a codebase search used regex escape sequences (\\s, \\d, \\b, character classes, non-capturing groups) with the backslashes dropped, producing an invalid regex. To avoid that entirely: when searching the codebase, use ONLY plain literal words or short phrases as the search pattern — no backslashes, no regex metacharacters, no escape sequences of any kind. Plain substrings (e.g. "Select a", "due date", "button") are sufficient.';
   let out, lastErr, meta = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
-    try { out = await runClaude(buildPrompt(attempt > 1 ? REGEX_WARNING : null), { maxTurns: 25, timeout: 300000, model: planModel(), signal, onMeta: (m) => { meta = m; } }); lastErr = null; break; }
+    try { out = await runClaude(buildPrompt(attempt > 1 ? REGEX_WARNING : null), scopedModelOptions({ maxTurns: 25, timeout: 300000, model: planModel(), signal, onMeta: (m) => { meta = m; } }, modelOptions)); lastErr = null; break; }
     catch (e) { if (signal?.aborted) throw e; lastErr = e; }
   }
   if (lastErr) throw lastErr;
@@ -942,7 +972,7 @@ If a codebase search tool call errors (e.g. "Invalid regular expression"), that 
  * action that performs THIS step. Fast, no tools — same decision model as the unattended recorder.
  * Returns { action: 'click'|'type'|'press'|'none', elementId, text, key, reason }.
  */
-export async function decideSingleStep({ step, plan, snapshot, doneSteps = [] }, { signal } = {}) {
+export async function decideSingleStep({ step, plan, snapshot, doneSteps = [] }, { signal, modelOptions = null } = {}) {
   const elLines = (snapshot.elements || [])
     .map((e) => `${e.id}: <${e.tag}${e.role ? ' role=' + e.role : ''}${e.disabled ? ' disabled' : ''}${e.inDialog ? ' in-dialog' : ''}> "${e.name}"${e.value !== undefined ? (e.value ? ` value="${e.value}"` : ' (empty)') : ''}`)
     .join('\n');
@@ -968,7 +998,7 @@ Reply with ONLY one JSON object (no prose, no markdown fence):
 - {"action":"press","key":"Enter"|"Escape"|"Tab","reason":"why"}
 - {"action":"none","reason":"why this step cannot be done on the page right now (e.g. a previous step hasn't happened, the menu isn't open, the control isn't here)"}
 Rules: elementId must be a NUMBER from the list. Prefer the element whose name matches the expected label; if the label isn't present but the step is still clearly doable (a renamed button, the same control inside an open dialog), choose the best match and say so in "reason". For "type", use realistic but generic sample text (e.g. a descriptive title, "Quarterly review of …") — never real people or dates — except in a search box meant to find an existing record, where a short, likely prefix is best.`;
-  const raw = await runClaude(prompt, { maxTurns: 2, timeout: 60000, noTools: true, systemPrompt: DECISION_SYSTEM_PROMPT, model: decisionModel(), signal });
+  const raw = await runClaude(prompt, scopedModelOptions({ maxTurns: 2, timeout: 60000, noTools: true, systemPrompt: DECISION_SYSTEM_PROMPT, model: decisionModel(), signal }, modelOptions));
   const d = extractJson(raw);
   return {
     action: ['click', 'type', 'press', 'none'].includes(d.action) ? d.action : 'none',
@@ -992,7 +1022,8 @@ export function renderPlan(plan) {
       if (typeof s === 'string') {
         lines.push(`${i + 1}. ${s}`);
       } else if (s && typeof s === 'object') {
-        lines.push(`${i + 1}. ${s.instruction || s.action || s.title || ''}${s.label ? ` — "${s.label}"` : ''}${s.route ? ` → ${s.route}` : ''}`);
+        const id = plan.planStepIds === true && typeof s.id === 'string' ? `[${s.id}] ` : '';
+        lines.push(`${i + 1}. ${id}${s.instruction || s.action || s.title || ''}${s.label ? ` — "${s.label}"` : ''}${s.route ? ` → ${s.route}` : ''}`);
       }
     });
   }
@@ -1006,7 +1037,7 @@ export function renderPlan(plan) {
  * Mid-run question to the source code: the agent hits something the plan didn't predict (a label
  * that isn't there, a gate it doesn't understand) and asks before giving up.
  */
-export async function consultCodebase(item, plan, question, { signal } = {}) {
+export async function consultCodebase(item, plan, question, { signal, modelOptions = null } = {}) {
   const prompt = `A browser-automation agent is performing this workflow in the Hadrius web app (repo "hadrius_frontend", apps/hadrius-app/src/) and is stuck. Use ONLY the hadrius-codebase MCP tools (search_code, read_file, list_directory) to answer from the real UI code.
 
 Workflow: ${item.title} — ${item.description || ''}
@@ -1022,7 +1053,7 @@ Answer in at most 6 short plain-text lines with exact UI labels in double quotes
     // A real answer is search_code -> read_file -> maybe one more search -> reply, which is 4-6
     // tool turns; at maxTurns 5 / 25s the log showed 21 error_max_turns and 4 timeouts against
     // zero useful answers. Consults are capped at 2 per job, so the extra budget is bounded.
-    const out = await runClaude(prompt, { maxTurns: 10, timeout: 90000, model: planModel(), signal });
+    const out = await runClaude(prompt, scopedModelOptions({ maxTurns: 10, timeout: 90000, model: planModel(), signal }, modelOptions));
     return String(out || '').trim().slice(0, 1200);
   } catch (err) {
     return `Source lookup unavailable (${err.message}). Proceed using visible elements on the page.`;
@@ -1068,7 +1099,12 @@ function describeOutcome(before, after) {
  * first use, in which case the operator is asked to sign in once in the visible window.
  * Throws Error('cancelled') if `signal` aborts at any point — including mid-action or mid-model-call.
  */
-export async function runAiRecord(item, { onLog = () => {}, signal, profileDir = slotProfileDir(1), stagingBase = STAGING_BASE, plan = null, onPlan = null, companyId = RECORD_COMPANY_ID, rehearsal = false, endFrame = false } = {}) {
+export async function runAiRecord(item, { onLog = () => {}, signal, profileDir = slotProfileDir(1), stagingBase = STAGING_BASE, plan = null, onPlan = null, companyId = RECORD_COMPANY_ID, rehearsal = false, endFrame = false,
+  modelOptions = null, onCapture = null, onBlocked = null, lockPlan = false } = {}) {
+  // Studio v2 chat options (all opt-in; absent, the take runs exactly as before): modelOptions scopes every model call of
+  // this take (scopedModelOptions); onCapture({captureId, file, action, index, planStepId}) is told after each slide's PNG
+  // is on disk; onBlocked(report) gets a typed report just before an unfinished take throws; lockPlan keeps the approved
+  // plan (no re-planned retry). A plan with planStepIds:true makes each action name the plan step it performs.
   if (rehearsal) item = { ...item, rehearsal: true };
   let rehearsalCommit = null; // the committing control a rehearsal located instead of pressing
   // Pin the tenant explicitly. Without ?company_id the agent lands on whatever company its own
@@ -1170,6 +1206,11 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
     let steps = [], history = [], finished = false, failReason = null, lastUrl = page.url();
     let guidance = plan; // source-derived plan (pre-generated by the bridge, or built below), shown to the model every turn
     let consults = 0;
+    // Studio v2 chat only (guidance.planStepIds): the approved plan step the current action performs, from the model's
+    // own "planStep" field, accepted only when it names a step of the approved plan.
+    let currentPlanStep = null, lastPlanStep = null;
+    const planStepMode = () => !!(guidance && typeof guidance === 'object' && guidance.planStepIds === true && Array.isArray(guidance.steps));
+    const planStepOf = (d) => { const id = typeof d?.planStep === 'string' ? d.planStep : ''; return planStepMode() && guidance.steps.some((s) => s?.id === id) ? id : null; };
     // Re-shoot only: how far the take has got through the lesson's numbered steps (see reshootGate).
     let progress = reshootProgress();
     const reshooting = () => (guidance && typeof guidance === 'object' && guidance.reshoot && Array.isArray(guidance.steps) ? guidance : null);
@@ -1203,7 +1244,9 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
         step.media = { pre: filename };
       } catch (e) {
         onLog(`  (slide capture warning: ${e.message})`);
+        return;
       }
+      if (onCapture) { try { onCapture({ captureId: step.captureId, file: step.media.pre, action: step.action, index: step.index, planStepId: step.planStepId ?? null }); } catch (_) { /* an observer cannot stop a take */ } }
     };
     // The page right after the last action settled, for the closing slide (endFrame). It is taken before the
     // model is asked, because by the time it has answered "done" a success toast ("1 correction saved") is gone.
@@ -1231,6 +1274,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
         ts: Date.now(),
         capture: true,
       };
+      if (planStepMode() && currentPlanStep) step.planStepId = currentPlanStep;
       await captureSlide(step);
       steps.push(step);
       return step;
@@ -1271,6 +1315,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       ts: Date.now(),
       capture: true
     };
+    if (planStepMode() && guidance.steps[0]?.action === 'navigate' && guidance.steps[0]?.id) initialStep.planStepId = guidance.steps[0].id;
     await captureSlide(initialStep);
     steps.push(initialStep);
     for (let turn = 0; turn < maxSteps; turn++) {
@@ -1346,7 +1391,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       let decision = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const raw = await runClaude(buildTurnPrompt(item, snap, history, maxSteps - turn, guidance), { maxTurns: 2, timeout: 60000, noTools: true, systemPrompt: DECISION_SYSTEM_PROMPT, model: decisionModel(), signal });
+          const raw = await runClaude(buildTurnPrompt(item, snap, history, maxSteps - turn, guidance), scopedModelOptions({ maxTurns: 2, timeout: 60000, noTools: true, systemPrompt: DECISION_SYSTEM_PROMPT, model: decisionModel(), signal }, modelOptions));
           decision = extractJson(raw);
           if (decision?.action) break;
         } catch (e) {
@@ -1376,6 +1421,8 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
         continue;
       }
       throwIfCancelled();
+      currentPlanStep = planStepOf(decision);
+      if (currentPlanStep) lastPlanStep = currentPlanStep;
       const elementId = decision.elementId == null ? null : Number(decision.elementId);
       const label = `${decision.action}${elementId != null ? ' #' + elementId : ''}${decision.text ? ` "${String(decision.text).slice(0, 40)}"` : ''}`;
       onLog(`turn ${turn + 1}: ${label}${reshooting() && decision.step != null ? ` [step ${decision.step}]` : ''} — ${decision.reason || ''}`);
@@ -1417,7 +1464,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
         consults++;
         onLog(`  asking the source code: ${q.slice(0, 140)}`);
         try {
-          const answer = await consultCodebase(item, guidance, q, { signal });
+          const answer = await consultCodebase(item, guidance, q, { signal, modelOptions });
           guidance = guidance && typeof guidance === 'object' ? guidance : { summary: String(guidance || ''), steps: [], prerequisites: [] };
           guidance.consults = [...(guidance.consults || []), { question: q, answer }];
           onPlan?.(guidance);
@@ -1739,7 +1786,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
     } else {
       try {
         onLog("No prepared plan yet — reading the app's source code for the exact UI path…");
-        guidance = await planFromCodebase(item, { signal });
+        guidance = await planFromCodebase(item, { signal, modelOptions });
         onPlan?.(guidance);
         onLog(`Plan from source:\n${renderPlan(guidance)}`);
       } catch (e) {
@@ -1753,16 +1800,23 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       await runAttempt();
       // A re-shoot that gave up is not retried here: the retry below re-plans the workflow from the source
       // code, and a re-planned take is another lesson, not the saved one again.
-      if (finished || attempt === 2 || !failReason || /^model error/.test(failReason) || plan?.reshoot) break;
+      if (finished || attempt === 2 || !failReason || /^model error/.test(failReason) || plan?.reshoot || lockPlan) break;
       // The model gave up with a reason: ask the source code again WITH that reason, then retry once.
       onLog(`Attempt ${attempt} gave up: ${failReason.slice(0, 160)}\nRe-checking the source with that in mind and retrying once…`);
-      try { guidance = await planFromCodebase(item, { signal, failure: failReason, previous: guidance }); onPlan?.(guidance); onLog(`Revised plan:\n${renderPlan(guidance)}`); }
+      try { guidance = await planFromCodebase(item, { signal, failure: failReason, previous: guidance, modelOptions }); onPlan?.(guidance); onLog(`Revised plan:\n${renderPlan(guidance)}`); }
       catch (e) { if (signal?.aborted) throw new Error('cancelled'); break; }
       await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await ensureSignedIn(false);
     }
 
     throwIfCancelled();
+    if (!finished && onBlocked) {
+      const reason = failReason || `stopped after ${maxSteps} steps without finishing`;
+      try {
+        onBlocked({ kind: classifyStop(reason), attempted: true, planStepId: lastPlanStep, reason: String(reason).slice(0, 300), safetyHold: classifyStop(reason) !== 'blocked_screen',
+          neighbors: steps.filter((s) => s.captureId).map((s) => s.captureId), lastSafeRoute: pathOf(lastUrl) });
+      } catch (_) { /* an observer cannot change why the take stopped */ }
+    }
     if (!finished) throw new Error(failReason || `stopped after ${maxSteps} steps without finishing`);
     if (rehearsal) {
       onLog(`Rehearsal passed — ${steps.filter((x) => x.action !== 'navigate').length} action(s) performed${rehearsalCommit ? `, final control "${rehearsalCommit}" located` : ''}.`);

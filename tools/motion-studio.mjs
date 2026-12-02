@@ -315,8 +315,11 @@ export function createMotionStudio(deps) {
     return !!b;
   }
 
-  async function startBuild(body, res) {
-    const no = (code, error) => send(res, code, { ok: false, error });
+  // The build entry shared by POST /motion/drafts and M5's approved chat (startDraft): resolves { code, body } as the
+  // route answers it, plus `done` (resolves { status, error, notices, spent } when the worker stops) when a build started.
+  // extra (M5 only, server-side): onProgress(p) also observes this build; signal cancels it like POST /motion/:id/cancel.
+  async function beginBuild(body, extra = {}) {
+    const no = (code, error) => ({ code, body: { ok: false, error } });
     if (!body || typeof body !== 'object' || Array.isArray(body)) return no(400, 'No draft was made: the request is not a build request.');
     const unknown = Object.keys(body).filter((k) => !BUILD_FIELDS.has(k));
     if (unknown.length) return no(400, `No draft was made: the request has fields Studio does not use (${unknown.join(', ')}).`);
@@ -326,8 +329,8 @@ export function createMotionStudio(deps) {
     try { prior = readOp(opId); } catch (e) { return no(409, e.message); }
     if (prior) {
       if (prior.hash !== hash) return no(409, 'No draft was made: that build request id was already used for a different request.');
-      if (prior.pending) { const r = await prior.pending; return send(res, r.code, r.code === 200 ? { ...r.body, build: publicBuild(builds.get(r.body.id)) } : r.body); }
-      return send(res, 200, { ok: true, id: prior.id, build: publicBuild(builds.get(prior.id)) });
+      if (prior.pending) { const r = await prior.pending; return { code: r.code, body: r.code === 200 ? { ...r.body, build: publicBuild(builds.get(r.body.id)) } : r.body, replayed: true }; }
+      return { code: 200, body: { ok: true, id: prior.id, build: publicBuild(builds.get(prior.id)) }, replayed: true };
     }
     if (running) return no(409, 'Another video is being built. No draft was made; try again when that one is ready.');
     const renderBusy = () => rendering() || classicRenderRunning();
@@ -339,7 +342,7 @@ export function createMotionStudio(deps) {
     const op = { hash, id, pending: new Promise((r) => { settle = r; }) };
     ops.set(opId, op);
     running = { id, status: 'checking' };                                     // claimed before the first await: two requests cannot both start
-    const refuse = (code, error) => { ops.delete(opId); running = null; const out = { ok: false, error }; settle({ code, body: out }); return send(res, code, out); };
+    const refuse = (code, error) => { ops.delete(opId); running = null; const out = { ok: false, error }; settle({ code, body: out }); return { code, body: out }; };
     try {
       if (!D.hasElevenLabsKey?.()) return refuse(400, 'No draft was made: this Mac has no ElevenLabs key (ELEVENLABS_API_KEY in .env), and Motion videos are narrated by ElevenLabs only.');
       const asked = body.voice ?? D.defaultVoice?.();
@@ -373,13 +376,14 @@ export function createMotionStudio(deps) {
       prune(); running = b; builds.set(id, b);
       const out = { ok: true, id, build: publicBuild(b) };
       settle({ code: 200, body: out }); op.pending = null;
-      send(res, 200, out);
       const progress = (p) => {
         if (b.status !== 'building' || !p || typeof p !== 'object') return;
         for (const k of ['phase', 'slides', 'lines', 'characters', 'creditsLeft', 'spent', 'unresolvedCharges']) if (k in p) b[k] = p[k];
         try { D.onProgress?.(id, p); } catch { /* an observer cannot stop a build */ }
+        try { extra.onProgress?.(p); } catch { /* an observer cannot stop a build */ }
       };
-      (async () => {
+      if (extra.signal) { if (extra.signal.aborted) abort.abort(); else extra.signal.addEventListener('abort', () => abort.abort(), { once: true }); }
+      const done = (async () => {
         try {
           const r = await buildDraft({ script: body.script, voice, language: body.language, output: body.output, module, narrate: body.narrate, operationId: body.operationId },
             { root: REPO_ROOT, id, signal: abort.signal, onProgress: progress, narrate: D.narrate, claude: D.claude, fetchRecording: D.fetchRecording, resolveModule: D.resolveModule,
@@ -393,9 +397,21 @@ export function createMotionStudio(deps) {
           b.finishedAt = nowMs(); reservation?.release();
           if (running === b) running = null;
         }
+        return { id, status: b.status, error: b.error, notices: b.notices, spent: b.spent, unresolvedCharges: b.unresolvedCharges };
       })();
-      return null;
+      return { code: 200, body: out, done };
     } catch (e) { return refuse(500, `No draft was made: ${String(e?.message || e)}`); }
+  }
+  async function startBuild(body, res) {
+    const r = await beginBuild(body);
+    return send(res, r.code, r.body);
+  }
+  // M5 (tools/motion-chat.mjs): the same build, queue and checks as POST /motion/drafts, called in-process with a request
+  // the bridge made (never a panel body). Resolves beginBuild's { code, body, done }.
+  async function startDraft(body, { onProgress, signal } = {}) {
+    if (!enabled()) return { code: 409, body: { ok: false, error: 'No draft was made: the video builder is switched off.' } };
+    recoverOnce(); prune();
+    return beginBuild(body, { onProgress, signal });
   }
 
   async function handle(req, res, u) {
@@ -540,7 +556,7 @@ export function createMotionStudio(deps) {
     }
   }
   return {
-    handle, reserve, held, persistSpec, read, readSpec, writeSpec, dirOf, lookup, rendering, building, busy, cancel,
+    handle, reserve, held, persistSpec, read, readSpec, writeSpec, dirOf, lookup, rendering, building, busy, cancel, startDraft,
     holds: live, renderWith, view, classicRendering: () => !!classicRenderRunning(),
     store: { dir: dirOf, read: readSpec, write: writeSpec },
   };

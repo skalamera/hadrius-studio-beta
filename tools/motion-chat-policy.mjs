@@ -1,0 +1,273 @@
+// Hadrius Studio Motion chat (M5): the pure rules the chat controller applies to everything Claude proposes.
+// No file, network or model access here; tools/motion-chat.mjs calls these and tests call them directly.
+//
+//  - strict model: every new-flow answer must come from MOTION_MODEL at MOTION_EFFORT (owner decision, main plan
+//    10.1 item 8); any other actual model (Codex, Agy, another Claude) is refused, never used.
+//  - routes: a model-proposed route is a relative Hadrius app path only (no scheme, host, company or traversal); the
+//    recorder adds Academy's company itself and its tenant fence stays the second net.
+//  - plans: typed, source-cited steps with unique p01-style ids; grounding is assessed by the server.
+//  - one-slide visual patch: target, zoom, dur, captionTop, transition, voiceDelay on ONE step scene. Never narration,
+//    caption, voice, files, order, ids or other slides (main plan 9.3).
+//  - blocked capture: only a typed, attempted, safe blocked screen can ever qualify for a drawn fallback; holds never do.
+import { validateSpecEdit, specVersion } from './motion-spec.mjs';
+import { assessGrounding } from './coverage-scan.mjs';
+
+export const MOTION_MODEL = 'claude-opus-5-5';
+export const MOTION_EFFORT = 'high';
+export const ACADEMY = Object.freeze({ companyId: '1150', stagingBase: 'https://app.hadrius.com' });
+export const DRAWN_LABEL = 'Drawn, not captured';
+export const DRAW_UNAVAILABLE = 'This screen could not be captured, and drawing it is not available yet. Nothing was built.';
+
+export class PolicyError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+const no = (code, message) => { throw new PolicyError(code, message); };
+
+// ---------- model evidence ----------
+// meta is the runner's onMeta ({ model, turns, costUsd }); returns the journal entry. ok:false means "do not use it".
+export function modelEvidence(purpose, meta, at) {
+  const actual = typeof meta?.model === 'string' ? meta.model : null;
+  return { purpose, requested: MOTION_MODEL, effort: MOTION_EFFORT, actual, turns: Number.isSafeInteger(meta?.turns) ? meta.turns : null, at, ok: actual === MOTION_MODEL };
+}
+export const modelRefusal = (what, actual) => `${what}: the answer did not come from ${MOTION_MODEL}${actual ? ` (it came from ${String(actual).slice(0, 60)})` : ' (the model that answered is unknown)'}, so it was not used.`;
+
+// ---------- request text ----------
+const SECRET = /(password|passcode|passwd|api[ _-]?key|secret|token|bearer)\s*[:=]\s*\S{4,}|\bsk-[A-Za-z0-9_-]{16,}|\bxi-api-key\b|-----BEGIN [A-Z ]*PRIVATE KEY/i;
+export function checkMessage(message) {
+  if (typeof message !== 'string') no('bad_request', 'Nothing was sent: the message is missing.');
+  const text = message.trim();
+  if (!text) no('bad_request', 'Nothing was sent: the message is empty.');
+  if (text.length > 4000) no('bad_request', 'Nothing was sent: the message is longer than 4000 characters.');
+  if (SECRET.test(text)) no('bad_request', 'Nothing was sent: the message looks like it contains a password or key. Never type credentials into the chat.');
+  return text;
+}
+
+// ---------- routes ----------
+// A relative app path: "/x/y?tab=z". Never a URL, protocol-relative path, backslash, traversal, or company override.
+export function appRoute(route, { allowEmpty = false } = {}) {
+  if (route === '' && allowEmpty) return '';
+  if (typeof route !== 'string' || !route || route.length > 300) return null;
+  if (!route.startsWith('/') || route.startsWith('//') || /[\\\s\u0000-\u001f\u007f]/.test(route) || /^[a-z][a-z0-9+.-]*:/i.test(route) || route.includes('#')) return null;
+  let rawPath;
+  try { rawPath = decodeURIComponent(route.split('?')[0]); } catch { return null; }
+  if (rawPath.split('/').some((seg) => seg === '..' || seg === '.')) return null;
+  let u;
+  try { u = new URL(route, ACADEMY.stagingBase); } catch { return null; }
+  if (u.origin !== ACADEMY.stagingBase) return null;
+  let decoded;
+  try { decoded = decodeURIComponent(u.pathname); } catch { return null; }
+  if (decoded.split('/').some((seg) => seg === '..' || seg === '.')) return null;
+  for (const k of u.searchParams.keys()) if (/^(company|company_id|companyid|tenant|org|org_id)$/i.test(k)) return null;
+  return u.pathname + u.search;
+}
+
+// ---------- plans ----------
+const ACTIONS = new Set(['navigate', 'click', 'type', 'select', 'check', 'upload', 'hover', 'view', 'other']);
+const STEP_ID = /^p\d{2,}$/;
+const HTMLISH = /<\s*[a-z!/?]/i;
+const SOURCE_FILE = /^apps\/hadrius-app\/[A-Za-z0-9_./@()[\]-]+$/;
+const str = (v, max, what, { empty = false } = {}) => {
+  if (typeof v !== 'string') no('invalid_plan', `${what} is missing`);
+  const t = v.trim();
+  if (!t && !empty) no('invalid_plan', `${what} is empty`);
+  if (t.length > max) no('invalid_plan', `${what} is too long`);
+  if (HTMLISH.test(t)) no('invalid_plan', `${what} contains markup`);
+  return t;
+};
+function evidenceOf(e, what) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) no('ungrounded', `${what} has no source evidence`);
+  const file = typeof e.file === 'string' ? e.file.trim() : '';
+  if (!SOURCE_FILE.test(file) || file.split('/').some((p) => p === '..' || p === '.')) no('ungrounded', `${what} cites a file outside the Hadrius app source`);
+  if (!Number.isSafeInteger(e.startLine) || !Number.isSafeInteger(e.endLine) || e.startLine < 1 || e.endLine < e.startLine || e.endLine - e.startLine > 400) no('ungrounded', `${what} cites invalid line numbers`);
+  const quote = typeof e.quote === 'string' ? e.quote.trim() : '';
+  if (!quote || quote.length > 500) no('ungrounded', `${what} has no quote from the source`);
+  if (e.verified !== true) no('ungrounded', `${what} was not verified in the source`);
+  return { verified: true, file, startLine: e.startLine, endLine: e.endLine, quote };
+}
+
+// Shape + grounding. `meta.turns` > 1 is the only CLI evidence that the model read the source at all (supplementary).
+// Returns the normalized plan with a server-computed `grounding`. Throws PolicyError (code invalid_plan | ungrounded).
+export function validatePlan(raw, { turns = null } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) no('invalid_plan', 'the plan is not an object');
+  const plan = {
+    title: str(raw.title, 120, 'the title'),
+    module: typeof raw.module === 'string' ? str(raw.module, 80, 'the module', { empty: true }) : '',
+    start_route: null,
+    summary: str(raw.summary, 600, 'the summary'),
+    prerequisites: [],
+    steps: [],
+    completion: str(raw.completion, 400, 'the completion'),
+  };
+  plan.start_route = appRoute(raw.start_route);
+  if (!plan.start_route) no('invalid_route', 'the start route is not a relative Hadrius app path');
+  if (!Array.isArray(raw.prerequisites) || raw.prerequisites.length > 12) no('invalid_plan', 'the prerequisites are not a short list');
+  plan.prerequisites = raw.prerequisites.map((p, i) => str(p, 300, `prerequisite ${i + 1}`));
+  plan.start_route_evidence = evidenceOf(raw.start_route_evidence, 'the start route');
+  if (!/^apps\/hadrius-app\/(pages\/|next\.config\.js$)/.test(plan.start_route_evidence.file)) no('ungrounded', 'the start route is not proven by a route file');
+  if (!Array.isArray(raw.steps) || raw.steps.length < 1 || raw.steps.length > 30) no('invalid_plan', 'the plan needs between 1 and 30 steps');
+  const ids = new Set();
+  for (const [i, s] of raw.steps.entries()) {
+    const what = `step ${i + 1}`;
+    if (!s || typeof s !== 'object' || Array.isArray(s)) no('invalid_plan', `${what} is not an object`);
+    if (typeof s.id !== 'string' || !STEP_ID.test(s.id) || ids.has(s.id)) no('invalid_plan', `${what} has no unique p01-style id`);
+    ids.add(s.id);
+    const action = typeof s.action === 'string' && ACTIONS.has(s.action) ? s.action : no('invalid_plan', `${what} has an unknown action`);
+    const route = appRoute(s.route ?? '', { allowEmpty: true });
+    if (route === null) no('invalid_route', `${what} names a route that is not a relative Hadrius app path`);
+    const step = {
+      id: s.id, instruction: str(s.instruction, 400, `${what}'s instruction`), label: typeof s.label === 'string' ? str(s.label, 200, `${what}'s label`, { empty: true }) : '',
+      action, route, narration: typeof s.narration === 'string' ? str(s.narration, 600, `${what}'s narration`, { empty: true }) : '',
+      caption: typeof s.caption === 'string' ? str(s.caption, 200, `${what}'s caption`, { empty: true }) : '',
+      evidence: evidenceOf(s.evidence, what),
+    };
+    if (step.label && !step.evidence.quote.toLowerCase().includes(step.label.toLowerCase())) no('ungrounded', `${what}'s label "${step.label.slice(0, 60)}" is not in its quoted source`);
+    plan.steps.push(step);
+  }
+  if (!plan.steps.some((s) => s.narration)) no('invalid_plan', 'the plan has no narration to approve');
+  if (turns !== null && !(turns > 1)) no('ungrounded', 'Claude answered without reading the source code');
+  const g = assessGrounding({ steps: plan.steps.map((s) => ({ instruction: s.instruction, evidence: s.evidence })), confidence: 'high' });
+  if (g.unverified.length) no('ungrounded', `${g.unverified.length} step(s) are not proven in the source`);
+  plan.grounding = { verified: true, steps: g.totalSteps, turns, routeFile: plan.start_route_evidence.file };
+  return plan;
+}
+
+// Clarifying questions: one to three short questions.
+export function validateQuestions(raw) {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 3) no('invalid_reply', 'the reply did not ask one to three questions');
+  return raw.map((q, i) => str(q, 300, `question ${i + 1}`));
+}
+
+// Fingerprints (server-built, fixed property order).
+export const planVersionOf = (plan, evidence) => specVersion(JSON.stringify({ plan, modelEvidence: evidence }));
+export const approvalVersionOf = (planVersion, settings) => specVersion(JSON.stringify({ planVersion, settings: { language: settings.language, voice: settings.voice, output: settings.output, module: settings.module } }));
+
+// ---------- the approval card (9.9) ----------
+// voices: [{ value }]; pickModule(name) -> the canonical module name or null.
+export function validateSettings(s, { voices = [], pickModule = () => null } = {}) {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) no('bad_request', 'Nothing was approved: the settings are missing.');
+  const extra = Object.keys(s).filter((k) => !['language', 'voice', 'output', 'module'].includes(k));
+  if (extra.length) no('bad_request', `Nothing was approved: the settings have fields Studio does not use (${extra.join(', ')}).`);
+  if (!['en', 'es'].includes(s.language)) no('bad_request', 'Nothing was approved: choose English or Spanish.');
+  if (!['video', 'video+article'].includes(s.output)) no('bad_request', 'Nothing was approved: choose video only, or video and Pylon article.');
+  if (s.language === 'es' && s.output !== 'video') no('bad_request', 'Nothing was approved: Spanish videos are video only. Choose video only to continue.');
+  if (typeof s.voice !== 'string' || !/^el:[A-Za-z0-9]{20}$/.test(s.voice) || !voices.some((v) => v?.value === s.voice)) no('bad_request', 'Nothing was approved: pick one of the ElevenLabs voices. Motion videos are not narrated by any other voice.');
+  let module = '';
+  if (s.module !== undefined && s.module !== null && s.module !== '') {
+    if (typeof s.module !== 'string') no('bad_request', 'Nothing was approved: the module is invalid.');
+    module = pickModule(s.module.trim()) || no('bad_request', 'Nothing was approved: that module is not one Studio uses. Pick one from the list, or leave it empty.');
+  }
+  return { language: s.language, voice: s.voice, output: s.output, module };
+}
+
+// ---------- the approved narration onto the captured steps ----------
+// Each narrated plan step goes onto the FIRST captured step the recorder tied to that plan step id; every other step is
+// silent. A narrated plan step with no captured step is a hold: nothing is attached by position or guesswork.
+export function attachNarration(script, plan) {
+  const out = structuredClone(script);
+  const captured = (s) => s && s.capture !== false && s.media?.pre;
+  for (const s of out.steps) { s.narration = ''; s.caption = ''; }
+  const missing = [];
+  for (const p of plan.steps) {
+    if (!p.narration) continue;
+    const step = out.steps.find((s) => captured(s) && s.planStepId === p.id);
+    if (!step) { missing.push(p.id); continue; }
+    step.narration = p.narration;
+    step.caption = p.caption || p.narration;
+  }
+  if (missing.length) no('unmapped', `Nothing was built: the capture did not show which slide the approved line${missing.length > 1 ? 's' : ''} for ${missing.join(', ')} belong${missing.length > 1 ? '' : 's'} to, so no narration was attached by guesswork. Review the plan before trying again.`);
+  out.title = plan.title; out.name = plan.title;
+  return out;
+}
+
+// ---------- one-slide visual patch ----------
+export const PATCH_FIELDS = Object.freeze(['target', 'zoom', 'dur', 'captionTop', 'transition', 'voiceDelay']);
+const num = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
+
+// frame: { width, height } of the scene's own screenshot (the box's coordinate space). Throws PolicyError.
+export function visualPatch(scene, proposal, frame) {
+  const bad = (field) => no('not_allowed', `The slide was not changed: ${field} is not something the slide chat can change.`);
+  if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal) || !Object.keys(proposal).length) no('not_allowed', 'The slide was not changed: the answer had no change in it.');
+  if (!frame || !Number.isFinite(frame.width) || !Number.isFinite(frame.height)) no('not_allowed', 'The slide was not changed: its screenshot could not be measured.');
+  const next = structuredClone(scene);
+  for (const [key, v] of Object.entries(proposal)) {
+    if (!PATCH_FIELDS.includes(key)) bad(key);
+    if (key === 'zoom' && !(v === null || num(v, 1, 3))) bad('that zoom');
+    if (key === 'dur' && !num(v, 1, 120)) bad('that length');
+    if (key === 'captionTop' && !(v === null || typeof v === 'boolean')) bad('that caption position');
+    if (key === 'transition' && ![null, 'plain', 'soft'].includes(v)) bad('that transition');
+    if (key === 'voiceDelay' && !(v === null || num(v, 0, 10))) bad('that voice delay');
+    if (key === 'target') {
+      if (v !== null) {
+        if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).sort().join(',') !== 'height,width,x,y') bad('that highlight');
+        if (!num(v.x, 0, frame.width) || !num(v.y, 0, frame.height) || !num(v.width, 4, frame.width) || !num(v.height, 4, frame.height)
+          || v.x + v.width > frame.width || v.y + v.height > frame.height) bad('a highlight outside the screenshot');
+      }
+      next.target = v ? { x: v.x, y: v.y, width: v.width, height: v.height } : null;
+      continue;
+    }
+    if (v === null) delete next[key]; else next[key] = v;
+  }
+  return next;
+}
+
+const PROTECTED = ['id', 'type', 'image', 'audio', 'audioDur', 'audioText', 'narration', 'caption', 'typed', 'source', 'stepId', 'sourceStepId', 'drawn', 'overlays', 'route', 'action', 'viewport'];
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// The candidate spec for one slide's change, canonicalized by the same validator every spec edit uses (motion-spec
+// validateSpecEdit), then proven to differ from `spec` only in that slide's visual fields.
+export function applyOneSlide(spec, sceneId, proposal, frame) {
+  const idx = spec.scenes.findIndex((s) => s.id === sceneId);
+  if (idx < 0 || spec.scenes[idx].type !== 'step') no('scene_missing', 'The slide was not changed: it is no longer in this video.');
+  const patched = visualPatch(spec.scenes[idx], proposal, frame);
+  // Only what changes is sent through the validator (an old value that is out of today's range is not re-judged).
+  const was = spec.scenes[idx], changed = { id: sceneId };
+  for (const k of PATCH_FIELDS) if (!same(patched[k], was[k])) changed[k] = k in patched ? patched[k] : null;
+  if (Object.keys(changed).length === 1) no('unchanged', 'The slide was not changed: the answer asked for what it already has.');
+  const edit = { scenes: spec.scenes.map((s, i) => (i === idx ? changed : { id: s.id })) };
+  const v = validateSpecEdit(spec, edit);
+  if (!v.ok) no('not_allowed', `The slide was not changed: ${v.error}.`);
+  const out = v.spec;
+  // Proof, not trust: everything outside this slide's visual fields is byte-for-byte what it was.
+  const strip = (s) => Object.fromEntries(Object.entries(s).filter(([k]) => !PATCH_FIELDS.includes(k)));
+  if (out.scenes.length !== spec.scenes.length || out.scenes.some((s, i) => s.id !== spec.scenes[i].id)) no('not_allowed', 'The slide was not changed: the order of the slides would change.');
+  for (const [i, s] of out.scenes.entries()) {
+    if (i !== idx && !same(s, spec.scenes[i])) no('not_allowed', 'The slide was not changed: another slide would change.');
+  }
+  if (!same(strip(out.scenes[idx]), strip(spec.scenes[idx]))) no('not_allowed', 'The slide was not changed: only its highlight, zoom, length, caption position, transition and voice delay can change here.');
+  for (const k of PROTECTED) if (!same(out.scenes[idx][k], spec.scenes[idx][k])) no('not_allowed', `The slide was not changed: its ${k} cannot change here.`);
+  const top = (x) => { const { scenes, ...rest } = x; return rest; };
+  if (!same(top(out), top(spec))) no('not_allowed', 'The slide was not changed: the video settings cannot change here.');
+  return out;
+}
+
+// What a slide-chat answer is: { kind:'patch', patch } | { kind:'recapture'|'redraw', reason } | { kind:'refuse', message }.
+export function slideAnswer(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) no('invalid_reply', 'The slide was not changed: the answer was not understood.');
+  if (raw.kind === 'patch') return { kind: 'patch', patch: raw.patch };
+  if (raw.kind === 'recapture' || raw.kind === 'redraw') return { kind: raw.kind, reason: typeof raw.reason === 'string' ? raw.reason.slice(0, 300) : '' };
+  if (raw.kind === 'refuse') return { kind: 'refuse', message: typeof raw.message === 'string' && raw.message.trim() ? raw.message.trim().slice(0, 400).replace(/<[^>]*>/g, '') : 'Claude could not make that change to this slide.' };
+  no('invalid_reply', 'The slide was not changed: the answer was not understood.');
+}
+
+// ---------- blocked capture ----------
+export const HOLD_KINDS = Object.freeze(['tenant_fence', 'login_required', 'third_party_auth', 'source_unavailable', 'model_error', 'cancelled', 'insufficient_balance']);
+// Only a server-created, attempted, safe blocked screen with evidence can qualify for a drawn fallback.
+export function captureFallback(report) {
+  if (!report || report.kind !== 'blocked_screen' || report.safetyHold || report.attempted !== true
+      || typeof report.planStepId !== 'string' || !STEP_ID.test(report.planStepId) || !report.reason || !Array.isArray(report.evidence) || !report.evidence.length) {
+    no('not_drawable', 'No screen was drawn: a safe, attempted capture of this screen must be blocked first.');
+  }
+  return report;
+}
+
+// ---------- plain sentences for holds ----------
+export function holdSentence(what, err) {
+  const m = String(err?.message || err || '');
+  if (/^cancelled$/i.test(m) || err?.name === 'AbortError') return `${what}: it was cancelled.`;
+  if (/company|tenant/i.test(m) && /block|another|fence|switch/i.test(m)) return `${what}: the recording tried to leave the Hadrius Academy company, so it was stopped. Nothing was built.`;
+  if (/not logged in|authenticat|oauth|session expired|claude auth login|isn't connected|not connected/i.test(m)) return `${what}: Claude is not signed in on this Mac. Run claude auth login, then try again.`;
+  if (/usage limit|spend limit|rate.?limit|quota|overloaded|credit balance|too many requests/i.test(m)) return `${what}: Claude (${MOTION_MODEL}) is not available right now (usage limit or overload). Try again later.`;
+  if (/model.*(not found|not available|unavailable|invalid)|unknown model|not_found_error/i.test(m)) return `${what}: the model ${MOTION_MODEL} is not available on this Mac.`;
+  if (/sign-in|sign in/i.test(m)) return `${what}: Hadrius asked for a sign-in in the recording browser, and the sign-in did not finish.`;
+  const detail = m.replace(/https?:\/\/\S+/g, '[link]').replace(/\/Users\/[^\s'"]+/g, '[path]').replace(/[A-Za-z0-9_-]{32,}/g, '[id]').replace(/\s+/g, ' ').trim().slice(0, 240);
+  return `${what}${detail ? ` (${detail})` : ''}.`;
+}

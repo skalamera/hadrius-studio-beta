@@ -11,7 +11,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ALLOWED_MODULES, canonicalModule, inferModuleFromScript, claudeEnv, extractJson, GROUNDING_CONTRACT, assessGrounding, CLAUDE_NOT_CONNECTED_MSG, CLAUDE_MISSING_MSG, isClaudeAuthError, claudeConnectionError, runCodex, runAgy, runClaude, chatModel, chatEffort } from './coverage-scan.mjs';
+import { ALLOWED_MODULES, canonicalModule, inferModuleFromScript, claudeEnv, extractJson, GROUNDING_CONTRACT, assessGrounding, CLAUDE_NOT_CONNECTED_MSG, CLAUDE_MISSING_MSG, isClaudeAuthError, claudeConnectionError, runCodex, runAgy, runClaude, chatModel, chatEffort, codebaseReachable } from './coverage-scan.mjs';
 import { claudeThenCodex } from './model-fallback.mjs';
 import { pylonGetArticle, pylonUpdateArticleBody, pylonUploadAttachment, pylonCreateArticle, pylonCollectionForModule, pylonListArticles, pylonArticleUrl, PYLON_MODULE_COLLECTION_MAP, PYLON_KNOWLEDGE_BASE_ID, PYLON_COLLECTION_ID, PYLON_OTHER_COLLECTION_ID, checkPylon } from './pylon.mjs';
 import { runPrWatch, FRONTEND_REPO } from './pr-watch.mjs';
@@ -19,8 +19,10 @@ import { googleDriveAuthorizedFetch, googleDriveConfigured, googleDriveUploadVid
 import { getAcademyLessons, recordAcademyVideoLink } from './academy-lessons.mjs';
 import { createDeckStudio } from './deck-studio.mjs';
 import { createMotionStudio, freshElevenLabsCredits } from './motion-studio.mjs';
-import { createMotionReview } from './motion-review.mjs';
+import { createMotionReview, pngSize } from './motion-review.mjs';
 import { createMotionOpen } from './motion-open.mjs';
+import { createMotionChat } from './motion-chat.mjs';
+import { MOTION_MODEL, MOTION_EFFORT } from './motion-chat-policy.mjs';
 import { createJobsClient, serviceUrlFrom } from './drift/jobs.mjs';
 import { createSlackClient, submitDriftJob as submitDriftJobCore } from './drift/slack.mjs';
 import { executeJob as executeDriftJob, pollOnce as pollDriftJobsOnce, rollbackJob as rollbackDriftJob, localJobState as driftLocalJobState } from './drift/executor.mjs';
@@ -2285,6 +2287,40 @@ const motionOpen = createMotionOpen({
   REPO_ROOT, studio: motionStudio, review: motionReview, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI,
   getScript: motionSavedScript, voices: motionVoiceList, defaultVoice: DEFAULT_NARRATION_VOICE, fetchRecording: fetchRecordingFromDrive,
 });
+// M5 chat (tools/motion-chat.mjs): describe -> clarify -> grounded plan -> approve -> Hadrius Academy capture -> M2 build
+// -> M3 review, and the per-slide visual chat. Every Claude call is the Claude CLI pinned to claude-opus-5-5 at high
+// effort (owner decision, main plan 10.1 item 8): runClaude strict, no Codex/Agy fallback; the controller also refuses any
+// answer whose actual model (modelUsage) differs. The capture borrows one AI-recorder browser slot (its own signed-in
+// profile) and gives it back; Academy (company 1150) is fixed inside the controller. Mounted before every other /motion
+// handler. Nothing here publishes, uploads or saves.
+const motionChatAsk = (prompt, { signal, onMeta, tools = false } = {}) => runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta,
+  ...(tools ? { allowedTools: MOTION_CLAUDE_TOOLS, maxTurns: 40, timeout: 600000 } : { noTools: true, maxTurns: 2, timeout: 120000 }) });
+async function motionRecorderSlot({ signal } = {}) {
+  const { slotProfileDir } = await loadAiRecord();
+  while (!aiSlots.length) {
+    if (signal?.aborted) throw new Error('cancelled');
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  if (signal?.aborted) throw new Error('cancelled');
+  const slot = aiSlots.shift();
+  let released = false;
+  return { profileDir: slotProfileDir(slot), release: () => { if (released) return; released = true; aiSlots.push(slot); pumpAiQueue(); } };
+}
+const motionChat = createMotionChat({
+  REPO_ROOT, studio: motionStudio, review: motionReview, enabled: () => repoEnv('KBS_STUDIO_V2') === '1',
+  ask: motionChatAsk, sourceReachable: () => codebaseReachable({ maxAgeMs: 0 }),
+  record: async (item, options) => (await loadAiRecord()).runAiRecord(item, options),
+  recorderSlot: motionRecorderSlot, voices: motionVoiceList, pickModule: explicitModule, projectHeld: (id) => motionOpen.held(id),
+  imageSize: (file) => pngSize(file),
+  // Before anything is done in Academy: the ElevenLabs key and a fresh, nonzero balance (unknown is a hold).
+  preflight: async () => {
+    if (!repoEnv('ELEVENLABS_API_KEY')) return 'Nothing was approved: this Mac has no ElevenLabs key, and Motion videos are narrated by ElevenLabs only.';
+    const credits = await freshElevenLabsCredits({ key: repoEnv('ELEVENLABS_API_KEY') });
+    if (!credits) return 'Nothing was approved: the ElevenLabs balance could not be checked. Try again when it can be read.';
+    if (credits.remaining === 0) return 'Nothing was approved: ElevenLabs has no characters left this month, so the narration cannot be voiced.';
+    return null;
+  },
+});
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -2295,6 +2331,7 @@ const server = http.createServer(async (req, res) => {
   loadDotEnv();
   if (u.pathname === '/decks' || u.pathname.startsWith('/decks/')) return deckStudio.handle(req, res, u);
   if (u.pathname === '/motion' || u.pathname.startsWith('/motion/')) {
+    if (motionChat.owns(u)) return motionChat.handle(req, res, u);          // /motion/chat/** and /motion/:id/slides/:sceneId/chat (M5)
     if (motionOpen.owns(u)) return motionOpen.handle(req, res, u);          // /motion/open and /motion/:id/revoice-all (M4)
     if (await motionOpen.guard(req, res, u)) return undefined;              // whole-video voicing hold, narration lock
     if (await motionReview.handle(req, res, u)) return undefined;
