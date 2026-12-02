@@ -5,7 +5,7 @@
 /* ---- minimal: only the live list of recorded actions, Record now and Stop ---- */
 body.studio-minimal nav,
 body.studio-minimal #scanBanner, body.studio-minimal #autoRecordQueueBanner, body.studio-minimal #renderReadyBanner,
-body.studio-minimal #selectedWorkflow, body.studio-minimal #recordBtn, body.studio-minimal #loadScriptBtn, body.studio-minimal #clearBtn,
+body.studio-minimal #selectedWorkflow, body.studio-minimal #recordBtn, body.studio-minimal #loadScriptBtn,
 body.studio-minimal #mdCard, body.studio-minimal #mdProgress, body.studio-minimal #mdDone, body.studio-minimal #motionRecordReview,
 body.studio-minimal #videoPreview, body.studio-minimal #translationBar, body.studio-minimal #floatingRenderBar,
 body.studio-minimal #workflowsView, body.studio-minimal #pylonArticlesView, body.studio-minimal #editView, body.studio-minimal #createView,
@@ -71,3 +71,6 @@ body.studio-embed-updates #closeDriftUpdatesBtn{display:none!important}
 .app-version-line:has(.studio-motion-badge){white-space:nowrap}
 body:has(#studioMotionBadge) > header .tool-status-group{gap:5px}
 .studio-motion-badge{display:inline-block;margin-left:4px;font-size:9.5px;font-weight:700;letter-spacing:.02em;color:#fff;background:var(--purple);border-radius:999px;padding:1px 6px;line-height:1.35;vertical-align:1px;cursor:help}
+
+/* Clear the recorded steps: always there in the recording-only panel (also while recording), off when the list is empty */
+body.studio-minimal #clearBtn{display:inline-block!important}

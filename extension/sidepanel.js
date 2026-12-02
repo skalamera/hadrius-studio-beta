@@ -3493,7 +3493,21 @@ $('#stopBtn').onclick = stopAndNarrate;
 $('#bannerStopBtn').onclick = stopAndNarrate;
 $('#cancelRecordBtn').onclick = cancelRecording;
 $('#bannerCancelBtn').onclick = cancelRecording;
-$('#clearBtn').onclick = async () => { if (confirm('Clear this recording?')) { await resetRecordingSession(); } };
+$('#clearBtn').onclick = async () => {
+  // Motion's recording-only panel: clear just the recorded steps (and the title). A recording in progress keeps
+  // going, so new clicks start a fresh list; no classic render state is touched.
+  if (document.body.classList.contains('studio-minimal')) {
+    const n = state.steps?.length || 0;
+    if (!n && !($('#scriptName').value || '').trim()) return;
+    if (!confirm(n ? `Clear these ${n} ${n === 1 ? 'step' : 'steps'}?${state.recording ? ' Recording keeps going.' : ''}` : 'Clear the title?')) return;
+    openStepIndex = null;
+    $('#scriptName').value = '';
+    await send({ type: 'PANEL_CLEAR' });
+    await loadState();
+    return;
+  }
+  if (confirm('Clear this recording?')) { await resetRecordingSession(); }
+};
 $('#loadScriptBtn').onclick = openLoadScriptModal;
 $('#saveScriptBtn').onclick = saveScriptOnly;
 $('#closeLoadScriptModalBtn').onclick = closeLoadScriptModal;

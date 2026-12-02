@@ -126,7 +126,7 @@ test('flag on: popup with two buttons, minimal side panel with the Motion pill, 
   await until(panel, () => document.body.classList.contains('studio-minimal'));
   const p = await panel.evaluate(() => { const shown = (s) => getComputedStyle(document.querySelector(s)).display !== 'none'; const b = document.querySelector('#appVersionLine #studioMotionBadge');
     return { nav: shown('nav'), ai: shown('#recordBtn'), load: shown('#loadScriptBtn'), clear: shown('#clearBtn'), bar: shown('#floatingRenderBar'), now: shown('#recordNowBtn'), name: shown('#scriptName'), badge: b?.textContent, title: b?.title }; });
-  assert.deepEqual(p, { nav: false, ai: false, load: false, clear: false, bar: false, now: true, name: true, badge: 'Motion', title: 'Motion is on (KBS_STUDIO_V2=1 in .env)' });
+  assert.deepEqual(p, { nav: false, ai: false, load: false, clear: true, bar: false, now: true, name: true, badge: 'Motion', title: 'Motion is on (KBS_STUDIO_V2=1 in .env)' });
   assert.equal(await panel.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
   const popup = await env.page('popup.html', 300, 220);
   assert.deepEqual(await popup.evaluate(() => [...document.querySelectorAll('button b')].map((b) => b.textContent)), ['Record now', 'Record with Claude']);
@@ -167,6 +167,17 @@ test('recording-only panel: drag a step to reorder it, ✕ deletes it', async (t
   assert.deepEqual(await panel.evaluate(() => [...document.querySelectorAll('#steps .step .idx')].map((n) => n.textContent)), ['1', '2', '3']);
   assert.equal(await panel.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
   await panel.screenshot({ path: path.join(process.env.HOME, '.hermes/cache/scratch/studio-panel-drag-360.png') }).catch(() => {});
+  // Clear: always shown in the recording-only panel; empties the list, and a recording in progress keeps going
+  await env.sw.evaluate(async () => { state.recording = true; await persist(); });
+  await panel.evaluate(() => loadState());
+  assert.equal(await panel.locator('#clearBtn').isVisible(), true);
+  await panel.screenshot({ path: path.join(process.env.HOME, '.hermes/cache/scratch/studio-panel-clear-360.png') }).catch(() => {});
+  await panel.click('#clearBtn');
+  await until(panel, () => document.querySelectorAll('#steps .step').length === 0);
+  assert.deepEqual(await env.sw.evaluate(() => [state.steps.length, state.recording]), [0, true]);
+  assert.equal(await panel.locator('#clearBtn').isDisabled(), true);
+  assert.equal(env.muts().filter((m) => m.path.startsWith('/render')).length, 0, 'no classic render state touched');
+  await env.sw.evaluate(async () => { state.recording = false; await persist(); });
   assert.deepEqual(env.errors, []);
 });
 
