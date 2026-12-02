@@ -465,12 +465,15 @@ test('a draft retitle renames its save folder (English drafts only); a taken nam
   r = await a.call('POST', '/undo', await a.tokens());
   assert.equal(r.body.spec.name, 'Add-a-team-member-v2');
   r = await a.edit((s) => { s.scenes[1].caption = 'Back.'; });
+  fs.writeFileSync(path.join(a.dir, 'Untitled-walkthrough.motion.mp4'), 'a render under the draft\'s first name');
   r = await a.call('POST', '/save', await a.tokens());
   assert.equal(r.status, 202, JSON.stringify(r.body));
   const done = await a.waitSave(DRAFT);
   assert.equal(done.redirect, 'Add-a-team-member-v2');
   const saved = await a.get('Add-a-team-member-v2');
   assert.equal(saved.spec.name, 'Add-a-team-member-v2'); assert.equal(saved.video.kind === 'draft', false);
+  // the saved folder keeps only its own video, not renders under the draft's earlier names
+  assert.deepEqual(fs.readdirSync(path.join(a.root, 'out', '_motion', 'Add-a-team-member-v2')).filter((f) => f.endsWith('.motion.mp4')), ['Add-a-team-member-v2.motion.mp4']);
   // a saved project's title edit keeps its folder name
   r = await a.edit((s) => { s.scenes[0].title = 'Something else'; }, 'Add-a-team-member-v2');
   assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.spec.name, 'Add-a-team-member-v2');

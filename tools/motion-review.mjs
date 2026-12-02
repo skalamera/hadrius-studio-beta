@@ -670,6 +670,8 @@ export function createMotionReview(deps) {
       const render = read(path.join(staging, 'render.json'));
       put(path.join(staging, 'render.json'), { ...render, specVersion: specVersion(text), relocatedFromVersion: oldVersion });
       fs.rmSync(path.join(staging, 'preview.html'), { force: true });   // derived, and it names the draft's absolute paths
+      // A retitled draft still holds renders under its earlier names; the saved project keeps only its own video.
+      for (const f of fs.readdirSync(staging)) if (f.endsWith('.motion.mp4') && f !== `${name}.motion.mp4`) fs.rmSync(path.join(staging, f), { force: true });
       put(path.join(staging, 'review.json'), withReceipt(meta, operationId, { ...rec, status: 'done', id: name, fromDraft: draftId, published: false, at: now() }));
       if (nameProblem(name)) throw new Error(`a video named ${name} appeared while saving`);
       fs.renameSync(staging, dest);
