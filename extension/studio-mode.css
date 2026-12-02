@@ -10,11 +10,20 @@ body.studio-minimal #mdCard, body.studio-minimal #mdProgress, body.studio-minima
 body.studio-minimal #videoPreview, body.studio-minimal #translationBar, body.studio-minimal #floatingRenderBar,
 body.studio-minimal #workflowsView, body.studio-minimal #pylonArticlesView, body.studio-minimal #editView, body.studio-minimal #createView,
 body.studio-minimal #steps > .selected.muted,
-body.studio-minimal .step .tools, body.studio-minimal .step .detail, body.studio-minimal .step .video-time,
-body.studio-minimal .step .step-narration-icon, body.studio-minimal .step .es-flag{display:none!important}
+body.studio-minimal .step .detail, body.studio-minimal .step .video-time,
+body.studio-minimal .step .step-narration-icon, body.studio-minimal .step .es-flag,
+body.studio-minimal .step .tools .up, body.studio-minimal .step .tools .down{display:none!important}
 body.studio-minimal #recordingView{display:block!important;padding-bottom:14px!important}
 body.studio-minimal .top-status-container{top:58px}
-body.studio-minimal .step .row{cursor:default}
+/* drag a step by its row to reorder it; ✕ deletes it */
+body.studio-minimal .step[draggable="true"] .row{cursor:grab}
+body.studio-minimal .step[draggable="true"] .row::before{content:"⠿";color:var(--muted,#999);margin-right:2px;font-size:13px;line-height:1}
+body.studio-minimal .step.dragging{opacity:.45}
+body.studio-minimal .step.drop-before{box-shadow:0 -3px 0 0 var(--accent,#4c3dab)}
+body.studio-minimal .step.drop-after{box-shadow:0 3px 0 0 var(--accent,#4c3dab)}
+body.studio-minimal .step .tools{display:flex}
+body.studio-minimal .step .tools .del{opacity:.55}
+body.studio-minimal .step:hover .tools .del{opacity:1}
 /* while recording: the list, Stop and the banner (which also has Cancel); Record now and the hint come back after Stop */
 body.studio-minimal #cancelRecordBtn,
 body.studio-minimal .record-controls:has(#stopBtn:not([hidden])) #recordNowBtn,

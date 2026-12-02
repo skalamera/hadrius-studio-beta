@@ -139,6 +139,48 @@ test('flag on: popup with two buttons, minimal side panel with the Motion pill, 
   assert.deepEqual(env.errors, []);
 });
 
+test('recording-only panel: drag a step to reorder it, ✕ deletes it', async (t) => {
+  const bridge = fakeBridge(); bridge.enabled = true;
+  const env = await launch(t, bridge);
+  const seed = () => env.sw.evaluate(async () => {
+    state.steps = ['A', 'B', 'C', 'D'].map((n, index) => ({ index, action: 'click', target: { text: n }, captureId: `cap-${n}`, url: 'http://localhost:47124/' }));
+    await persist(); broadcast({ type: 'KB_STEPS_UPDATED', steps: state.steps });
+  });
+  const order = () => env.sw.evaluate(() => state.steps.map((s) => `${s.index}:${s.captureId.slice(4)}`).join(' '));
+  await seed();
+  const panel = await env.page('sidepanel.html', 360);
+  await until(panel, () => document.body.classList.contains('studio-minimal') && document.querySelectorAll('#steps .step[draggable="true"]').length === 4);
+  const vis = await panel.evaluate(() => { const c = document.querySelector('#steps .step'); const shown = (s) => c.querySelector(s).checkVisibility(); return [shown('.del'), shown('.up'), shown('.down')]; });
+  assert.deepEqual(vis, [true, false, false]);
+  // drag A below C
+  await panel.locator('#steps .step').nth(0).dragTo(panel.locator('#steps .step').nth(2), { targetPosition: { x: 40, y: 30 } });
+  await until(panel, () => document.querySelectorAll('#steps .step')[2]?.textContent.includes('A'));
+  assert.equal(await order(), '0:B 1:C 2:A 3:D');
+  // drag D above B (to the top)
+  await panel.locator('#steps .step').nth(3).dragTo(panel.locator('#steps .step').nth(0), { targetPosition: { x: 40, y: 2 } });
+  await until(panel, () => document.querySelectorAll('#steps .step')[0]?.textContent.includes('D'));
+  assert.equal(await order(), '0:D 1:B 2:C 3:A');
+  // delete C
+  await panel.locator('#steps .step').nth(2).locator('.del').click();
+  await until(panel, () => document.querySelectorAll('#steps .step').length === 3);
+  assert.equal(await order(), '0:D 1:B 2:A');
+  assert.deepEqual(await panel.evaluate(() => [...document.querySelectorAll('#steps .step .idx')].map((n) => n.textContent)), ['1', '2', '3']);
+  assert.equal(await panel.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
+  await panel.screenshot({ path: path.join(process.env.HOME, '.hermes/cache/scratch/studio-panel-drag-360.png') }).catch(() => {});
+  assert.deepEqual(env.errors, []);
+});
+
+test('classic panel (flag off) keeps ↑/↓ and no drag', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  await env.sw.evaluate(async () => { state.steps = ['A', 'B'].map((n, index) => ({ index, action: 'click', target: { text: n }, captureId: `cap-${n}` })); await persist(); });
+  const panel = await env.page('sidepanel.html', 360);
+  await until(panel, () => document.querySelectorAll('#steps .step').length === 2);
+  await sleep(1200);
+  const r = await panel.evaluate(() => { const c = document.querySelectorAll('#steps .step')[1]; const shown = (s) => getComputedStyle(c.querySelector(s)).display !== 'none'; return [document.body.classList.contains('studio-minimal'), c.draggable, shown('.up'), shown('.del')]; });
+  assert.deepEqual(r, [false, false, true, true]);
+  assert.deepEqual(env.errors, []);
+});
+
 test('New video -> build -> Editor (draft): three columns, strip select and drag reorder, Library, Slides, Updates', async (t) => {
   const bridge = fakeBridge(); bridge.enabled = true;
   const env = await launch(t, bridge);

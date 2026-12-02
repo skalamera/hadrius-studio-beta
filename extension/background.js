@@ -214,7 +214,21 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         await persist(); return reply({ ok: true });
       }
       case 'PANEL_DELETE_STEP': {
-        state.steps = state.steps.filter((s) => s.index !== msg.index).map((s, i) => ({ ...s, index: i }));
+        // Renumber in place (not copies): a screenshot still being taken for a later step writes its thumb onto
+        // the same object, so deleting a step while recording doesn't lose the next step's thumbnail.
+        state.steps = state.steps.filter((s) => s.index !== msg.index);
+        state.steps.forEach((s, i) => (s.index = i));
+        await persist(); broadcast({ type: 'KB_STEPS_UPDATED', steps: state.steps }); return reply({ ok: true });
+      }
+      case 'PANEL_REORDER_STEP': {
+        // Drag and drop in the recording list: move one step to position `to` (0-based, in the list without it).
+        const i = state.steps.findIndex((s) => s.index === msg.index);
+        const to = Number(msg.to);
+        if (i < 0 || !Number.isInteger(to) || to < 0 || to >= state.steps.length) return reply({ ok: false, error: 'step not found or bad position' });
+        if (to === i) return reply({ ok: true });
+        const [moved] = state.steps.splice(i, 1);
+        state.steps.splice(to, 0, moved);
+        state.steps.forEach((s, k) => (s.index = k));
         await persist(); broadcast({ type: 'KB_STEPS_UPDATED', steps: state.steps }); return reply({ ok: true });
       }
       case 'PANEL_MOVE_STEP': {

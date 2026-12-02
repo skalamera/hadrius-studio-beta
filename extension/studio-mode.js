@@ -32,6 +32,7 @@
       p.textContent = 'Press Record now, do the workflow in your Hadrius tab, then Stop. The Studio page opens to make the video.';
       $('.record-controls')?.append(p);
     }
+    if (typeof renderSteps === 'function') renderSteps();   // steps drawn before the flag was known get drag + delete
   }
   sp.beforeRecord = async () => {
     if (!sp.minimal) return true;

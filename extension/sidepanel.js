@@ -2819,6 +2819,41 @@ function renderSteps() {
       await loadState();
     };
 
+    // Motion's recording-only panel: drag a step to reorder it (the ↑/↓ buttons are hidden there).
+    if (document.body.classList.contains('studio-minimal')) {
+      card.draggable = true;
+      card.dataset.stepIndex = String(step.index);
+      card.addEventListener('dragstart', (e) => {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/x-step-index', String(step.index));
+        card.classList.add('dragging');
+      });
+      card.addEventListener('dragend', () => {
+        card.classList.remove('dragging');
+        root.querySelectorAll('.drop-before,.drop-after').forEach((n) => n.classList.remove('drop-before', 'drop-after'));
+      });
+      card.addEventListener('dragover', (e) => {
+        if (!e.dataTransfer.types.includes('text/x-step-index')) return;
+        e.preventDefault();
+        const r = card.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2;
+        card.classList.toggle('drop-after', after); card.classList.toggle('drop-before', !after);
+      });
+      card.addEventListener('dragleave', () => card.classList.remove('drop-before', 'drop-after'));
+      card.addEventListener('drop', async (e) => {
+        const from = Number(e.dataTransfer.getData('text/x-step-index'));
+        const after = card.classList.contains('drop-after');
+        card.classList.remove('drop-before', 'drop-after');
+        if (!Number.isInteger(from)) return;
+        e.preventDefault();
+        let to = i + (after ? 1 : 0);
+        if (from < to) to--;   // position in the list once the dragged step is taken out
+        if (to === from) return;
+        await send({ type: 'PANEL_REORDER_STEP', index: from, to });
+        openStepIndex = null;
+        await loadState();
+      });
+    }
+
     root.appendChild(card);
   });
   updateTranslationBar();
