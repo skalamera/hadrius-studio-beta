@@ -1,0 +1,53 @@
+/* Studio v2 (KBS_STUDIO_V2=1): the Edit tab (edit.js). Uses sidepanel.css variables. Every rule is scoped to #editView,
+   an ed- class, .pylon-edit-btn or body.studio-edit-enabled, all of which exist only with the flag on. */
+body.studio-edit-enabled nav .tab{padding-left:7px;padding-right:7px}
+body.studio-edit-enabled nav{padding:0 8px}
+body.has-floating-bar #editView{padding-bottom:calc(var(--floating-bar-h,96px) + 16px)}
+#editView p{margin:0;line-height:1.45}
+#edList{display:flex;flex-direction:column;gap:6px}
+#edList .toolbar{margin-bottom:0;grid-template-columns:minmax(0,1fr) auto}
+.ed-group{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:700;margin:8px 2px 2px}
+.ed-item{display:flex;align-items:center;gap:8px;width:100%;text-align:left;background:#fff;border:1px solid var(--line);border-radius:10px;padding:9px 11px;margin-bottom:6px;font-weight:500;color:var(--ink);min-width:0}
+.ed-item:hover{border-color:var(--purple)}
+.ed-item-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ed-item-title{font-weight:600;line-height:1.35;overflow-wrap:anywhere}
+.ed-item-sub{color:var(--muted);font-size:11px;font-weight:500;overflow-wrap:anywhere}
+.ed-item-go{flex-shrink:0;color:var(--purple);font-size:11px;font-weight:700}
+.ed-item.ed-byname{border-style:dashed}
+.ed-card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;margin-bottom:10px}
+#edGate{border-color:var(--purple-border);border-left:4px solid var(--purple)}
+.ed-gate-title{font-size:14px;line-height:1.35;overflow-wrap:anywhere}
+#edGateVoice{font:inherit;font-size:12.5px;width:100%;border:1px solid #cad6d1;border-radius:8px;padding:7px 9px;background:#fff}
+.ed-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.ed-actions button{white-space:normal;line-height:1.25}
+.ed-head{display:flex;align-items:center;gap:8px;margin-bottom:10px;min-width:0}
+.ed-head button{flex-shrink:0;padding:6px 9px;font-size:12px}
+.ed-head strong{flex:1;min-width:0;font-size:14px;line-height:1.3;overflow-wrap:anywhere}
+.ed-chip{flex-shrink:0;font-size:10.5px;font-weight:700;border-radius:999px;padding:2px 8px;background:#edf2f0;color:#4b5b55}
+.ed-chip.ok{background:#f0fdf4;color:#166534}
+.ed-chip.warn{background:#fef3c7;color:#92400e}
+.ed-note{background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;border-radius:8px;padding:7px 10px;font-weight:600;font-size:12px;margin-bottom:10px!important;white-space:pre-line}
+.ed-lock{display:flex;flex-direction:column;gap:8px;background:#fffbeb;border:1px solid #fde68a;border-left:4px solid #d97706;border-radius:12px;padding:10px 12px;margin-bottom:10px;color:#713f12;font-size:12.5px}
+.ed-quiet{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 2px 8px}
+.ed-bar{height:6px;border-radius:99px;background:#ece9fb;overflow:hidden}
+.ed-bar i{display:block;height:100%;width:0;background:var(--purple);transition:width .3s}
+#edProgress,#edVoiceBusy{display:flex;flex-direction:column;gap:5px}
+.ed-render{border-color:var(--purple-border)}
+.ed-render video{width:100%;border-radius:8px;background:#000;aspect-ratio:16/9}
+.ed-render .primary{flex:1 1 160px}
+.ed-error{color:var(--red);font-size:12px;font-weight:600;white-space:pre-line}
+.ed-backdrop{z-index:1000}
+.ed-modal{background:#fff;border-radius:12px;width:100%;max-width:420px;max-height:88vh;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:10px;border:1px solid var(--line);box-shadow:0 20px 25px -5px rgba(0,0,0,.25)}
+.ed-modal strong{font-size:14px}
+.ed-voice{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;cursor:pointer;font-size:12.5px}
+.ed-voice.on{border-color:var(--purple);background:var(--purple-soft)}
+.ed-voice input{width:auto;margin:0;accent-color:var(--purple)}
+.ed-voice-name{flex:1;font-weight:600;min-width:0}
+.ed-voice-cost{color:var(--muted);font-size:11.5px;text-align:right}
+.ed-voice.disabled{opacity:.6;cursor:not-allowed}
+#editView button:focus-visible,#editView input:focus-visible,#editView select:focus-visible{outline:2px solid var(--purple);outline-offset:2px}
+.pylon-article-item:has(.pylon-edit-btn){flex-wrap:wrap}
+.pylon-article-item:has(.pylon-edit-btn) .pylon-article-title{flex:1 1 100%}
+.pylon-article-item:has(.pylon-edit-btn) .pylon-load-script-btn{margin-left:auto}
+.pylon-edit-btn{flex-shrink:0;padding:5px 9px;font-size:10.5px;font-weight:600;background:#fff;border:1px solid var(--purple-border);border-radius:6px;color:var(--purple2);white-space:nowrap;cursor:pointer}
+.pylon-edit-btn:hover{background:var(--purple-soft)}

@@ -35,6 +35,9 @@ function switchView(name) {
   $('#pylonArticlesView').hidden = !isRecorded;
   if ($('#createView')) $('#createView').hidden = !isCreate;
   if (isCreate && typeof window.onCreateViewShown === 'function') window.onCreateViewShown();
+  const isEdit = name === 'edit';
+  if ($('#editView')) $('#editView').hidden = !isEdit;
+  if (typeof window.onEditViewShown === 'function') window.onEditViewShown(isEdit);
 
   $$('.tab').forEach((tab) => {
     const v = tab.dataset.view;
@@ -687,6 +690,9 @@ function renderPylonArticles() {
         const loadBtnHtml = article.linkedScript
           ? `<button type="button" class="pylon-load-script-btn" title="Load this walkthrough's script into the editor">📂 Load script</button>`
           : '';
+        const editBtnHtml = article.linkedScript && window.studioEdit?.enabled
+          ? `<button type="button" class="pylon-edit-btn" title="Open this video in the slide review to change it">✎ Edit</button>`
+          : '';
         const driveId = driveIdFromUrl(article.driveVideoUrl);
         const driveLinkHtml = article.driveVideoUrl
           ? `<a href="#" class="drive-article-link" target="_blank" rel="noopener noreferrer" title="Open the video in Google Drive" ${driveId ? `data-drive-id="${esc(driveId)}"` : ''} data-ready-label="Drive" data-processing-label="Drive · processing…" data-ready-title="Open the video in Google Drive"><span class="link-icon-badge badge-google">G</span> <span class="drive-link-label">Drive</span></a>`
@@ -696,7 +702,7 @@ function renderPylonArticles() {
           <span class="badge ${statusClass}">${statusLabel}</span>
           ${driftBadgeHtml(article.linkedScript)}
           ${driveLinkHtml}
-          ${loadBtnHtml}
+          ${loadBtnHtml}${editBtnHtml}
         `;
         item.querySelector('.pylon-article-title').onclick = (e) => {
           e.preventDefault();
@@ -706,6 +712,8 @@ function renderPylonArticles() {
         if (driveLink) driveLink.onclick = (e) => { e.preventDefault(); chrome.tabs.create({ url: article.driveVideoUrl }); };
         const loadBtn = item.querySelector('.pylon-load-script-btn');
         if (loadBtn) loadBtn.onclick = (e) => { e.preventDefault(); openScript(article.linkedScript); };
+        const editBtn = item.querySelector('.pylon-edit-btn');
+        if (editBtn) editBtn.onclick = (e) => { e.preventDefault(); window.studioEdit.open(article.linkedScript, cleanTitle); };
         moduleBody.appendChild(item);
       }
     }

@@ -1,7 +1,10 @@
 // Studio v2 (KBS_STUDIO_V2=1): the slide review (M3). One component, mounted by the Record tab when a Motion draft is
 // ready (window.onMotionDraftReady, called once by draft.js) and, in M4, by Edit for a saved video:
 //   const handle = await window.StudioReview.mount(host, { id, mode: 'draft' | 'saved', onSaved, onDismiss, onClose });
-//   handle -> { flush, dispose, select, reload, pause }
+//   handle -> { flush, dispose, select, reload, pause, save, lock }
+// Options for a host that owns its own render/close controls (the Edit tab, M4): footer:false hides the review's footer;
+// handle.save() runs the footer's Save and resolves true once saved; handle.lock(sentence|null) marks the narration as
+// locked (whole-video voice needed): the boxes of unedited lines are disabled with the sentence, and no line is voiced.
 // Talks only to the bridge's review routes (tools/motion-review.mjs): GET/DELETE /motion/:id, POST spec, voice/:sceneId,
 // slides, undo, save. Every change carries the latest { revision, version } and a fresh operationId; a request whose
 // answer was lost is retried with the SAME operationId (Retry), so it is never applied or charged twice.
@@ -107,6 +110,7 @@
     const patches = new Map();              // sceneId ('' = the spec itself) -> Map(field -> { value, gen })
     const voiceNotes = new Map();           // sceneId -> sentence about its last voicing
     let notice = { text: '', retry: false, reload: false }, nameError = '', savedNote = '';
+    let lockText = '';                      // the bridge's narration lock sentence (M4); no line is voiced while set
     const player = { ready: false, timeline: null, t: 0, playing: false, scene: null, version: null, blocked: false, lastPlay: null, bounded: false, showVideo: false };
 
     host.innerHTML = SHELL;
@@ -114,6 +118,7 @@
     const root = host.querySelector('.rv-review');
     const q = (name) => root.querySelector(`[data-rv="${name}"]`);
     const frame = q('frame'), video = q('video');
+    if (opts.footer === false) root.querySelector('.rv-foot').hidden = true;   // the host (Edit tab) has its own controls
 
     // ---------- talking to the bridge ----------
     const P = (suffix = '') => `/motion/${enc(id)}${suffix}`;
@@ -232,6 +237,7 @@
       return enqueue(() => {
         const scene = st.spec.scenes.find((s) => s.id === sceneId);
         if (!scene || scene.type !== 'step' || !needsVoice(scene)) return null;
+        if (lockText) return null;                       // locked: never asked again (the bridge would refuse it)
         const body = tokens();
         voicing = sceneId; paint();
         storage()?.set({ motionReviewPending: { id, kind: 'voice', sceneId, operationId: body.operationId } })?.catch?.(() => {});
@@ -242,6 +248,7 @@
           failed: async (e) => {
             if (e.network) return false;                     // the answer was lost: Retry repeats the same operation
             settle();
+            if (e.code === 'voice_locked') lockText = e.message.replace(/^This line was not voiced\.\s*/, '');
             voiceNotes.set(sceneId, e.message);
             say(e.message);
             try { const g = await call(P()); if (!disposed && !g.redirect) accept(g); } catch { /* the notice stands */ }
@@ -282,10 +289,11 @@
 
     // ---------- Save / Dismiss / Close ----------
     async function save() {
-      if (saving || !st) return;
+      if (saving || !st) return false;
       saving = true; nameError = ''; say(''); paint();
+      let saved = false;
       try {
-        try { await flush(); } catch { return; }           // the reason is already on screen
+        try { await flush(); } catch { return false; }     // the reason is already on screen
         await enqueue(async () => {
           let r;
           try {
@@ -298,12 +306,13 @@
               },
             });
           } catch { return; }
-          await pollSave(r.save?.operationId || r.operationId);
+          saved = (await pollSave(r.save?.operationId || r.operationId)) === true;
         });
-      } finally {
+      } catch { /* the reason is on screen */ } finally {
         saving = false; setBusy(''); paint();
         if (nameError && !disposed) q('titleText').focus();   // the name to change is the title
       }
+      return saved;
     }
     async function pollSave(op) {
       const deadline = Date.now() + 30 * 60e3;
@@ -322,7 +331,7 @@
           savedNote = `Saved on this Mac as ${id}. Nothing was published.`;
           paint();
           try { await opts.onSaved?.(id, saved); } catch (e) { console.warn('onSaved failed', e); }
-          return;
+          return true;
         }
         const s = g.save;
         if (s && (!op || s.operationId === op)) {
@@ -331,7 +340,7 @@
           if (s.status === 'done' && !g.review?.busy) {
             accept(g); savedNote = `Saved on this Mac as ${id}. Nothing was published.`; paint();
             try { await opts.onSaved?.(id, g); } catch (e) { console.warn('onSaved failed', e); }
-            return;
+            return true;
           }
         }
       }
@@ -511,7 +520,9 @@
         q('clearBox').disabled = !s.target || busyNow;
         q('box').textContent = s.target ? 'Adjust highlight' : 'Add a highlight';
         const pending = (st.review?.pending || []).includes(s.id) || (acked && needsVoice(acked)) || (patched(s.id, 'narration') && needsVoice(s));
-        const note = voicing === s.id ? 'ElevenLabs is voicing this line.' : pending
+        const note = voicing === s.id ? 'ElevenLabs is voicing this line.' : lockText
+          ? (pending ? `This line was not voiced. ${lockText} Put back the words it had to keep its audio.` : lockText)
+          : pending
           ? ((s.narration || '').trim() ? 'This line is not voiced yet. It is voiced in the original voice when you leave the box; the preview does not play the old take.' : 'This line is empty. Its old take is dropped when you leave the box, for free.')
           : voiceNotes.get(s.id) || '';
         q('voiceNote').textContent = note;
@@ -527,6 +538,7 @@
         q('up').disabled = busyNow || !!blocked || idx <= firstStep;
         q('down').disabled = busyNow || !!blocked || idx >= st.spec.scenes.length - 1;
         for (const n of ['narration', 'caption', 'dur', 'zoomMode', 'zoom', 'captionTop', 'transition', 'voiceDelay', 'box']) q(n).disabled = saving;
+        if (lockText && !pending) q('narration').disabled = true;   // an edited line stays editable so its words can be put back
       }
       q('undo').disabled = busyNow || !!blocked || !st.history?.canUndo;
       // costs and charges
@@ -630,7 +642,8 @@
     field('reloadBtn', () => reload(), 'click');
     field('copy', async () => { const s = shown(selected); try { await navigator.clipboard.writeText(s?.narration || ''); say(`${notice.text}\nThis slide's narration was copied.`, { retry: notice.retry, reload: notice.reload }); } catch { /* no clipboard */ } }, 'click');
 
-    const handle = { flush, dispose, select: (sceneId) => select(sceneId), reload, pause,
+    const lock = (text) => { lockText = String(text || ''); paint(); };
+    const handle = { flush, dispose, select: (sceneId) => select(sceneId), reload, pause, save, lock,
       get id() { return id; }, get mode() { return mode; }, get state() { return st; } };
     mounts.set(host, handle);
 

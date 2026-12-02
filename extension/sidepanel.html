@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="create.css">
   <link rel="stylesheet" href="draft.css">
   <link rel="stylesheet" href="review.css">
+  <link rel="stylesheet" href="edit.css">
 </head>
 <body>
   <header>
@@ -30,7 +31,7 @@
       <span class="tool-status" id="bridgeToolStatus"><img class="status-icon" id="bridgeDot" src="icons/status/bridge-disconnected.svg" alt=""><span class="tool-status-label" id="bridgeLabel">Bridge</span><span class="tool-status-tooltip" id="bridgeTooltip">Checking…</span></span>
     </div>
   </header>
-  <nav><button class="tab active" data-view="record">Record <span id="stepCount" hidden></span></button><button class="tab" data-view="toRecord">To Record <span id="toRecordCount" class="badge" hidden></span></button><button class="tab" data-view="recorded">Recorded <span id="pylonArticleCount" class="badge" hidden></span></button><button class="tab tab-create" data-view="create">Create <span class="tab-sparkle" aria-hidden="true">✨</span><span id="createBusyDot" class="create-busy-dot" hidden></span></button><button id="driftUpdatesBtn" class="nav-updates" type="button" title="Proposed video updates from the weekly drift check" hidden>Updates <span id="driftUpdatesCount" class="badge drift-count" hidden></span></button></nav>
+  <nav><button class="tab active" data-view="record">Record <span id="stepCount" hidden></span></button><button class="tab" data-view="toRecord">To Record <span id="toRecordCount" class="badge" hidden></span></button><button class="tab" data-view="recorded">Recorded <span id="pylonArticleCount" class="badge" hidden></span></button><button class="tab" data-view="edit" id="editTab" type="button" hidden>Edit</button><button class="tab tab-create" data-view="create">Create <span class="tab-sparkle" aria-hidden="true">✨</span><span id="createBusyDot" class="create-busy-dot" hidden></span></button><button id="driftUpdatesBtn" class="nav-updates" type="button" title="Proposed video updates from the weekly drift check" hidden>Updates <span id="driftUpdatesCount" class="badge drift-count" hidden></span></button></nav>
 
   <div id="statusBarContainer" class="top-status-container">
     <div id="recordingBanner" class="top-banner recording-banner" hidden>
@@ -199,6 +200,48 @@
         </svg>
       </button>
     </footer>
+  </main>
+
+  <!-- Studio v2 (KBS_STUDIO_V2=1) Edit: reopen a saved video in the slide review, convert a classic one, voice it again,
+       render it (edit.js / edit.css; bridge /motion/open, /motion/:id/revoice-all and the review's routes). Hidden with the flag off. -->
+  <main id="editView" hidden>
+    <section id="edList">
+      <div class="toolbar"><input id="edSearch" type="search" placeholder="Search videos, or type a video's name…" aria-label="Search videos"><button id="edRefresh" class="secondary" type="button">Refresh</button></div>
+      <p id="edListStatus" class="muted" role="status"></p>
+      <div id="edItems"></div>
+    </section>
+    <section id="edGate" class="ed-card" hidden>
+      <strong id="edGateTitle" class="ed-gate-title"></strong>
+      <p id="edGateText"></p>
+      <label id="edGateVoiceRow" class="step-field-label" hidden>Voice<select id="edGateVoice"></select></label>
+      <div id="edGateBar" class="ed-bar" hidden><i id="edGateFill"></i></div>
+      <div class="ed-actions"><button id="edGateGo" class="primary" type="button" hidden></button><button id="edGateAlt" class="secondary" type="button" hidden></button><button id="edGateBack" class="secondary" type="button">&#8249; Videos</button></div>
+    </section>
+    <section id="edOpen" hidden>
+      <div class="ed-head"><button id="edBack" class="secondary" type="button">&#8249; Videos</button><strong id="edTitle"></strong><span id="edChip" class="ed-chip"></span></div>
+      <p id="edNote" class="ed-note" role="status" hidden></p>
+      <div id="edLock" class="ed-lock" hidden><p id="edLockText"></p><div class="ed-actions"><button id="edLockBtn" class="primary" type="button">Voice the whole video again…</button></div></div>
+      <div id="edQuiet" class="ed-quiet" hidden><button id="edVoiceBtn" class="link-btn" type="button" hidden>Use another voice…</button><span id="edVoiceInfo" class="muted"></span></div>
+      <div id="edReview"></div>
+      <section class="ed-card ed-render" aria-label="Render">
+        <p id="edSaveText"></p>
+        <div id="edProgress" hidden><div class="ed-bar"><i id="edFill"></i></div><span id="edPhase" class="muted"></span></div>
+        <video id="edVideo" controls preload="metadata" hidden></video>
+        <div class="ed-actions"><button id="edRender" class="primary" type="button">Render this version</button></div>
+        <p class="muted">Publishing to Drive and Pylon comes in a later version of Studio. Rendering here changes nothing that is published.</p>
+      </section>
+    </section>
+    <div id="edVoice" class="modal-backdrop ed-backdrop" hidden>
+      <div class="ed-modal" role="dialog" aria-modal="true" aria-labelledby="edVoiceTitle">
+        <strong id="edVoiceTitle">Voice the whole video again</strong>
+        <p id="edVoiceWhy" class="muted"></p>
+        <div id="edVoiceList" role="radiogroup" aria-labelledby="edVoiceTitle"></div>
+        <p id="edVoiceCost"></p>
+        <p id="edVoiceError" class="ed-error" role="alert" hidden></p>
+        <div id="edVoiceBusy" hidden><div class="ed-bar"><i id="edVoiceFill"></i></div><span id="edVoicePhase" class="muted"></span></div>
+        <div class="ed-actions"><button id="edVoiceGo" class="primary" type="button" disabled>Voice it again</button><button id="edVoiceCancel" class="secondary" type="button">Close</button></div>
+      </div>
+    </div>
   </main>
 
   <!-- Create ✨: AI slide decks from recorded screenshots (create.js / create.css, bridge /decks) -->
@@ -711,5 +754,6 @@
   <script src="create.js"></script>
   <script src="draft.js"></script>
   <script src="review.js"></script>
+  <script src="edit.js"></script>
 </body>
 </html>
