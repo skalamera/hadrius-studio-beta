@@ -316,6 +316,28 @@ test('a grounded plan with a shape problem gets ONE tool-free repair turn; evide
   }
 });
 
+test('a start route proven by a non-route file gets one grounded route repair; steps must come back unchanged', async (t) => {
+  const srcRoute = () => { const p = plan(); p.start_route_evidence = { ...p.start_route_evidence, file: 'apps/hadrius-app/src/config/nav.ts' }; return p; };
+  {
+    const h = await harness(t);
+    h.replies.push({ text: planReply(srcRoute()) }, { text: planReply(plan()), meta: { model: 'claude-opus-5-5', turns: 4 } });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('awaiting_approval'));
+    assert.deepEqual([h.asks[1].opts.purpose, h.asks[1].opts.tools], ['plan-route', true]);
+    assert.match(h.asks[1].prompt, /pages\/\*\*/);
+    assert.match(g.plan.start_route_evidence.file, /^apps\/hadrius-app\/pages\//);
+    assert.deepEqual(g.modelEvidence.map((e) => e.purpose), ['plan', 'plan-route']);
+  }
+  {
+    const h = await harness(t);
+    const changed = plan(); changed.steps[0].narration = 'Something else entirely.';
+    h.replies.push({ text: planReply(srcRoute()) }, { text: planReply(changed), meta: { model: 'claude-opus-5-5', turns: 4 } });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('failed'));
+    assert.equal(g.error.code, 'ungrounded'); assert.equal(g.plan, null);
+  }
+});
+
 test('approve -> Academy capture -> M2 build (narrate:false, approved lines) -> ready draft in the shared review', async (t) => {
   const h = await harness(t);
   const g = await toApproval(h);

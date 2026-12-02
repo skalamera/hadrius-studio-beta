@@ -30,7 +30,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { extractJson } from './coverage-scan.mjs';
-import { planPrompt, planRepairPrompt, slidePrompt } from './motion-chat-prompts.mjs';
+import { planPrompt, planRepairPrompt, routeRepairPrompt, slidePrompt } from './motion-chat-prompts.mjs';
 import {
   MOTION_MODEL, MOTION_EFFORT, ACADEMY, DRAW_UNAVAILABLE, PolicyError, modelEvidence, modelRefusal, checkMessage, validatePlan, validateQuestions,
   planVersionOf, approvalVersionOf, validateSettings, attachNarration, applyOneSlide, applyAllSlides, slideAnswer, captureFallback, holdSentence,
@@ -241,8 +241,9 @@ export function createMotionChat(deps) {
           // thrown away: no tools, same strict model, and every evidence object must come back byte-identical, so the
           // repair can change wording and shape but never what the plan claims the source says. Ungrounded or
           // off-app plans are never repaired.
-          if (!(e instanceof PolicyError) || e.code !== 'invalid_plan' || signal.aborted) throw e;
-          const fixed = await repairPlan(reply.plan, e.message, ev.turns, signal);
+          const routeOnly = e instanceof PolicyError && e.code === 'ungrounded' && /start route/.test(e.message);
+          if (!(e instanceof PolicyError) || !(e.code === 'invalid_plan' || routeOnly) || signal.aborted) throw e;
+          const fixed = routeOnly ? await repairRoute(reply.plan, e.message, ev.turns, signal) : await repairPlan(reply.plan, e.message, ev.turns, signal);
           if (!fixed) throw e;
           plan = fixed.plan; extra = [fixed.ev];
         }
@@ -265,6 +266,20 @@ export function createMotionChat(deps) {
   }
 
   const evidenceKey = (p) => JSON.stringify([p?.start_route_evidence ?? null, ...(Array.isArray(p?.steps) ? p.steps : []).map((st) => [st?.id ?? null, st?.evidence ?? null])]);
+  // The start route must be proven by apps/hadrius-app/pages/** or a next.config.js rewrite; Claude sometimes cites the
+  // sidebar config or the src/ component instead. One grounded turn (same tools, same strict model) may replace ONLY the
+  // start route and its evidence; every step and its evidence must come back unchanged.
+  const stepsKey = (p) => JSON.stringify((Array.isArray(p?.steps) ? p.steps : []).map((st) => [st?.id ?? null, st?.evidence ?? null, st?.narration ?? null, st?.label ?? null]));
+  async function repairRoute(raw, problem, turns, signal) {
+    let meta = null, text;
+    try { text = await ask(routeRepairPrompt(raw, problem), { signal, onMeta: (m) => { meta = m; }, tools: true, purpose: 'plan-route' }); }
+    catch { return null; }
+    const rev = modelEvidence('plan-route', meta, now());
+    if (!rev.ok) return null;
+    let r; try { r = extractJson(String(text || '')); } catch { return null; }
+    if (r?.kind !== 'plan' || stepsKey(r.plan) !== stepsKey(raw)) return null;
+    try { return { plan: validatePlan(r.plan, { turns: (turns || 0) + (rev.turns || 0) }), ev: rev }; } catch { return null; }
+  }
   async function repairPlan(raw, problem, turns, signal) {
     let meta = null, text;
     try { text = await ask(planRepairPrompt(raw, problem), { signal, onMeta: (m) => { meta = m; }, tools: false, purpose: 'plan-repair' }); }
