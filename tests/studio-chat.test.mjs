@@ -65,6 +65,7 @@ function fakeBridge() {
       ev(c, 'state', 'The slide was changed.', { status: 'applied' });
     } else { c.state = 'refused'; c.error = { code: 'refuse', message: 'This slide was not changed: Claude could not find that button on this screenshot.' }; ev(c, 'state', c.error.message, { status: 'refused' }); }
   };
+  s.seed = (over) => { const c = newChat(over.kind || 'create', over.text || 'Seeded request'); delete over.text; Object.assign(c, over); return c; };
   s.answer = (method, url, body) => {
     s.requests.push({ method, path: url.pathname + url.search, body, at: Date.now() });
     const p0 = url.pathname;
@@ -78,6 +79,22 @@ function fakeBridge() {
     const parts = p0.split('/').slice(2);
     if (parts[0] === 'chat' || (parts[1] === 'slides' && parts[3] === 'chat')) {
       if (s.old) return { status: 404, body: { ok: false, error: 'No rendered video with that name on this Mac.' } };
+      if (parts[0] === 'chat' && parts.length === 1 && method === 'GET') {
+        const kind = url.searchParams.get('kind'), pid = url.searchParams.get('projectId');
+        const clip = (t) => { const x = String(t || '').replace(/\s+/g, ' ').trim(); return x.length <= 80 ? x : `${x.slice(0, 79).replace(/\s+\S*$/, '')}…`; };
+        const rows = Object.values(s.chats).filter((c) => !c.hidden && (!kind || c.kind === kind) && (!pid || c.projectId === pid)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        return { body: { ok: true, enabled: true, more: false, chats: rows.slice(0, 50).map((c) => ({ id: c.id, kind: c.kind, title: clip(c.plan?.title) || clip(c.messages.find((m) => m.role === 'user')?.text) || 'Untitled conversation',
+          state: c.state, revision: c.revision, updatedAt: c.updatedAt, createdAt: c.createdAt, projectId: c.projectId || null, sceneId: c.sceneId || null, messages: c.messages.length,
+          ...(c.kind === 'slide' ? { request: c.messages[0].text, error: c.error?.message || null, changed: c.result?.changed || [], notices: c.result?.warnings || [] } : {}) })) } };
+      }
+      if (parts[0] === 'chat' && parts.length === 2 && method === 'DELETE') {
+        const c = s.chats[parts[1]];
+        if (!c) return { status: 404, body: { ok: false, code: 'not_found', error: 'There is no conversation with that id on this Mac.' } };
+        if (!['ready', 'cancelled', 'failed', 'interrupted', 'applied', 'refused'].includes(c.state)) return { status: 409, body: { ok: false, code: 'busy', error: 'Nothing was removed: this conversation is still working or waiting for you.' } };
+        if (c.revision !== body.revision) return { status: 409, body: { ok: false, code: 'stale', error: 'Nothing was removed: this conversation changed. Reload the list first.' } };
+        c.hidden = true; c.revision++;
+        return { body: { ok: true, id: c.id, revision: c.revision, state: c.state, hidden: true } };
+      }
       if (parts[0] === 'chat' && parts.length === 1) {
         if (body.id) {
           const c = s.chats[body.id];
@@ -117,6 +134,10 @@ function fakeBridge() {
     const [id, action] = parts;
     if (action === 'preview') return { type: 'text/html', body: '<!doctype html><title>Silent preview fixture</title>' };
     if (action === 'img') return { type: 'image/png', raw: PNG };
+    // Save on this Mac: the draft is renamed to its title; the draft id then redirects to the saved name.
+    if (id === DRAFT && s.savedAs && method === 'GET' && !action) return { body: { ok: true, redirect: s.savedAs } };
+    if (id === DRAFT && action === 'save') { s.savedAs = 'Demo'; return { body: { ok: true, operationId: body.operationId || 'op-save', save: { operationId: body.operationId || 'op-save', status: 'running' } } }; }
+    if (s.savedAs && id === s.savedAs && method === 'GET' && !action) return { body: { ...s.project, id: s.savedAs, video: { ...s.project.video, kind: 'saved' } } };
     if (id !== DRAFT) return { status: 404, body: { ok: false, error: 'not found' } };
     const p = s.project;
     if (method === 'GET' && !action) return { body: p };
@@ -386,5 +407,176 @@ test('flag off: the Studio page shows only its notice and no chat route is calle
   assert.equal(await studio.evaluate(() => document.querySelector('#svCreate').hidden && document.querySelector('#svEditor').hidden), true);
   assert.equal(bridge.requests.filter((r) => r.path.includes('/chat')).length, 0);
   assert.deepEqual(env.muts(), []);
+  assert.deepEqual(env.errors, []);
+});
+
+// ---------------------------------------------------------------- past chats and persisted history
+const ago = (min) => new Date(Date.now() - min * 60e3).toISOString();
+const HIST = (name) => path.join(SHOTS, `chathist-${name}.png`);
+const GONE = 'That video is no longer on this Mac under this name. If it was saved, open it from the Library under its new name; if it was dismissed, it is gone. Nothing was changed.';
+const LONG = 'Show how a compliance officer reviews every pending marketing item in the queue, assigns a risk score, and sends it back with comments';
+function seedPast(bridge) {
+  const at = (m) => ({ createdAt: ago(m + 5), updatedAt: ago(m) });
+  const ready = bridge.seed({ text: 'How an admin adds a team member', state: 'ready', plan: structuredClone(PLAN), planVersion: 'pv1', projectId: DRAFT, result: { projectId: DRAFT, spent: 120, notices: [] },
+    progress: { phase: 'Done', steps: PLAN.steps.map((x) => ({ id: x.id, instruction: x.instruction, status: 'done' })), build: { phase: 'Done', lines: { done: 3, total: 3 }, spent: 120 } }, ...at(130) });
+  ready.messages.push({ role: 'assistant', kind: 'plan', text: 'Here is the plan.', at: ago(140) }, { role: 'user', kind: 'approval', text: 'Approved the plan and settings.', at: ago(139) });
+  const evilPlan = { ...structuredClone(PLAN), title: `${EVIL} Export the audit log` };
+  const waiting = bridge.seed({ text: 'Show how to export the audit log as CSV', state: 'awaiting_approval', plan: evilPlan, planVersion: 'pv7abcdef', revision: 3,
+    progress: { phase: 'Waiting for your approval', steps: PLAN.steps.map((x) => ({ id: x.id, instruction: x.instruction, status: 'pending' })) }, ...at(60 * 26) });
+  waiting.messages.push({ role: 'assistant', kind: 'questions', text: 'Which role: admin or employee?', questions: ['Which role: admin or employee?'], at: ago(60 * 27) },
+    { role: 'user', text: 'admin', at: ago(60 * 26 + 30) }, { role: 'assistant', kind: 'plan', text: 'Here is the plan. Check the steps and narration, choose the settings, then approve it to start the capture in Hadrius Academy.', at: ago(60 * 26) });
+  const failed = bridge.seed({ text: LONG, state: 'failed', error: { code: 'source_unavailable', message: 'Nothing was planned: the Hadrius source code (the codebase MCP) could not be reached, so a plan would not be grounded. Try again when it is back.' }, ...at(60 * 24 * 3) });
+  const gone = bridge.seed({ text: 'How to send an attestation campaign', state: 'ready', plan: { ...structuredClone(PLAN), title: 'Send an attestation campaign' }, projectId: 'd00000000dead', result: { projectId: 'd00000000dead', notices: [] }, ...at(60 * 24 * 9) });
+  const slide = bridge.seed({ kind: 'slide', text: 'Zoom in on Save', state: 'applied', projectId: DRAFT, sceneId: 's02', ...at(10) });
+  return { ready, waiting, failed, gone, slide };
+}
+
+test('Past chats: list (newest first, chips, escaped titles), open an old conversation with its history and plan, reload restores it, Open video, Remove, New conversation keeps it', async (t) => {
+  const bridge = fakeBridge(), seeded = seedPast(bridge), env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => window.studioChat && !document.querySelector('#svCreate').hidden && document.querySelector('#ccPast'));
+  assert.equal(await studio.locator('#ccHero').isVisible(), true);
+  assert.equal(await studio.locator('#ccPast').isVisible(), true, 'the button is in the header even with no conversation');
+  await studio.click('#ccPast');
+  await until(studio, () => document.querySelectorAll('#ccHistList .cc-hist-item').length === 4);
+  assert.ok(bridge.requests.some((r) => r.method === 'GET' && r.path === '/motion/chat?kind=create'));
+  const rows = await studio.$$eval('#ccHistList .cc-hist-item', (li) => li.map((x) => ({ id: x.dataset.id, name: x.querySelector('.cc-hist-name').textContent, chip: x.querySelector('.cc-state-chip').textContent,
+    time: x.querySelector('.cc-hist-time').textContent, acts: [...x.querySelectorAll('.cc-hist-acts button')].map((b) => b.textContent) })));
+  assert.deepEqual(rows.map((r) => r.id), [seeded.ready.id, seeded.waiting.id, seeded.failed.id, seeded.gone.id], 'newest first; the slide chat is not listed');
+  assert.deepEqual(rows.map((r) => r.chip), ['Ready', 'Waiting for you', 'Failed', 'Ready']);
+  assert.deepEqual(rows.map((r) => r.time.replace(/^[A-Z][a-z]{2} \d+$/, 'DATE')), ['2 h ago', 'yesterday', '3 days ago', 'DATE']);
+  assert.equal(rows[1].name, `${EVIL} Export the audit log`, 'the title is text');
+  assert.ok(rows[2].name.length <= 80 && rows[2].name.endsWith('…'), rows[2].name);
+  assert.deepEqual(rows[0].acts, ['Open video', 'Remove from list']);
+  assert.deepEqual(rows[1].acts, [], 'a conversation waiting for you cannot be removed');
+  assert.equal(await studio.evaluate(() => document.querySelectorAll('#ccHistory img').length), 0);
+  assert.equal(await studio.evaluate(() => window.__xss), undefined);
+  await shots(studio, 'past-list');
+  await studio.screenshot({ path: HIST('list') });
+  // open the one waiting for approval: its whole history, the plan and the settings
+  const getsBefore = chatGets(bridge).length;
+  await studio.click(`#ccHistList [data-id=${seeded.waiting.id}] .cc-hist-open`);
+  await until(studio, () => document.querySelector('#ccHistory').hidden && !document.querySelector('#ccPlan').hidden && document.querySelector('#ccVoice')?.options.length === 2);
+  const log = await studio.$$eval('#ccLog .cc-msg', (m) => m.map((x) => x.textContent));
+  assert.equal(log.length, 4);
+  assert.match(log[0], /^Show how to export the audit log as CSV$/);
+  assert.match(log[1], /Which role: admin or employee\?/);
+  assert.equal(log[2], 'admin');
+  assert.match(log[3], /Here is the plan/);
+  assert.equal(await studio.locator('.cc-plan .cc-title').textContent(), `${EVIL} Export the audit log`);
+  assert.equal(await studio.evaluate(() => document.querySelectorAll('#ccPlan img, #ccLog img').length), 0);
+  assert.equal(await studio.evaluate(() => window.__xss), undefined);
+  assert.equal(await studio.locator('#ccSend').isDisabled(), false, 'a plan waiting for approval accepts a message');
+  assert.equal(await env.sw.evaluate(async () => (await chrome.storage.local.get('studioChat')).studioChat.id), seeded.waiting.id);
+  await sleep(2200);
+  assert.equal(chatGets(bridge).length, getsBefore + 1, 'one full read, no polling while waiting for approval');
+  await shots(studio, 'past-opened');
+  await studio.screenshot({ path: HIST('opened') });
+  // a reload restores it from the bridge (full history, not just the id)
+  await studio.reload();
+  await until(studio, () => document.querySelectorAll('#ccLog .cc-msg').length === 4 && !document.querySelector('#ccPlan').hidden && document.querySelector('.cc-plan .cc-title'));
+  assert.ok(bridge.requests.filter((r) => r.path === `/motion/chat/${seeded.waiting.id}`).length >= 2, 'read again in full after the reload');
+  assert.equal(await studio.locator('.cc-plan .cc-title').textContent(), `${EVIL} Export the audit log`);
+  // the list marks the open one; the failed one opens with its sentence and can be continued
+  await studio.click('#ccPast');
+  await until(studio, () => document.querySelector('#ccHistList .cc-hist-item.current .cc-hist-now')?.textContent === 'Open now');
+  assert.equal(await studio.$eval('#ccHistList .cc-hist-item.current', (x) => x.dataset.id), seeded.waiting.id);
+  // a ready conversation whose draft is gone: a plain sentence, the Editor is not opened
+  await studio.click(`#ccHistList [data-id=${seeded.gone.id}] .cc-hist-video`);
+  await until(studio, () => !document.querySelector('#ccHistNote').hidden);
+  assert.equal(await studio.locator('#ccHistNote').textContent(), GONE);
+  assert.equal(await studio.evaluate(() => document.querySelector('#svEditor').hidden), true);
+  await studio.screenshot({ path: HIST('gone') });
+  // Remove from list: DELETE with revision + requestId; the journal stays on the bridge
+  await studio.click(`#ccHistList [data-id=${seeded.gone.id}] .cc-hist-remove`);
+  await until(studio, (id) => !document.querySelector(`#ccHistList [data-id=${id}]`) && document.querySelectorAll('#ccHistList .cc-hist-item').length === 3, seeded.gone.id);
+  const del = env.muts().at(-1);
+  assert.deepEqual([del.method, del.path, Object.keys(del.body).sort(), del.body.revision], ['DELETE', `/motion/chat/${seeded.gone.id}`, ['requestId', 'revision'], 1]);
+  assert.ok(bridge.chats[seeded.gone.id], 'the conversation itself is kept');
+  // a ready one: opening it does not jump to the Editor; its Open video does
+  await studio.click(`#ccHistList [data-id=${seeded.ready.id}] .cc-hist-open`);
+  await until(studio, () => document.querySelector('#ccLog .cc-ok') && document.querySelector('#ccHistory').hidden);
+  await sleep(800);
+  assert.equal(await studio.evaluate(() => document.querySelector('#svEditor').hidden), true, 'not reopened by itself');
+  assert.match(await text(studio, '#ccLog'), /How an admin adds a team member[\s\S]*Approved the plan and settings[\s\S]*ready to review/);
+  assert.equal(await studio.locator('.cc-progress .cc-title').textContent(), 'Add a team member');
+  assert.equal(await studio.locator('#ccNew').isVisible(), true);
+  // New conversation: the old one stays in Past chats
+  await studio.click('#ccNew');
+  assert.equal(await studio.locator('#ccHero').isVisible(), true);
+  await studio.click('#ccPast');
+  await until(studio, (id) => document.querySelector(`#ccHistList [data-id=${id}]`) && !document.querySelector('#ccHistList .cc-hist-item.current'), seeded.ready.id);
+  await studio.click(`#ccHistList [data-id=${seeded.ready.id}] .cc-hist-video`);
+  await until(studio, () => !document.querySelector('#svEditor').hidden && window.studioCurrentReview()?.id === 'd0123456789ab');
+  // back on Create: a new conversation goes to the top as Planning, and continuing the failed one is allowed
+  await studio.evaluate(() => { location.hash = '#create'; });
+  await until(studio, () => !document.querySelector('#svCreate').hidden);
+  await studio.fill('#ccText', 'How to approve a trade pre-clearance');
+  await studio.click('#ccSend');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  const fresh = bridge.last;
+  await studio.click('#ccPast');
+  await until(studio, (id) => document.querySelector('#ccHistList .cc-hist-item')?.dataset.id === id, fresh.id);
+  assert.equal(await studio.$eval('#ccHistList .cc-hist-item .cc-state-chip', (x) => x.textContent), 'Planning');
+  bridge.fail('failed', 'Nothing was planned: try again.', fresh);
+  await studio.click(`#ccHistList [data-id=${seeded.failed.id}] .cc-hist-open`);
+  await until(studio, () => /codebase MCP/.test(document.querySelector('#ccLog .cc-err')?.textContent || ''));
+  await studio.fill('#ccText', 'Try again please');
+  await studio.click('#ccSend');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  assert.deepEqual([env.muts().at(-1).body.id, env.muts().at(-1).body.revision], [seeded.failed.id, 1]);
+  assert.ok(env.escaped.filter((x) => x.includes('127.0.0.1:8787')).length === 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('Editor slide chat history: moves with a draft saved under a new name, and is read from the bridge when this browser has none', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page(`studio.html#editor=${DRAFT}`);
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#svStrip .rv-thumb').length === 3 && !document.querySelector('[data-rv=describeText]').disabled);
+  await studio.click('#svStrip .rv-thumb:nth-child(2)');
+  await studio.fill('#scText', `Zoom in ${EVIL}`);
+  await studio.press('#scText', 'Enter');
+  await until(studio, () => document.querySelector('#scLog .cc-thinking'));
+  bridge.finishSlide('applied');
+  await until(studio, () => /Changed: highlight, zoom/.test(document.querySelector('#scLog').textContent));
+  assert.equal(await studio.evaluate(() => window.__xss), undefined);
+  assert.deepEqual(await env.sw.evaluate(async () => Object.keys((await chrome.storage.local.get('studioSlideChats')).studioSlideChats)), [DRAFT]);
+  // Save on this Mac renames the draft to "Demo"
+  await studio.evaluate(() => window.studioCurrentReview().save());
+  await until(studio, () => window.studioCurrentReview()?.id === 'Demo');
+  await until(studio, () => document.querySelectorAll('#scLog .cc-msg').length === 2);
+  for (let i = 0; i < 20; i++) { const keys = await env.sw.evaluate(async () => Object.keys((await chrome.storage.local.get('studioSlideChats')).studioSlideChats || {})); if (keys.join() === 'Demo') break; await sleep(250); }
+  const store = await env.sw.evaluate(async () => (await chrome.storage.local.get('studioSlideChats')).studioSlideChats);
+  assert.deepEqual(Object.keys(store), ['Demo'], 'the history moved to the saved name');
+  assert.equal(store.Demo.length, 1);
+  assert.deepEqual([store.Demo[0].projectId, store.Demo[0].text, store.Demo[0].state], ['Demo', `Zoom in ${EVIL}`, 'applied']);
+  assert.match(await text(studio, '#scLog'), /Slide 2Zoom in <img[\s\S]*Changed: highlight, zoom/);
+  // A fresh browser profile with nothing stored: the draft's slide chats come from the bridge.
+  const bridge2 = fakeBridge();
+  bridge2.seed({ kind: 'slide', text: 'Move the caption to the top', state: 'applied', projectId: DRAFT, sceneId: 's03', result: { changed: ['captionTop'], warnings: [] }, createdAt: ago(30), updatedAt: ago(29) });
+  bridge2.seed({ kind: 'slide', text: 'Click Save for me', state: 'refused', projectId: DRAFT, sceneId: 's01', error: { message: 'This slide was not changed: Claude could not find that button on this screenshot.' }, createdAt: ago(20), updatedAt: ago(19) });
+  bridge2.seed({ kind: 'slide', text: 'Other video', state: 'applied', projectId: 'Other', sceneId: 's01', createdAt: ago(10), updatedAt: ago(9) });
+  const env2 = await launch(t, bridge2);
+  const s2 = await env2.page(`studio.html#editor=${DRAFT}`);
+  await until(s2, () => window.studioCurrentReview()?.state && document.querySelectorAll('#scLog .cc-msg').length === 4);
+  assert.ok(bridge2.requests.some((r) => r.path === `/motion/chat?kind=slide&projectId=${DRAFT}`));
+  const hist = await s2.$$eval('#scLog .cc-msg', (x) => x.map((m) => m.textContent));
+  assert.match(hist[0], /^Slide 3Move the caption to the top$/);
+  assert.match(hist[1], /^Changed: caption position/);
+  assert.match(hist[2], /^Slide 1Click Save for me$/);
+  assert.match(hist[3], /^This slide was not changed: Claude could not find that button/);
+  assert.deepEqual(env.errors, []);
+  assert.deepEqual(env2.errors, []);
+});
+
+test('Past chats on an older bridge without the list route: a plain sentence', async (t) => {
+  const bridge = fakeBridge(); bridge.old = true;
+  const env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => window.studioChat && document.querySelector('#ccPast'));
+  await studio.click('#ccPast');
+  await until(studio, () => document.querySelector('#ccHistList .cc-hist-err'));
+  assert.equal(await text(studio, '#ccHistList .cc-hist-err'), 'Past chats need the bridge updated. Restart it to see them.');
+  await studio.keyboard.press('Escape');
   assert.deepEqual(env.errors, []);
 });

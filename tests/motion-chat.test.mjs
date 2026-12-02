@@ -200,6 +200,9 @@ test('describe -> clarify -> answer -> grounded plan; nothing is captured before
   assert.equal(paged.body.events.length, 1);
   assert.equal(fs.readFileSync(path.join(h.root, 'out', '_motion', '_chats', g.id, 'chat.json'), 'utf8'), before);
   assert.equal(paged.body.requests, undefined, 'request fingerprints are not shown');
+  const past = (await h.call('GET', '/motion/chat?kind=create')).body;
+  assert.deepEqual(past.chats.map((c) => [c.id, c.title, c.state, c.messages]), [[g.id, 'Assign a risk score', 'awaiting_approval', g.messages.length]]);
+  assert.equal(fs.readFileSync(path.join(h.root, 'out', '_motion', '_chats', g.id, 'chat.json'), 'utf8'), before, 'the list is read-only');
 });
 
 test('requestId: an exact retry answers once; the same id with another body is a conflict', async (t) => {
@@ -435,7 +438,8 @@ test('route matrix: unknown sub-routes, malformed ids and encodings, extra field
   const h = await harness(t);
   const cases = [
     ['GET', '/motion/chat/nope', undefined, 404], ['GET', '/motion/chat/c0123456789ab', undefined, 404], ['GET', '/motion/chat/c0123456789ab/extra', undefined, 404],
-    ['POST', '/motion/chat/c0123456789ab/delete', {}, 404], ['GET', '/motion/chat', undefined, 404], ['POST', '/motion/chat/%E0%A4%A/approve', {}, 400],
+    ['POST', '/motion/chat/c0123456789ab/delete', {}, 404], ['GET', '/motion/chat', undefined, 200], ['GET', '/motion/chat?kind=nope', undefined, 400], ['DELETE', '/motion/chat', {}, 404],
+    ['DELETE', '/motion/chat/c0123456789ab', { revision: 1, requestId: rid() }, 404], ['PUT', '/motion/chat/c0123456789ab', {}, 404], ['POST', '/motion/chat/%E0%A4%A/approve', {}, 400],
     ['POST', '/motion/chat', { message: 'x', requestId: 'not-a-uuid' }, 400], ['POST', '/motion/chat', { message: 'x', requestId: rid(), voice: VOICE }, 400],
     ['POST', '/motion/chat', { message: '', requestId: rid() }, 400], ['POST', '/motion/chat', { message: 'token: abcdefghijkl', requestId: rid() }, 400],
     ['GET', '/motion/Demo/slides/s01/chat', undefined, 404], ['POST', '/motion/Nope/slides/s01/chat', { projectRevision: 0, projectVersion: 'x', message: 'm', requestId: rid() }, 404],

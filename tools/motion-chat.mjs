@@ -7,6 +7,8 @@
 //   GET  /motion/chat/:id[?after=<seq>]   the conversation, its plan, progress and events (no model, browser or network)
 //   POST /motion/chat/:id/approve         { revision, planVersion, settings:{language,voice,output,module}, requestId }
 //   POST /motion/chat/:id/cancel          { revision, requestId }
+//   GET  /motion/chat[?kind=create|slide][&projectId=<id>]  past conversations, newest first, max 50 (read-only)
+//   DELETE /motion/chat/:id               { revision, requestId }  takes a finished conversation off that list (journal kept)
 //   POST /motion/:id/slides/:sceneId/chat { projectRevision, projectVersion, message, requestId }
 // The bridge dispatches these BEFORE motionOpen, motionReview and motionStudio (owns(u)).
 //
@@ -52,6 +54,20 @@ const readBody = (req) => new Promise((resolve, reject) => {
   req.on('error', reject);
 });
 const exactKeys = (body, allowed) => Object.keys(body).filter((k) => !allowed.includes(k));
+export const LIST_MAX = 50;
+// A past conversation's name: its plan's title, else the first thing the person asked (one line, about 80 characters).
+export function clipTitle(text, max = 80) {
+  const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (t.length <= max) return t;
+  const cut = t.slice(0, max - 1), sp = cut.lastIndexOf(' ');
+  return `${(sp > max * 0.6 ? cut.slice(0, sp) : cut).replace(/[\s,.;:!?-]+$/, '')}…`;
+}
+export function titleOf(c) {
+  const planned = typeof c?.plan?.title === 'string' ? clipTitle(c.plan.title) : '';
+  if (planned) return planned;
+  const first = (Array.isArray(c?.messages) ? c.messages : []).find((m) => m?.role === 'user' && m.kind !== 'approval' && typeof m.text === 'string');
+  return clipTitle(first?.text || '') || 'Untitled conversation';
+}
 
 export function createMotionChat(deps) {
   const { REPO_ROOT, studio, review } = deps;
@@ -520,6 +536,56 @@ export function createMotionChat(deps) {
     return { status: 202, body: ack };
   }
 
+  // ---------- past chats ----------
+  // GET /motion/chat[?kind=create|slide][&projectId=<id>]: the conversations on this Mac, newest first, at most 50. A
+  // summary only (no events, plan body or fingerprints); a damaged or linked journal is skipped, never rewritten.
+  function listChats(u) {
+    const kind = u.searchParams.get('kind');
+    if (kind !== null && kind !== 'create' && kind !== 'slide') return fail(400, 'bad_request', 'The kind must be create or slide.');
+    const pid = u.searchParams.get('projectId');
+    if (pid !== null && (!/^[\w.-]{1,120}$/.test(pid) || /^[._]/.test(pid))) return fail(400, 'bad_request', 'That is not a video id.');
+    const rows = store.list()
+      .filter((c) => (c.kind === 'create' || c.kind === 'slide') && typeof c.state === 'string' && !c.hidden)
+      .filter((c) => (!kind || c.kind === kind) && (pid === null || c.projectId === pid))
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')) || (a.id < b.id ? 1 : -1));
+    const chats = rows.slice(0, LIST_MAX).map((c) => {
+      const msgs = Array.isArray(c.messages) ? c.messages : [];
+      const row = { id: c.id, kind: c.kind, title: titleOf(c), state: c.state, revision: c.revision, updatedAt: c.updatedAt || null, createdAt: c.createdAt || null,
+        projectId: c.projectId || null, sceneId: c.sceneId || null, messages: msgs.length };
+      if (c.kind === 'slide') {
+        const first = msgs.find((m) => m?.role === 'user');
+        Object.assign(row, { request: String(first?.text || '').slice(0, 2000), error: c.error?.message || null,
+          changed: Array.isArray(c.result?.changed) ? c.result.changed : [], notices: [...(c.result?.warnings || []), ...(c.result?.notices || [])].map(String) });
+      }
+      return row;
+    });
+    return { status: 200, body: { ok: true, enabled: true, chats, more: rows.length > LIST_MAX } };
+  }
+
+  // DELETE /motion/chat/:id { revision, requestId }: takes a FINISHED conversation off the list. The journal is kept (it is
+  // only marked hidden) and no project, draft or recording is touched; a conversation still working or waiting is refused.
+  function hide(id, body) {
+    const extra = exactKeys(body, ['revision', 'requestId']);
+    if (extra.length) return fail(400, 'bad_request', `Nothing was removed: the request has fields Studio does not use (${extra.join(', ')}).`);
+    if (!okRequestId(body.requestId) || !Number.isSafeInteger(body.revision)) return fail(400, 'bad_request', 'Nothing was removed: the request does not say which version it removes.');
+    const cur = store.get(id);
+    if (!cur) return fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+    const fp = fingerprint({ route: 'hide', revision: body.revision });
+    const prior = cur.requests?.[body.requestId.toLowerCase()];
+    if (prior) return prior.fingerprint === fp ? { status: 200, body: { ...prior.ack, replayed: true } } : fail(409, 'request_mismatch', 'Nothing was done: that request id was already used for a different request.');
+    if (!TERMINAL.has(cur.state)) return fail(409, 'busy', 'Nothing was removed: this conversation is still working or waiting for you. Finish or cancel it first.');
+    if (cur.revision !== body.revision) return fail(409, 'stale', 'Nothing was removed: this conversation changed. Reload the list first.', { revision: cur.revision });
+    let ack;
+    store.update(id, (c) => {
+      if (c.revision !== body.revision || !TERMINAL.has(c.state)) throw new StoreError(409, 'stale', 'Nothing was removed: this conversation changed. Reload the list first.');
+      c.hidden = true; c.hiddenAt = now();
+      ack = { ok: true, id: c.id, revision: c.revision + 1, state: c.state, hidden: true };
+      c.requests[body.requestId.toLowerCase()] = { fingerprint: fp, ack };
+      return c;
+    });
+    return { status: 200, body: ack };
+  }
+
   // ---------- dispatch ----------
   const rawParts = (u) => u.pathname.replace(/\/+$/, '').split('/').slice(2);
   function owns(u) {
@@ -543,7 +609,11 @@ export function createMotionChat(deps) {
       let out;
       if (parts[0] === 'chat') {
         if (parts.length === 1 && m === 'POST') { const r = await body(); out = r.error || await postChat(r.b); }
-        else if (parts.length === 2 && m === 'GET') {
+        else if (parts.length === 1 && m === 'GET') out = listChats(u);
+        else if (parts.length === 2 && m === 'DELETE') {
+          if (!CHAT_ID.test(parts[1])) out = fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+          else { const r = await body(); out = r.error || hide(parts[1], r.b); }
+        } else if (parts.length === 2 && m === 'GET') {
           if (!CHAT_ID.test(parts[1])) out = fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
           else {
             const c = store.get(parts[1]);

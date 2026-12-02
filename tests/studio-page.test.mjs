@@ -232,10 +232,13 @@ test('New video -> build -> Editor (draft): three columns, strip select and drag
   });
   await until(studio, () => document.querySelector('.sv-frame-host[data-embed=library] iframe')?.contentDocument?.querySelector('.video-kind.motion'));
   assert.equal(await studio.evaluate(() => getComputedStyle(document.querySelector('#edList')).display), 'none', 'one list only');
-  assert.deepEqual(await lib(), [
+  // the articles and the Motion projects arrive separately; wait for the list built from both
+  const want = [
     ['Marketing', '3 videos', ['Saved video|Motion', 'No script|Classic', 'Only Motion|Motion']],
     ['Other', '1 video', ['Stray video|Motion']],
-  ]);
+  ];
+  for (let i = 0; i < 100 && JSON.stringify(await lib()) !== JSON.stringify(want); i++) await sleep(100);
+  assert.deepEqual(await lib(), want);
   await studio.fill('#edSearch', 'stray');
   await until(studio, () => document.querySelector('.sv-frame-host[data-embed=library] iframe').contentDocument.querySelectorAll('.pylon-article-item').length === 1);
   await studio.fill('#edSearch', '');

@@ -5,6 +5,11 @@
 //  - Editor: the slide chat. The left column and the review's "Describe a change" box ask Claude to change the SELECTED
 //    slide's visuals (highlight, zoom, timing, caption position, transition, voice delay). Applied -> the review reloads
 //    and keeps the slide; Undo is the review's own. History is kept per project in chrome.storage.local.
+// Past chats: the header's "Past chats" button lists GET /motion/chat?kind=create (newest first); picking one loads its
+// whole history from the bridge and makes it the active chat (kept in chrome.storage.local, so a reload restores it).
+// A finished one can be taken off the list (DELETE /motion/chat/:id; its journal and video are kept). The slide chat's
+// history moves with a draft saved under a new name, and comes from GET /motion/chat?kind=slide&projectId= when this
+// browser has none stored for the video.
 // Routes (tools/motion-chat.mjs): POST /motion/chat, GET /motion/chat/:id[?after=seq], POST /motion/chat/:id/approve,
 // POST /motion/chat/:id/cancel, POST /motion/:id/slides/:sceneId/chat. One request in flight per poll loop; polling runs
 // only while the bridge is working and stops on a terminal state. Everything Claude wrote is set as text, never HTML.
@@ -36,10 +41,10 @@
   const load = async (key) => { try { return (await local()?.get(key))?.[key] ?? null; } catch { return null; } };
   const keep = (key, value) => { try { local()?.set({ [key]: value })?.catch?.(() => {}); } catch { /* not an extension page */ } };
   const drop = (key) => { try { local()?.remove(key)?.catch?.(() => {}); } catch { /* not an extension page */ } };
-  async function call(path, body) {
+  async function call(path, body, method) {
     let res;
     try {
-      res = await fetch(B() + path, { method: body === undefined ? 'GET' : 'POST', cache: 'no-store',
+      res = await fetch(B() + path, { method: method || (body === undefined ? 'GET' : 'POST'), cache: 'no-store',
         headers: body === undefined ? undefined : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
     } catch { throw Object.assign(new Error(NO_ANSWER), { network: true }); }
     let data = null;
@@ -190,9 +195,146 @@
   }
   function reset() {
     if (cs.chat && ACTIVE.has(cs.chat.state)) return;
+    if (hs.open) setPast(false);
     cs.id = null; cs.chat = null; cs.events = []; cs.lastSeq = 0; cs.opened = null; cs.form = null; cs.planNote = '';
     remember(); note('#ccNote', ''); q('#ccText').value = ''; q('#ccText').placeholder = 'Describe the workflow to record…';
     paint(); q('#ccText').focus();
+  }
+
+  // ---------------------------------------------------------------- past chats (GET /motion/chat?kind=create)
+  // The list is the bridge's (out/_motion/_chats), so a conversation stays there after "New conversation" and in any
+  // browser profile. Every title is set as text.
+  const CHIP = { thinking: ['Planning', 'work'], clarifying: ['Waiting for you', 'wait'], awaiting_approval: ['Waiting for you', 'wait'], capturing: ['Recording', 'work'],
+    drawing: ['Recording', 'work'], building: ['Building', 'work'], cancelling: ['Stopping', 'work'], ready: ['Ready', 'ok'], cancelled: ['Stopped', 'stop'], failed: ['Failed', 'bad'], interrupted: ['Failed', 'bad'] };
+  const FINISHED = new Set(['ready', 'cancelled', 'failed', 'interrupted']);
+  const GONE_VIDEO = 'That video is no longer on this Mac under this name. If it was saved, open it from the Library under its new name; if it was dismissed, it is gone. Nothing was changed.';
+  const hs = { open: false, loading: false, items: null, error: '', more: false, opening: null };
+  function ago(iso) {
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return '';
+    const s = Math.max(0, (Date.now() - t) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+    if (s < 172800) return 'yesterday';
+    if (s < 7 * 86400) return `${Math.floor(s / 86400)} days ago`;
+    const d = new Date(t);
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) });
+  }
+  // A ready chat's draft may have been saved under a new name or dismissed since: say so instead of opening nothing.
+  async function openVideo(pid, sel = '#ccNote') {
+    let r;
+    try { r = await fetch(`${B()}/motion/${enc(pid)}`, { cache: 'no-store' }); }
+    catch { note(sel, 'The bridge did not answer, so the video could not be opened. Try again.', 'warn'); return false; }
+    if (r.status === 404) { note(sel, GONE_VIDEO, 'warn'); return false; }
+    note(sel, '');
+    if (sel === '#ccHistNote') setPast(false);
+    if (typeof window.studioDraftReady === 'function') window.studioDraftReady(pid);
+    return true;
+  }
+  function historyIcon() {
+    const NS = 'http://www.w3.org/2000/svg', s = document.createElementNS(NS, 'svg'), p = document.createElementNS(NS, 'path');
+    for (const [k, v] of [['viewBox', '0 0 16 16'], ['width', '14'], ['height', '14'], ['aria-hidden', 'true']]) s.setAttribute(k, v);
+    for (const [k, v] of [['d', 'M2.6 8a5.4 5.4 0 1 0 1.6-3.8M2.4 1.9v2.6H5M8 4.9V8l2.2 1.4'], ['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '1.5'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) p.setAttribute(k, v);
+    s.append(p);
+    return s;
+  }
+  function mountPast() {
+    const head = q('#svCreate .sv-chat-head');
+    if (!head || q('#ccPast')) return;
+    const b = button('', 'cc-past-btn', () => setPast(!hs.open));
+    b.id = 'ccPast'; b.title = 'Past conversations on this Mac';
+    b.setAttribute('aria-expanded', 'false'); b.setAttribute('aria-controls', 'ccHistory');
+    b.append(historyIcon(), el('span', '', 'Past chats'));
+    const nw = q('#ccNew');
+    if (nw && nw.parentNode === head) head.insertBefore(b, nw); else head.append(b);
+    const host = el('section', 'cc-history'); host.id = 'ccHistory'; host.hidden = true; host.setAttribute('aria-label', 'Past chats');
+    const hh = el('div', 'cc-hist-head');
+    const ht = el('div', 'cc-hist-heading'); ht.append(el('strong', 'cc-hist-title', 'Past chats'), el('span', 'cc-hist-sub', 'Conversations kept on this Mac'));
+    hh.append(ht, button('Close', 'link-btn cc-hist-close', () => { setPast(false); q('#ccPast').focus(); }));
+    const n = el('p', 'cc-note'); n.id = 'ccHistNote'; n.hidden = true;
+    const ul = el('ul', 'cc-hist-list'); ul.id = 'ccHistList';
+    host.append(hh, n, ul);
+    host.addEventListener('keydown', (e) => { if (e.key === 'Escape') { setPast(false); q('#ccPast').focus(); } });
+    head.after(host);
+  }
+  function setPast(open) {
+    const host = q('#ccHistory'), b = q('#ccPast');
+    if (!host || !b) return;
+    hs.open = open;
+    host.hidden = !open; b.setAttribute('aria-expanded', String(open)); b.classList.toggle('on', open);
+    if (!open) return;
+    const head = q('#svCreate .sv-chat-head');
+    host.style.top = `${head ? head.offsetTop + head.offsetHeight : 44}px`;
+    note('#ccHistNote', '');
+    loadPast();
+  }
+  async function loadPast() {
+    hs.loading = true; hs.error = ''; paintPast();
+    try { const r = await call('/motion/chat?kind=create'); hs.items = Array.isArray(r.chats) ? r.chats : []; hs.more = !!r.more; }
+    catch (e) { hs.items = null; hs.error = e.old || (e.status === 404 && e.code === 'not_found') ? 'Past chats need the bridge updated. Restart it to see them.' : e.message; }
+    finally { hs.loading = false; paintPast(); }
+  }
+  function paintPast() {
+    const ul = q('#ccHistList');
+    if (!ul || !hs.open) return;
+    const rows = [];
+    if (hs.error) rows.push(el('li', 'cc-hist-empty cc-hist-err', hs.error));
+    else if (!hs.items) rows.push(el('li', 'cc-hist-empty', 'Loading past chats…'));
+    else if (!hs.items.length) rows.push(el('li', 'cc-hist-empty', 'No past conversations on this Mac yet. Each conversation you start is kept here.'));
+    for (const x of hs.error ? [] : hs.items || []) {
+      const cur = x.id === cs.id;
+      const li = el('li', `cc-hist-item${cur ? ' current' : ''}`);
+      li.dataset.id = x.id;
+      const open = button('', 'cc-hist-open', () => openPast(x.id));
+      open.title = x.title || '';
+      open.disabled = !!hs.opening || cs.sending;
+      if (cur) open.setAttribute('aria-current', 'true');
+      const [label, tone] = CHIP[x.state] || [String(x.state || 'Unknown'), 'stop'];
+      const meta = el('span', 'cc-hist-meta');
+      meta.append(el('span', `cc-state-chip cc-chip-${tone}`, label), el('span', 'cc-hist-time', ago(x.updatedAt)));
+      if (cur) meta.append(el('span', 'cc-hist-now', 'Open now'));
+      if (hs.opening === x.id) meta.append(el('span', 'cc-hist-now', 'Opening…'));
+      open.append(el('span', 'cc-hist-name', x.title || 'Untitled conversation'), meta);
+      li.append(open);
+      const acts = el('div', 'cc-hist-acts');
+      if (x.state === 'ready' && x.projectId) acts.append(button('Open video', 'link-btn cc-hist-video', () => openVideo(x.projectId, '#ccHistNote')));
+      if (FINISHED.has(x.state) && !cur) acts.append(button('Remove from list', 'link-btn cc-hist-remove', () => removePast(x)));
+      if (acts.children.length) li.append(acts);
+      rows.push(li);
+    }
+    if (hs.more) rows.push(el('li', 'cc-hist-empty', 'Only the 50 most recent conversations are listed.'));
+    ul.replaceChildren(...rows);
+  }
+  // Loads the whole conversation from the bridge and makes it the active one (stored, so a reload brings it back).
+  async function openPast(id) {
+    if (hs.opening || cs.sending) return;
+    if (id === cs.id) { setPast(false); return; }
+    hs.opening = id; paintPast();
+    let data;
+    try { data = await call(`/motion/chat/${enc(id)}`); }
+    catch (e) { note('#ccHistNote', e.code === 'not_found' ? 'That conversation is no longer on this Mac.' : e.message, e.network || e.old ? 'warn' : 'err'); return; }
+    finally { hs.opening = null; paintPast(); }
+    retryIds.delete('send'); retryIds.delete('approve'); retryIds.delete('cancel');
+    // A ready video is not opened again by itself: it was already opened when it finished ("Open video" opens it).
+    Object.assign(cs, { id, chat: null, events: [], lastSeq: 0, opened: data.result?.projectId || null, form: null, lists: null, listsFor: null, planNote: '', planSig: '', logSig: '', rightSig: '' });
+    merge(data, true);
+    remember();
+    note('#ccNote', ''); q('#ccText').value = '';
+    setPast(false);
+    paint(); poll();
+  }
+  async function removePast(x) {
+    const body = { revision: x.revision };
+    try {
+      await call(`/motion/chat/${enc(x.id)}`, { ...body, requestId: requestIdFor(`hide:${x.id}`, body) }, 'DELETE');
+      retryIds.delete(`hide:${x.id}`);
+      note('#ccHistNote', '');
+    } catch (e) {
+      if (!e.network) retryIds.delete(`hide:${x.id}`);
+      note('#ccHistNote', e.old || (e.code === 'not_found' && !/conversation/.test(e.message)) ? 'Removing past chats needs the bridge updated. Restart it first.' : e.message, e.network ? 'warn' : 'err');
+    }
+    await loadPast();
   }
 
   // The settings lists (GET /voices, POST /resolve-module), loaded once per plan.
@@ -216,6 +358,7 @@
     const c = cs.chat, log = q('#ccLog');
     q('#ccHero').hidden = !!c; log.hidden = !c;
     q('#ccNew').hidden = !c || ACTIVE.has(c.state);
+    if (q('#ccPast')) q('#ccPast').disabled = cs.sending;
     if (c?.model?.name) q('#ccModel').textContent = `${/opus-5-5/.test(c.model.name) ? 'Claude Opus 5.5' : c.model.name} · ${c.model.effort || 'high'} effort`;
     const busy = cs.sending || (c && ACTIVE.has(c.state));
     q('#ccSend').disabled = busy; q('#ccText').disabled = !!(c && ACTIVE.has(c.state));
@@ -266,7 +409,7 @@
         const box = el('div', 'cc-msg cc-ok');
         box.append(el('p', '', 'The video is ready to review in the Editor. Nothing was published.'));
         for (const n of c.result?.notices || []) box.append(el('p', 'cc-hint', sentence(n)));
-        if (c.result?.projectId) box.append(button('Open it in the Editor', 'secondary cc-open', () => window.studioDraftReady?.(c.result.projectId)));
+        if (c.result?.projectId) box.append(button('Open it in the Editor', 'secondary cc-open', () => openVideo(c.result.projectId)));
         items.push(box);
       }
       log.replaceChildren(...items);
@@ -447,7 +590,7 @@
       x.disabled = c.state === 'cancelling' || cs.acting; row.append(x);
       row.append(el('span', 'cc-hint', c.state === 'building' ? 'Cancel stops the build. Characters already voiced stay charged.' : 'Cancel stops the capture. Nothing is published.'));
     }
-    if (c.state === 'ready' && c.result?.projectId) row.append(button('Open it in the Editor', 'primary', () => window.studioDraftReady?.(c.result.projectId)));
+    if (c.state === 'ready' && c.result?.projectId) row.append(button('Open it in the Editor', 'primary', () => openVideo(c.result.projectId)));
     if (c.state === 'ready' && Number.isSafeInteger(c.result?.spent)) row.append(el('span', 'cc-hint', `${count(c.result.spent)} ElevenLabs characters were used.`));
     if (row.children.length) card.append(row);
     return card;
@@ -469,13 +612,37 @@
   async function syncProject() {
     const h = review(), pid = h?.state ? h.id : null;
     if (pid === sc.project) return;
+    if (!pid && h && h === sc.handle) return;                  // the same video reloading: keep its history on screen
     const all = await slideStore();
     if ((review()?.state ? review().id : null) !== pid) return;
-    sc.project = pid; sc.entries = pid ? [...(all[pid] || [])] : []; sc.sig = '';
+    // The same open review now has another id: a draft was saved under its name. Its history moves to the new key.
+    if (pid && sc.project && h === sc.handle) {
+      const from = sc.project;
+      sc.entries = [...(all[pid] || []), ...sc.entries];
+      for (const e of sc.entries) e.projectId = pid;
+      delete all[from];
+      sc.project = pid; sc.sig = '';
+      saveSlides(); paintSlides();
+      return;
+    }
+    sc.project = pid; sc.handle = h; sc.entries = pid ? [...(all[pid] || [])] : []; sc.sig = '';
     for (const e of sc.entries) if (!e.chatId && !SLIDE_DONE.has(e.state)) { e.state = 'failed'; e.sentence = 'Nothing was sent: the page closed before the request left.'; }
+    // Nothing stored in this browser for the video: its slide chats are read from the bridge (another browser profile).
+    if (pid && !all[pid]) {
+      const got = await bridgeSlides(pid, h);
+      if (sc.project === pid && !sc.entries.length && got.length) { sc.entries = got; saveSlides(); }
+    }
     sc.running = sc.entries.find((e) => e.chatId && !SLIDE_DONE.has(e.state)) || null;
     if (sc.running) pollSlide(sc.running);
     paintSlides();
+  }
+  async function bridgeSlides(pid, h) {
+    let r;
+    try { r = await call(`/motion/chat?kind=slide&projectId=${enc(pid)}`); } catch { return []; }
+    return (Array.isArray(r.chats) ? r.chats : []).filter((x) => x.kind === 'slide' && x.projectId === pid).reverse().map((x) => ({
+      key: x.id, chatId: x.id, projectId: pid, sceneId: x.sceneId, slide: slideNo(h, x.sceneId) || '?', text: String(x.request || x.title || ''),
+      state: x.state, sentence: x.error || '', changed: Array.isArray(x.changed) ? x.changed : [], notes: Array.isArray(x.notices) ? x.notices : [], at: x.createdAt, since: x.updatedAt,
+    }));
   }
   // From the left column's composer or the review's "Describe a change" box.
   async function describe(text, sceneIdArg) {
@@ -592,6 +759,7 @@
     q('#ccSend').addEventListener('click', () => send());
     q('#ccText').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
     q('#ccNew').addEventListener('click', reset);
+    mountPast();
     for (const b of document.querySelectorAll('#ccChips .cc-chip')) b.addEventListener('click', () => { q('#ccText').value = b.textContent; q('#ccText').focus(); });
     q('#scSend').addEventListener('click', async () => { const t = q('#scText'); if (await describe(t.value)) t.value = ''; });
     q('#scText').addEventListener('keydown', async (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); const t = e.target; const v = t.value; if (await describe(v) && t.value === v) t.value = ''; } });
