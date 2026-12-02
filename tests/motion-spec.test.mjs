@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildSpec, usableTarget, narrationEdits, applyTake, splitCaption, captionCues, validateSpecEdit, specVersion, adoptAssets } from '../tools/motion-spec.mjs';
+import { buildSpec, usableTarget, narrationEdits, applyTake, splitCaption, captionCues, validateSpecEdit, specVersion, adoptAssets, buildSpecForVideo } from '../tools/motion-spec.mjs';
 
 const slide = (n, over = {}) => ({ slide: n, step: n - 1, file: `slide_0${n}.png`, action: 'click', sdur: 4.826, adur: 2.9257, caption: `Caption ${n}`, narration: `Line ${n}`,
   audio: `/elsewhere/tts/${n}.mp3`, target: { x: 100, y: 200, width: 72, height: 72 }, route: '/testing-program/risks', ...over });
@@ -195,4 +195,24 @@ test('adopting refuses to keep a stale copy when the source file changed', () =>
   assert.throws(() => adoptAssets(spec, dir, { root }), /already holds a different file/);
   assert.equal(fs.readFileSync(path.join(dir, 'assets/slides/slide_01.png'), 'utf8'), 'old-bytes');
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('M4: buildSpecForVideo takes the saved (library) script when given one, and the local file otherwise; it writes nothing', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'motion-spec-lib-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const w = (rel, v) => { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), typeof v === 'string' ? v : JSON.stringify(v)); };
+  w('out/Demo/assembly.json', { slides: [slide(1, { action: 'type', step: 0 })] });
+  w('out/Demo/report.json', { title: 'Demo' });
+  const list = () => fs.readdirSync(root, { recursive: true }).sort().join('|');
+  const before = list();
+  const library = { voice: 'el:ZoiZ8fuDWInAcwPXaVeq', steps: [{ index: 0, action: 'type', value: 'from the library' }] };
+  const lib = buildSpecForVideo('Demo', { root, script: library });
+  assert.deepEqual([lib.voice, lib.scenes[1].typed], ['el:ZoiZ8fuDWInAcwPXaVeq', 'from the library']);
+  assert.equal(buildSpecForVideo('Demo', { root }).voice, null, 'no local script, none given: no voice');
+  w('scripts/Demo.script.json', { voice: 'el:vTckqxNLVCsRq5sZsOrw', steps: [] });
+  assert.equal(buildSpecForVideo('Demo', { root }).voice, 'el:vTckqxNLVCsRq5sZsOrw', 'omitted: the local file, as before');
+  assert.equal(buildSpecForVideo('Demo', { root, script: null }).voice, null, 'an explicit null is not replaced by the local file');
+  assert.equal(buildSpecForVideo('Nope', { root, script: library }), null);
+  fs.rmSync(path.join(root, 'scripts'), { recursive: true });
+  assert.equal(list(), before);
 });

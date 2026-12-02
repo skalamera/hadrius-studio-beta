@@ -922,5 +922,41 @@ export function createMotionReview(deps) {
     return { revision: out.revision, version: out.version, reverted: true };
   }
 
-  return { handle, snapshot, mutate, addSlide, undo, registerPublishedCandidate, installPublishedCandidate, revertPublishedCandidate, view };
+  // ---- M4 whole-video voicing: writes under the caller's held reservation (tools/motion-open.mjs) ----
+  // noteHeld: one operation receipt in review.json (no revision change): 'started' before any paid call, then
+  // 'failed' or 'uncertain'. An uncertain receipt shows in GET review.uncertain and blocks paid lines and Save.
+  function noteHeld(id, { reservation, operationId, record } = {}) {
+    heldBy(id, reservation);
+    if (typeof operationId !== 'string' || !UUID.test(operationId)) throw new ReviewError(400, 'bad_request', 'The operation id is invalid.');
+    if (!record || typeof record !== 'object' || typeof record.kind !== 'string') throw new ReviewError(400, 'bad_request', 'The operation record is invalid.');
+    const dir = projectDir(id), cur = readProject(dir), op = operationId.toLowerCase();
+    if (cur.meta.operations[op]?.status === 'done') throw new ReviewError(409, 'operation_mismatch', 'That operation already finished.');
+    writeMeta(dir, withReceipt(cur.meta, op, record));
+    return { revision: cur.revision, version: cur.version };
+  }
+  // commitHeld: the paired spec+script(+history) commit for a writer that already holds the project's reservation. apply
+  // is synchronous. boundary: the commit is a history boundary (Undo cannot step back across it; the caller keeps its own
+  // backup), which is how a whole-video voice change is recorded (9.3: the voice changes only through that route).
+  function commitHeld(id, { reservation, revision, version, operationId, kind = 'edit', boundary = false, result = null } = {}, apply) {
+    heldBy(id, reservation);
+    if (typeof operationId !== 'string' || !UUID.test(operationId)) throw new ReviewError(400, 'bad_request', 'The operation id is invalid.');
+    const dir = projectDir(id), cur = readProject(dir), op = operationId.toLowerCase();
+    const prior = cur.meta.operations[op];
+    if (prior?.status === 'done' && prior.kind === kind) return { revision: cur.revision, version: cur.version, replayed: true };
+    if (prior && !(prior.status === 'started' && prior.kind === kind)) throw new ReviewError(409, 'operation_mismatch', 'That operation id was already used for a different request.');
+    checkLive(cur, revision, version);
+    if (!isV2(cur.spec)) throw new ReviewError(409, 'not_review', 'This video is not edited in the review.');
+    const next = apply({ spec: structuredClone(cur.spec), script: structuredClone(cur.script) });
+    if (!next?.spec || !Array.isArray(next.spec.scenes)) throw new ReviewError(400, 'invalid_edit', 'Nothing was changed: the change produced no spec.');
+    const ids = next.spec.scenes.map((s) => s.id);
+    if (new Set(ids).size !== ids.length) throw new ReviewError(400, 'invalid_edit', 'Nothing was changed: a slide appears twice.');
+    const script = next.script || syncScript(next.spec, cur.script);
+    const base = boundary ? { ...cur.meta, history: [] } : cur.meta;
+    const meta = withReceipt(base, op, { ...(prior || {}), kind, status: 'done', at: now(), ...(result ? { result } : {}) });
+    const out = commitProject(dir, cur, next.spec, script, { history: !boundary, meta });
+    lastError.delete(id);
+    return { revision: out.revision, version: out.version };
+  }
+
+  return { handle, snapshot, mutate, addSlide, undo, registerPublishedCandidate, installPublishedCandidate, revertPublishedCandidate, view, noteHeld, commitHeld };
 }

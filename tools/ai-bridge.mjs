@@ -20,6 +20,7 @@ import { getAcademyLessons, recordAcademyVideoLink } from './academy-lessons.mjs
 import { createDeckStudio } from './deck-studio.mjs';
 import { createMotionStudio, freshElevenLabsCredits } from './motion-studio.mjs';
 import { createMotionReview } from './motion-review.mjs';
+import { createMotionOpen } from './motion-open.mjs';
 import { createJobsClient, serviceUrlFrom } from './drift/jobs.mjs';
 import { createSlackClient, submitDriftJob as submitDriftJobCore } from './drift/slack.mjs';
 import { executeJob as executeDriftJob, pollOnce as pollDriftJobsOnce, rollbackJob as rollbackDriftJob, localJobState as driftLocalJobState } from './drift/executor.mjs';
@@ -2260,6 +2261,30 @@ const motionReview = createMotionReview({
   studio: motionStudio, REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1',
   nameExists: (name) => fs.existsSync(path.join(REPO_ROOT, 'scripts', `${name}.script.json`)),
 });
+// M4 Edit tab (tools/motion-open.mjs): GET/POST /motion/open and GET/POST /motion/:id/revoice-all, sharing the one studio
+// gate and the one review writer. Opening reads the saved script from the shared library first WITHOUT the /library route
+// (its fallback writes scripts/): a library error refuses the open instead of falling back to an older local copy. The
+// voice list is the in-memory picker (no refresh, no mirror write). Case (d) rebuild and M6 download are not wired yet,
+// so they answer "cannot" in plain words.
+async function motionSavedScript(name) {
+  if (LIBRARY_SECRET) {
+    try {
+      const r = await libraryFetch('GET', { name });
+      const item = r?.item || (Array.isArray(r?.items) ? r.items.find((i) => i.name === name) : null);
+      if (item?.script) return item.script;
+    } catch (e) { if (!/not found/i.test(String(e?.message))) throw e; }
+  }
+  try { return JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'scripts', `${safeName(name)}.script.json`), 'utf8')); } catch { return null; }
+}
+const motionVoiceList = async () => {
+  const seen = new Set();
+  return [...NARRATION_VOICES.map((v) => ({ value: v.value, label: v.label })), ...customVoices.map((v) => ({ value: `el:${v.id}`, label: v.label }))]
+    .filter((v) => /^el:[A-Za-z0-9]{20}$/.test(v.value) && !seen.has(v.value) && seen.add(v.value));
+};
+const motionOpen = createMotionOpen({
+  REPO_ROOT, studio: motionStudio, review: motionReview, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI,
+  getScript: motionSavedScript, voices: motionVoiceList, defaultVoice: DEFAULT_NARRATION_VOICE, fetchRecording: fetchRecordingFromDrive,
+});
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -2270,6 +2295,8 @@ const server = http.createServer(async (req, res) => {
   loadDotEnv();
   if (u.pathname === '/decks' || u.pathname.startsWith('/decks/')) return deckStudio.handle(req, res, u);
   if (u.pathname === '/motion' || u.pathname.startsWith('/motion/')) {
+    if (motionOpen.owns(u)) return motionOpen.handle(req, res, u);          // /motion/open and /motion/:id/revoice-all (M4)
+    if (await motionOpen.guard(req, res, u)) return undefined;              // whole-video voicing hold, narration lock
     if (await motionReview.handle(req, res, u)) return undefined;
     return motionStudio.handle(req, res, u);
   }

@@ -63,11 +63,13 @@ export function validateSpecEdit(prev, next) {
 }
 
 // The spec for a rendered video, built from what its classic render saved. Null when it was never rendered.
-export function buildSpecForVideo(name, { root = ROOT } = {}) {
+// `script` (M4): the saved script to take the voice and typed values from (the shared library's copy; many rendered
+// videos have no scripts/<name>.script.json on this Mac). Omitted, the local script file is read as before.
+export function buildSpecForVideo(name, { root = ROOT, script } = {}) {
   const outDir = path.join('out', name), read = (p) => (fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null);
   const assembly = read(path.join(root, outDir, 'assembly.json'));
   if (!assembly) return null;
-  const spec = buildSpec({ name, assembly, report: read(path.join(root, outDir, 'report.json')) || {}, script: read(path.join(root, 'scripts', `${name}.script.json`)), outDir });
+  const spec = buildSpec({ name, assembly, report: read(path.join(root, outDir, 'report.json')) || {}, script: script !== undefined ? script : read(path.join(root, 'scripts', `${name}.script.json`)), outDir });
   for (const k of ['pre', 'post']) spec.bumpers[k] = spec.bumpers[k].filter((p) => fs.existsSync(path.resolve(root, p)));
   return spec;
 }
