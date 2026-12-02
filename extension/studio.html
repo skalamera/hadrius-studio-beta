@@ -123,16 +123,13 @@
       <input id="edSearch" type="search" placeholder="Search videos and articles, or type a video's name…" aria-label="Search videos">
       <button id="edRefresh" class="secondary" type="button">Refresh</button>
     </div>
-    <div class="sv-lib-grid">
-      <section class="sv-lib-col">
-        <h2>Open in the Editor</h2>
-        <section id="edList"><p id="edListStatus" class="muted" role="status"></p><div id="edItems"></div></section>
-      </section>
-      <section class="sv-lib-col sv-lib-recorded">
-        <h2>Recorded videos <span class="muted">Pylon articles, Drive links and their scripts. ✎ Edit opens one in the Editor.</span></h2>
-        <div class="sv-frame-host" data-embed="library"></div>
-      </section>
-    </div>
+    <!-- One list of videos by module, each badged Classic or Motion (the Recorded tab's code in the iframe). edit.js's own
+         list stays in the DOM, hidden: Enter in the search box still opens a typed video name through it. -->
+    <section id="edList" hidden><p id="edListStatus" class="muted" role="status"></p><div id="edItems"></div></section>
+    <section class="sv-lib-col sv-lib-recorded sv-lib-one">
+      <p class="muted sv-lib-hint">Every video, grouped by module. ✎ Edit opens one in the Editor; a Classic video is made a Motion project there first.</p>
+      <div class="sv-frame-host" data-embed="library"></div>
+    </section>
   </main>
 
   <main id="svSlides" class="sv-view sv-single" hidden><div class="sv-frame-host" data-embed="slides"></div></main>

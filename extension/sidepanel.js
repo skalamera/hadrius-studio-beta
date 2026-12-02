@@ -642,8 +642,26 @@ function renderPylonArticles() {
     orderedGroups.push(remaining);
   }
 
+  // Studio page Library (Motion on): one list of videos. Each article is badged Classic or Motion, and a Motion
+  // project with no Pylon article joins its module's group (or Other). window.studioLibraryMotion is set by
+  // studio-mode.js in the Library embed only, so the side panel's Recorded tab is unchanged.
+  const motionMap = window.studioLibraryMotion instanceof Map ? window.studioLibraryMotion : null;
+  const extraByModule = new Map();
+  if (motionMap) {
+    const linked = new Set();
+    for (const g of orderedGroups) for (const a of (g.articles || getModuleArticles(g.module))) if (a.linkedScript) linked.add(String(a.linkedScript).toLowerCase());
+    for (const [key, it] of motionMap) {
+      if (linked.has(key)) continue;
+      const g = orderedGroups.find((x) => x.module.toLowerCase() === String(it.module || '').toLowerCase());
+      const mod = g ? g.module : 'Other';
+      if (!g && !orderedGroups.some((x) => x.module === 'Other')) orderedGroups.push({ module: 'Other', articles: [] });
+      if (!extraByModule.has(mod)) extraByModule.set(mod, []);
+      extraByModule.get(mod).push({ title: it.title || it.id, linkedScript: it.id, motionOnly: true });
+    }
+  }
+
   for (const group of orderedGroups) {
-    const articles = group.articles || getModuleArticles(group.module);
+    const articles = [...(group.articles || getModuleArticles(group.module)), ...(extraByModule.get(group.module) || [])];
     const visibleArticles = articles.filter((a) => !q || a.title.toLowerCase().includes(q));
     if (q && !visibleArticles.length) continue;
 
@@ -661,7 +679,7 @@ function renderPylonArticles() {
         <span class="module-caret">${isModuleOpen ? '▾' : '▸'}</span>
         <img class="module-icon" src="${iconSrc}" alt="" />
         <h2>${esc(group.module)}</h2>
-        <span class="counts">${visibleArticles.length} ${visibleArticles.length === 1 ? 'article' : 'articles'}</span>
+        <span class="counts">${visibleArticles.length} ${motionMap ? (visibleArticles.length === 1 ? 'video' : 'videos') : (visibleArticles.length === 1 ? 'article' : 'articles')}</span>
         ${collectionLinkHtml}
       </div>
       <div class="module-body" ${isModuleOpen ? '' : 'hidden'}></div>
@@ -683,7 +701,7 @@ function renderPylonArticles() {
     };
 
     if (!visibleArticles.length) {
-      moduleBody.innerHTML = '<div class="item muted">No articles in this collection yet.</div>';
+      moduleBody.innerHTML = `<div class="item muted">${motionMap ? 'No videos in this module yet.' : 'No articles in this collection yet.'}</div>`;
     } else {
       for (const article of visibleArticles) {
         const item = document.createElement('div');
@@ -701,8 +719,16 @@ function renderPylonArticles() {
         const driveLinkHtml = article.driveVideoUrl
           ? `<a href="#" class="drive-article-link" target="_blank" rel="noopener noreferrer" title="Open the video in Google Drive" ${driveId ? `data-drive-id="${esc(driveId)}"` : ''} data-ready-label="Drive" data-processing-label="Drive · processing…" data-ready-title="Open the video in Google Drive"><span class="link-icon-badge badge-google">G</span> <span class="drive-link-label">Drive</span></a>`
           : '';
-        item.innerHTML = `
+        const isMotion = !!(motionMap && article.linkedScript && motionMap.has(String(article.linkedScript).toLowerCase()));
+        const kindHtml = motionMap ? `<span class="badge video-kind ${isMotion ? 'motion' : 'classic'}" title="${isMotion ? 'A Motion project on this Mac' : 'Made with the classic engine'}">${isMotion ? 'Motion' : 'Classic'}</span>` : '';
+        item.innerHTML = article.motionOnly ? `
+          <a href="#" class="pylon-article-title" title="Open in the Editor">${esc(cleanTitle)}</a>
+          ${kindHtml}
+          <span class="badge draft" title="This video has no Pylon article yet">No article</span>
+          ${editBtnHtml}
+        ` : `
           <a href="#" class="pylon-article-title"><img class="pylon-article-badge" src="icons/status/pylon-connected.svg" alt="Pylon">${esc(cleanTitle)}</a>
+          ${kindHtml}
           <span class="badge ${statusClass}">${statusLabel}</span>
           ${driftBadgeHtml(article.linkedScript)}
           ${driveLinkHtml}
@@ -710,7 +736,8 @@ function renderPylonArticles() {
         `;
         item.querySelector('.pylon-article-title').onclick = (e) => {
           e.preventDefault();
-          chrome.tabs.create({ url: article.url });
+          if (article.motionOnly) window.studioEdit?.open(article.linkedScript, cleanTitle);
+          else chrome.tabs.create({ url: article.url });
         };
         const driveLink = item.querySelector('.drive-article-link');
         if (driveLink) driveLink.onclick = (e) => { e.preventDefault(); chrome.tabs.create({ url: article.driveVideoUrl }); };
@@ -723,6 +750,11 @@ function renderPylonArticles() {
     }
 
     listEl.appendChild(section);
+  }
+  if (motionMap && syncStatusEl) {
+    const total = totalArticles + [...extraByModule.values()].reduce((n, a) => n + a.length, 0);
+    const motion = [...listEl.querySelectorAll('.video-kind.motion')].length;
+    syncStatusEl.textContent = `${total} ${total === 1 ? 'video' : 'videos'}: ${motion} Motion, ${total - motion} Classic`;
   }
 
   refreshDriveProcessing();

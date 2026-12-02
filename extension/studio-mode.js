@@ -103,6 +103,18 @@
   const parentStudio = () => { try { return window.parent !== window ? window.parent : null; } catch (_) { return null; } };
   if (embed === 'library') {
     sp.openVideo = (name, title) => { const p = parentStudio(); if (typeof p?.studioOpenVideo !== 'function') return false; p.studioOpenVideo(name, title); return true; };
+    // One list of videos: the Recorded tab's articles plus the Motion projects on this Mac, each badged Classic or
+    // Motion (renderPylonArticles reads window.studioLibraryMotion). GET /motion/open only reads.
+    window.studioLibraryRefresh = async () => {
+      try {
+        const r = await fetch(`${BRIDGE}/motion/open`);
+        const d = r.ok ? await r.json() : null;
+        if (d?.enabled !== true) return;
+        window.studioLibraryMotion = new Map((d.items || []).map((it) => [String(it.id).toLowerCase(), it]));
+        renderPylonArticles();
+      } catch (_) { /* the bridge is down: the articles still show, all as Classic */ }
+    };
+    window.studioLibraryRefresh();
   }
   if (embed === 'newvideo') {
     let recId = null;

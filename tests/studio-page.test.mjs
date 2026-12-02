@@ -48,7 +48,7 @@ function fakeBridge() {
     if (!s.enabled) return { body: { ok: true, enabled: false } };
     if (p0 === '/motion/open') {
       const name = method === 'POST' ? body.name : url.searchParams.get('name');
-      if (!name) return { body: { ok: true, enabled: true, items: [{ id: 'Saved', title: 'Saved', module: 'Marketing', reviewable: true }], job: { status: 'idle' } } };
+      if (!name) return { body: { ok: true, enabled: true, items: [{ id: 'Saved', title: 'Saved', module: 'Marketing', reviewable: true }, { id: 'Only-Motion', title: 'Only Motion', module: 'marketing', reviewable: true }, { id: 'Stray', title: 'Stray video', module: '', reviewable: true }], job: { status: 'idle' } } };
       return method === 'GET' ? { body: { ok: true, enabled: true, name, outcome: 'ready', id: name, sentence: 'The Motion project of this video is on this Mac.' } } : { body: { ok: true, outcome: 'opened', id: name, sentence: 'The Motion project of this video is on this Mac.' } };
     }
     if (p0 === '/motion/drafts') { s.drafts.push(body); setTimeout(() => { s.built = true; }, 1200); return { body: { ok: true, id: DRAFT, build: { id: DRAFT, status: 'building', phase: 'Starting' } } }; }
@@ -209,16 +209,32 @@ test('New video -> build -> Editor (draft): three columns, strip select and drag
   await studio.dragAndDrop('#svStrip .rv-thumb:nth-child(1)', '#svStrip .rv-thumb:nth-child(3)');
   await until(studio, () => sv.draft.state.spec.scenes.filter((s) => s.type === 'step').map((s) => s.id).join() === 's02,s03,s01');
   assert.equal(env.muts().filter((m) => m.path.endsWith('/spec')).length, 1);
-  // Library: projects (edit.js) + the Recorded tab in its frame; a project opens in the Editor through /motion/open
+  // Library: one list of videos by module, each badged Classic or Motion; Motion projects without an article join
+  // their module (or Other); a video opens in the Editor through /motion/open
   await studio.click('.sv-tab[data-sv=library]');
-  await until(studio, () => document.querySelectorAll('#edItems .ed-item').length === 1);
-  await until(studio, () => document.querySelector('.sv-frame-host[data-embed=library] iframe')?.contentDocument?.querySelector('.module-head'));
-  await studio.fill('#edSearch', 'video');
-  await until(studio, () => document.querySelector('.sv-frame-host[data-embed=library] iframe').contentDocument.querySelectorAll('.pylon-article-item .pylon-edit-btn').length === 1);
+  const lib = () => studio.evaluate(() => {
+    const d = document.querySelector('.sv-frame-host[data-embed=library] iframe')?.contentDocument;
+    if (!d) return null;
+    return [...d.querySelectorAll('#pylonModules .module')].filter((m) => m.querySelector('.pylon-article-item')).map((m) => [m.querySelector('h2').textContent, m.querySelector('.counts').textContent,
+      [...m.querySelectorAll('.pylon-article-item')].map((it) => `${it.querySelector('.pylon-article-title').textContent.trim()}|${it.querySelector('.video-kind')?.textContent}`)]);
+  });
+  await until(studio, () => document.querySelector('.sv-frame-host[data-embed=library] iframe')?.contentDocument?.querySelector('.video-kind.motion'));
+  assert.equal(await studio.evaluate(() => getComputedStyle(document.querySelector('#edList')).display), 'none', 'one list only');
+  assert.deepEqual(await lib(), [
+    ['Marketing', '3 videos', ['Saved video|Motion', 'No script|Classic', 'Only Motion|Motion']],
+    ['Other', '1 video', ['Stray video|Motion']],
+  ]);
+  await studio.fill('#edSearch', 'stray');
+  await until(studio, () => document.querySelector('.sv-frame-host[data-embed=library] iframe').contentDocument.querySelectorAll('.pylon-article-item').length === 1);
   await studio.fill('#edSearch', '');
-  await studio.click('#edItems .ed-item[data-name="Saved"]');
+  const frame = studio.frameLocator('.sv-frame-host[data-embed=library] iframe');
+  await frame.locator('.module-head', { hasText: 'Marketing' }).click();
+  await frame.locator('.pylon-article-item', { hasText: 'Saved video' }).locator('.pylon-edit-btn').click();
   await until(studio, () => window.studioEdit?.review?.id === 'Saved' && document.querySelectorAll('#svStrip .rv-thumb').length === 3 && !document.querySelector('#svEditor').hidden);
   assert.equal(await studio.evaluate(() => [window.studioEdit.review.mode, document.querySelector('#edOpen').dataset.mode, !!document.querySelector('#edReview .rv-studio')].join()), 'saved,edit,true');
+  await studio.click('.sv-tab[data-sv=library]');
+  await studio.setViewportSize({ width: 1440, height: 900 }); await sleep(400);
+  await studio.screenshot({ path: path.join(process.env.HOME, '.hermes/cache/scratch/studio-library-one-1440.png') }).catch(() => {});
   // Slides and Updates: today's views in their frames
   await studio.click('.sv-tab[data-sv=slides]');
   await until(studio, () => { const d = document.querySelector('.sv-frame-host[data-embed=slides] iframe')?.contentDocument; return d?.querySelector('#createView') && !d.querySelector('#createView').hidden; });

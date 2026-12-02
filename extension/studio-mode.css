@@ -41,6 +41,15 @@ body.studio-embed.has-floating-bar main{padding-bottom:16px!important}
 /* the Library shows the Recorded tab; the classic editor (Load script) stays away while Motion is on */
 body.studio-embed-library .pylon-load-script-btn,
 body.studio-embed-library #pylonArticlesView > .toolbar{display:none!important}   /* the Studio page's one search box drives it */
+/* the full page has room: one row per video, the Classic/Motion badge as a column on the left */
+body.studio-embed-library .pylon-article-item,
+body.studio-embed-library .pylon-article-item:has(.pylon-edit-btn){flex-wrap:nowrap;justify-content:flex-start;gap:10px;padding:10px 14px}
+body.studio-embed-library .pylon-article-item:has(.drift-details){flex-wrap:wrap}
+body.studio-embed-library .pylon-article-item .pylon-article-title,
+body.studio-embed-library .pylon-article-item:has(.pylon-edit-btn) .pylon-article-title{flex:1 1 auto;min-width:0}
+body.studio-embed-library .badge.video-kind{order:-1;margin-left:0;min-width:58px;text-align:center;font-weight:700;letter-spacing:.02em;font-size:10px;padding:3px 8px}
+body.studio-embed-library .badge.video-kind.motion{background:var(--purple);color:#fff}
+body.studio-embed-library .badge.video-kind.classic{background:#edf2f0;color:#4b5a55;border:1px solid #d5dfdb}
 /* the New video view: draft.js's card and progress only */
 body.studio-embed-newvideo #recordingView > :not(#narrationStatus):not(#mdCard):not(#mdProgress):not(#mdDone){display:none!important}
 body.studio-embed-newvideo #mdClassic, body.studio-embed-newvideo #mdOpen{display:none!important}

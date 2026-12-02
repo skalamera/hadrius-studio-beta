@@ -49,7 +49,7 @@ function show(view) {
   for (const t of $$('.sv-tab')) { const on = t.dataset.sv === view; t.classList.toggle('active', on); t.setAttribute('aria-selected', String(on)); }
   if (view === 'library') {
     embedFrame('library');
-    $('#edList').hidden = false;                                   // edit.js hides it while a video is open
+    try { $('.sv-frame-host[data-embed="library"] iframe')?.contentWindow?.studioLibraryRefresh?.(); } catch (_) { /* still loading */ }
     const kick = (n) => { if (window.studioEdit?.enabled) $('#edRefresh').click(); else if (n > 0) setTimeout(() => { if (sv.view === 'library') kick(n - 1); }, 700); };
     kick(15);
   }
@@ -189,6 +189,7 @@ $('#svOffRetry').addEventListener('click', boot);
 // edit.js's back buttons return to its list, which lives in the Library here.
 for (const id of ['#edBack', '#edGateBack']) $(id).addEventListener('click', () => setTimeout(() => show('library'), 0));
 // One search box: edit.js's list (its own input handler) and the Recorded videos frame.
+$('#edRefresh').addEventListener('click', () => { try { $('.sv-frame-host[data-embed="library"] iframe')?.contentWindow?.studioLibraryRefresh?.(); } catch (_) { /* still loading */ } });
 $('#edSearch').addEventListener('input', () => { try { $('.sv-frame-host[data-embed="library"] iframe')?.contentWindow?.studioEmbedSearch?.($('#edSearch').value); } catch (_) { /* still loading */ } });
 // Record now from this page: Chrome allows opening the side panel during this click; recording starts from the panel.
 $('#svRecordNow').addEventListener('click', () => {
