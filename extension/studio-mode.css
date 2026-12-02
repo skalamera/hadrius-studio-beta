@@ -1,0 +1,55 @@
+/* Studio v2 (KBS_STUDIO_V2=1): the side panel's two new modes (studio-mode.js). Every rule is scoped to
+   body.studio-minimal (the real panel with the flag on) or body.studio-embed (sidepanel.html?studio=... inside the
+   Studio page), so with the flag off nothing here applies. */
+
+/* ---- minimal: only the live list of recorded actions, Record now and Stop ---- */
+body.studio-minimal nav,
+body.studio-minimal #scanBanner, body.studio-minimal #autoRecordQueueBanner, body.studio-minimal #renderReadyBanner,
+body.studio-minimal #selectedWorkflow, body.studio-minimal #recordBtn, body.studio-minimal #loadScriptBtn, body.studio-minimal #clearBtn,
+body.studio-minimal #mdCard, body.studio-minimal #mdProgress, body.studio-minimal #mdDone, body.studio-minimal #motionRecordReview,
+body.studio-minimal #videoPreview, body.studio-minimal #translationBar, body.studio-minimal #floatingRenderBar,
+body.studio-minimal #workflowsView, body.studio-minimal #pylonArticlesView, body.studio-minimal #editView, body.studio-minimal #createView,
+body.studio-minimal #steps > .selected.muted,
+body.studio-minimal .step .tools, body.studio-minimal .step .detail, body.studio-minimal .step .video-time,
+body.studio-minimal .step .step-narration-icon, body.studio-minimal .step .es-flag{display:none!important}
+body.studio-minimal #recordingView{display:block!important;padding-bottom:14px!important}
+body.studio-minimal .top-status-container{top:58px}
+body.studio-minimal .step .row{cursor:default}
+/* while recording: the list, Stop and the banner (which also has Cancel); Record now and the hint come back after Stop */
+body.studio-minimal #cancelRecordBtn,
+body.studio-minimal .record-controls:has(#stopBtn:not([hidden])) #recordNowBtn,
+body.studio-minimal .record-controls:has(#stopBtn:not([hidden])) .studio-minimal-note{display:none!important}
+body.studio-minimal .step.open{border-color:var(--line);box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.studio-minimal-note{margin:0;line-height:1.45}
+
+/* ---- embed: one view of today's panel, without the panel's chrome ---- */
+body.studio-embed{background:transparent}
+body.studio-embed > header, body.studio-embed nav, body.studio-embed .top-status-container,
+body.studio-embed #floatingRenderBar, body.studio-embed #floatingCameraBtn{display:none!important}
+body.studio-embed main{padding:4px 2px 16px}
+body.studio-embed .toolbar{top:0}
+body.studio-embed.has-floating-bar main{padding-bottom:16px!important}
+/* the Library shows the Recorded tab; the classic editor (Load script) stays away while Motion is on */
+body.studio-embed-library .pylon-load-script-btn,
+body.studio-embed-library #pylonArticlesView > .toolbar{display:none!important}   /* the Studio page's one search box drives it */
+/* the New video view: draft.js's card and progress only */
+body.studio-embed-newvideo #recordingView > :not(#narrationStatus):not(#mdCard):not(#mdProgress):not(#mdDone){display:none!important}
+body.studio-embed-newvideo #mdClassic, body.studio-embed-newvideo #mdOpen{display:none!important}
+/* Updates: the drift list in place (not a dialog) under the version card */
+body.studio-embed-updates main{display:none!important}
+body.studio-embed-updates #driftUpdatesModal{position:static;inset:auto;background:none;backdrop-filter:none;padding:0 2px 16px;display:block;animation:none;overflow:visible}
+body.studio-embed-updates #driftUpdatesModal[hidden]{display:block!important}
+body.studio-embed-updates #driftUpdatesModal .modal-card{height:auto;max-height:none;max-width:none;box-shadow:none}
+body.studio-embed-updates #driftUpdatesModal .saved-scripts-list{overflow:visible}
+body.studio-embed-updates #closeDriftUpdatesBtn{display:none!important}
+.studio-version-card{background:#fff;border:1px solid var(--line);border-left:4px solid var(--purple);border-radius:12px;padding:12px 14px;margin:4px 2px 12px;display:flex;flex-direction:column;gap:8px}
+.studio-version-head{display:flex;align-items:center;gap:8px}
+.studio-version-head strong{font-size:14px}
+.studio-version-pill{font-size:11px;font-weight:700;color:var(--purple);background:#efecff;border-radius:999px;padding:2px 8px}
+.studio-version-card p{margin:0;line-height:1.45;white-space:pre-line}
+.studio-version-actions{display:flex;gap:8px}
+
+/* Owner addition: "Motion" pill next to the version (side panel header and Studio page header), flag on only. */
+.app-version-line:has(.studio-motion-badge){white-space:nowrap}
+body:has(#studioMotionBadge) > header .tool-status-group{gap:5px}
+.studio-motion-badge{display:inline-block;margin-left:4px;font-size:9.5px;font-weight:700;letter-spacing:.02em;color:#fff;background:var(--purple);border-radius:999px;padding:1px 6px;line-height:1.35;vertical-align:1px;cursor:help}

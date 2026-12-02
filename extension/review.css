@@ -42,3 +42,47 @@
 .rv-drawwrap img{display:block;width:100%;height:auto;cursor:crosshair;user-select:none;touch-action:none}
 .rv-rect{position:absolute;border:2px solid var(--purple,#4c3dab);background:rgba(76,61,171,.15);pointer-events:none;box-sizing:border-box}
 body.motion-record-owned #steps,body.motion-record-owned #videoPreview,body.motion-record-owned #translationBar,body.motion-record-owned #floatingRenderBar{display:none!important}
+/* Studio page layout (mount option layout:'studio', studio.html): the player in the center, its parts in the page's top
+   bar (.rv-s-top), settings column (.rv-s-right) and slide strip (.rv-s-strip). Only that page passes the option. */
+.rv-review.rv-studio{background:none;border:0;border-radius:0;padding:0;margin:0;gap:8px;align-content:start}
+.rv-studio .rv-stage{width:min(100%,calc((100vh - 56px - 64px - 112px - 150px) * 16 / 9));min-width:320px;justify-self:center;border-radius:10px;box-shadow:0 1px 3px rgba(19,37,31,.08)}
+.rv-sbar{justify-content:center;flex-wrap:nowrap;gap:8px}
+.rv-sbar .rv-sbtn{width:34px;height:32px;padding:0;font-size:14px;line-height:1;display:inline-flex;align-items:center;justify-content:center}
+.rv-sbar .rv-time{font-variant-numeric:tabular-nums;font-size:12px;font-weight:600;color:var(--ink,#13251f);min-width:84px;text-align:center}
+.rv-sbar input[type=range]{flex:1;max-width:520px}
+.rv-sbar [data-rv=playSlide]{flex-shrink:0}
+.rv-describe{display:flex;align-items:center;gap:10px;justify-content:center}
+.rv-describe input{max-width:560px;border-radius:10px;padding:9px 12px}
+.rv-describe .rv-muted{flex-shrink:0}
+.rv-s{min-width:0;color:var(--ink,#13251f);font-size:13px}
+.rv-s p{margin:0;line-height:1.45}
+.rv-s label{display:grid;gap:4px;min-width:0;font-size:11px;font-weight:600;color:var(--muted,#697872)}
+.rv-s input,.rv-s textarea,.rv-s select{font:inherit;font-size:12.5px;font-weight:400;min-width:0;width:100%;box-sizing:border-box;border:1px solid #cad6d1;border-radius:8px;padding:7px 9px;background:#fff;color:var(--ink,#13251f)}
+.rv-s textarea{min-height:96px;line-height:1.45;resize:vertical}
+.rv-s input[type=range]{padding:0;border:0;accent-color:var(--purple,#4c3dab);height:22px}
+.rv-s input:disabled,.rv-s textarea:disabled,.rv-s select:disabled{background:var(--soft,#f4f7f5);color:var(--muted,#697872)}
+.rv-s button{font-size:12px;padding:7px 10px;white-space:nowrap;line-height:1.25}
+.rv-s button:focus-visible,.rv-s input:focus-visible,.rv-s select:focus-visible,.rv-s textarea:focus-visible,.rv-s summary:focus-visible{outline:2px solid var(--purple,#4c3dab);outline-offset:2px}
+.rv-s-top{flex:1;display:flex;align-items:center;gap:10px;min-width:0}
+.rv-s-top .rv-titlebox{flex:1;min-width:0;display:grid;grid-template-columns:minmax(0,1fr);gap:2px}
+.rv-s-top .rv-titlebox label{grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px}
+.rv-s-top .rv-titlebox input{font-size:14px;font-weight:600;max-width:560px;padding:6px 9px}
+.rv-s-top .rv-titlebox .rv-muted{font-size:10.5px}
+.rv-s-top .rv-state{flex-shrink:0;max-width:220px}
+.rv-s-top .rv-foot{border:0;padding:0;flex-wrap:nowrap;flex-shrink:0}
+.rv-s-top .rv-foot .primary{flex:0 0 auto}
+.rv-s-right{display:grid;gap:12px}
+.rv-s-right .rv-slide{border:0;padding:0}
+.rv-s-right .rv-grid2.rv-wide{grid-template-columns:1fr;border-top:1px solid var(--line,#dfe7e3);padding-top:12px}
+.rv-s-right .rv-row{flex-wrap:wrap}
+.rv-s-strip{display:flex;align-items:center;gap:12px;min-width:0}
+.rv-s-strip .rv-stripbox{flex:1;min-width:0}
+.rv-strip{display:flex;gap:8px;overflow-x:auto;padding:4px 2px 6px;scroll-behavior:smooth}
+.rv-strip:focus-visible{outline:2px solid var(--purple,#4c3dab);outline-offset:2px;border-radius:8px}
+.rv-thumb{position:relative;flex:0 0 auto;width:120px;aspect-ratio:16/9;padding:0;border:2px solid var(--line,#dfe7e3);border-radius:8px;overflow:hidden;background:#f1f4f2;cursor:pointer}
+.rv-thumb img{display:block;width:100%;height:100%;object-fit:cover;pointer-events:none}
+.rv-thumb:hover{border-color:#b9aef0}
+.rv-thumb.on{border-color:var(--purple,#4c3dab);box-shadow:0 0 0 2px var(--purple-border,#ddd6fe)}
+.rv-thumb-n{position:absolute;left:4px;top:4px;font-size:10px;font-weight:700;color:#fff;background:rgba(19,37,31,.72);border-radius:5px;padding:1px 5px}
+.rv-s-strip .rv-structure{flex-shrink:0;display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.rv-s-strip .rv-structure button{padding:6px 9px;font-size:11.5px}

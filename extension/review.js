@@ -2,6 +2,10 @@
 // ready (window.onMotionDraftReady, called once by draft.js) and, in M4, by Edit for a saved video:
 //   const handle = await window.StudioReview.mount(host, { id, mode: 'draft' | 'saved', onSaved, onDismiss, onClose });
 //   handle -> { flush, dispose, select, reload, pause, save, lock }
+// layout:'studio' with regions { top, right, strip } (elements on the Studio page, studio.html): the same review, its parts
+// placed in the page's three columns. The player stays in the host (the center); the title, state, Undo and the footer go
+// to the top bar, the selected slide's settings to the right column, and a strip of slide thumbnails (select, drag to
+// reorder, Add a copy, Remove) to the bottom. The side panel never passes it, so the panel's review is unchanged.
 // Options for a host that owns its own render/close controls (the Edit tab, M4): footer:false hides the review's footer;
 // handle.save() runs the footer's Save and resolves true once saved; handle.lock(sentence|null) marks the narration as
 // locked (whole-video voice needed): the boxes of unedited lines are disabled with the sentence, and no line is voiced.
@@ -30,31 +34,34 @@
 
   const SHELL = `
 <section class="rv-review" aria-label="Slide review">
-  <header class="rv-head"><strong class="rv-heading">Review your video</strong><span data-rv="state" class="rv-state" role="status"></span></header>
+  <header class="rv-head" data-rv="head"><strong class="rv-heading">Review your video</strong><span data-rv="state" class="rv-state" role="status"></span></header>
   <p data-rv="saved" class="rv-saved" hidden></p>
   <div data-rv="noticeBox" class="rv-notice" hidden>
     <p data-rv="notice" role="alert"></p>
     <div class="rv-row"><button data-rv="retry" class="secondary" type="button" hidden>Retry</button><button data-rv="reloadBtn" class="secondary" type="button" hidden>Reload</button><button data-rv="copy" class="secondary" type="button" hidden>Copy this slide's narration</button></div>
   </div>
-  <div class="rv-titlebox">
+  <div class="rv-titlebox" data-rv="titlebox">
     <label>Video title<input data-rv="titleText" maxlength="1200" autocomplete="off" spellcheck="true"></label>
     <p data-rv="nameHint" class="rv-muted"></p>
     <p data-rv="nameError" class="rv-error" role="alert" hidden></p>
   </div>
-  <div class="rv-grid2 rv-wide">
+  <div class="rv-grid2 rv-wide" data-rv="videoSettings">
     <label>Badge above title<input data-rv="kicker" maxlength="1200" autocomplete="off"></label>
     <label>Captions<select data-rv="captions"><option value="narration">Show what is spoken</option><option value="caption">Show each slide's caption</option></select></label>
   </div>
-  <div class="rv-stage"><iframe data-rv="frame" title="Animated slide preview" allow="autoplay"></iframe><video data-rv="video" controls preload="metadata" hidden></video></div>
+  <div class="rv-stage" data-rv="stage"><iframe data-rv="frame" title="Animated slide preview" allow="autoplay"></iframe><video data-rv="video" controls preload="metadata" hidden></video></div>
   <button data-rv="sound" class="secondary rv-sound" type="button" hidden>Sound is off in this panel. Turn on sound</button>
-  <div class="rv-row rv-carousel"><button data-rv="prev" class="secondary" type="button">&#8249; Previous</button><span data-rv="position" aria-live="polite"></span><button data-rv="next" class="secondary" type="button">Next &#8250;</button></div>
-  <div class="rv-row rv-play"><button data-rv="playSlide" class="primary" type="button">Play this slide</button><button data-rv="playAll" class="secondary" type="button">Play full preview</button><button data-rv="pause" class="secondary" type="button">Pause</button></div>
-  <div class="rv-grid2 rv-nav">
+  <div data-rv="sbar" class="rv-row rv-sbar" hidden><button data-rv="playToggle" class="secondary rv-sbtn" type="button" aria-label="Play">&#9654;</button><button data-rv="restart" class="secondary rv-sbtn" type="button" aria-label="Play from the start" title="Play from the start">&#8634;</button><span data-rv="time" class="rv-time">0:00 / 0:00</span></div>
+  <div data-rv="describe" class="rv-describe" hidden><input data-rv="describeText" type="text" placeholder="Describe a change" aria-label="Describe a change" disabled><span class="rv-muted">Claude chat comes next.</span></div>
+  <div data-rv="stripBox" class="rv-stripbox" hidden><div data-rv="strip" class="rv-strip" role="listbox" aria-label="Slides" tabindex="0"></div></div>
+  <div class="rv-row rv-carousel" data-rv="carousel"><button data-rv="prev" class="secondary" type="button">&#8249; Previous</button><span data-rv="position" aria-live="polite"></span><button data-rv="next" class="secondary" type="button">Next &#8250;</button></div>
+  <div class="rv-row rv-play" data-rv="playRow"><button data-rv="playSlide" class="primary" type="button">Play this slide</button><button data-rv="playAll" class="secondary" type="button">Play full preview</button><button data-rv="pause" class="secondary" type="button">Pause</button></div>
+  <div class="rv-grid2 rv-nav" data-rv="navRow">
     <label>Jump to slide<select data-rv="jump"></select></label>
     <label>Preview position<input data-rv="scrub" type="range" min="0" max="1000" value="0"></label>
   </div>
   <p data-rv="clock" class="rv-muted"></p>
-  <div class="rv-slide">
+  <div class="rv-slide" data-rv="slideBox">
     <div class="rv-row rv-slidehead"><strong data-rv="slideLabel"></strong><span data-rv="drawn" class="rv-badge" hidden>Drawn, not captured</span></div>
     <p data-rv="drawnReason" class="rv-muted" hidden></p>
     <label>Narration<textarea data-rv="narration" maxlength="1200" rows="4"></textarea></label>
@@ -74,11 +81,11 @@
         <label>Voice delay in seconds<input data-rv="voiceDelay" type="number" min="0" max="10" step="0.1" placeholder="Auto"></label>
       </div>
     </details>
-    <div class="rv-row rv-structure"><button data-rv="clone" class="secondary" type="button">Add a copy</button><button data-rv="remove" class="secondary" type="button">Remove slide</button><button data-rv="up" class="secondary" type="button">Move earlier</button><button data-rv="down" class="secondary" type="button">Move later</button><button data-rv="undo" class="secondary" type="button">Undo</button></div>
+    <div class="rv-row rv-structure" data-rv="structure"><button data-rv="clone" class="secondary" type="button">Add a copy</button><button data-rv="remove" class="secondary" type="button">Remove slide</button><button data-rv="up" class="secondary" type="button">Move earlier</button><button data-rv="down" class="secondary" type="button">Move later</button><button data-rv="undo" class="secondary" type="button">Undo</button></div>
     <p data-rv="source" class="rv-muted"></p>
   </div>
   <p data-rv="cost" class="rv-muted"></p>
-  <footer class="rv-row rv-foot"><button data-rv="save" class="primary" type="button">Save on this Mac</button><button data-rv="dismiss" class="secondary" type="button">Dismiss draft</button><button data-rv="close" class="secondary" type="button" hidden>Close</button><button data-rv="rendered" class="secondary" type="button" hidden>Watch saved video</button></footer>
+  <footer class="rv-row rv-foot" data-rv="foot"><button data-rv="save" class="primary" type="button">Save on this Mac</button><button data-rv="dismiss" class="secondary" type="button">Dismiss draft</button><button data-rv="close" class="secondary" type="button" hidden>Close</button><button data-rv="rendered" class="secondary" type="button" hidden>Watch saved video</button></footer>
   <div data-rv="boxModal" class="rv-modal" role="dialog" aria-modal="true" aria-label="Adjust highlight" hidden>
     <div class="rv-modal-card">
       <p>Drag on the screenshot to draw the highlight. Press Escape to cancel.</p>
@@ -116,9 +123,24 @@
     host.innerHTML = SHELL;
     host.hidden = false;
     const root = host.querySelector('.rv-review');
-    const q = (name) => root.querySelector(`[data-rv="${name}"]`);
+    // Every named part, looked up once: the Studio layout moves some of them out of root into the page's columns.
+    const nodes = new Map([...root.querySelectorAll('[data-rv]')].map((el) => [el.dataset.rv, el]));
+    const q = (name) => nodes.get(name) || null;
     const frame = q('frame'), video = q('video');
-    if (opts.footer === false) root.querySelector('.rv-foot').hidden = true;   // the host (Edit tab) has its own controls
+    if (opts.footer === false) q('foot').hidden = true;   // the host (Edit tab) has its own controls
+    const studio = opts.layout === 'studio' && opts.regions ? opts.regions : null;
+    const placed = [];                      // wrappers this mount put into the Studio page's regions (removed on dispose)
+    if (studio) {
+      root.classList.add('rv-studio');
+      const wrap = (region, cls, ...parts) => { if (!region) return; const d = document.createElement('div'); d.className = `rv-s ${cls}`; d.append(...parts); region.append(d); placed.push(d); };
+      wrap(studio.top, 'rv-s-top', q('titlebox'), q('state'), q('undo'), q('foot'));
+      q('sbar').append(q('playSlide'), q('scrub'));
+      wrap(studio.right, 'rv-s-right', q('slideBox'), q('videoSettings'), q('cost'));
+      wrap(studio.strip, 'rv-s-strip', q('stripBox'), q('structure'));
+      for (const n of ['head', 'carousel', 'playRow', 'navRow', 'clock']) q(n).hidden = true;
+      for (const n of ['sbar', 'describe', 'stripBox']) q(n).hidden = false;
+    }
+    const mine = (el) => !!el && (root.contains(el) || placed.some((p) => p.contains(el)));
 
     // ---------- talking to the bridge ----------
     const P = (suffix = '') => `/motion/${enc(id)}${suffix}`;
@@ -265,7 +287,7 @@
     }
 
     // ---------- structural actions (each waits for the queue) ----------
-    async function structural(kind) {
+    async function structural(kind, arg) {
       if (!selected) return;
       try { await flushText(); } catch { return; }
       const sel = selected;
@@ -277,6 +299,18 @@
           const j = kind === 'up' ? i - 1 : i + 1;
           if (j < 0 || j >= spec.scenes.length || spec.scenes[j].type !== 'step') return;
           [spec.scenes[i], spec.scenes[j]] = [spec.scenes[j], spec.scenes[i]];
+        }).catch(() => {});
+      }
+      if (kind === 'move') {                                  // the Studio strip: drop a slide before another one
+        const before = arg;
+        return saveSpec((spec) => {
+          const i = spec.scenes.findIndex((s) => s.id === sel);
+          if (i < 0 || before === sel) return;
+          const [moved] = spec.scenes.splice(i, 1);
+          let j = before ? spec.scenes.findIndex((s) => s.id === before) : spec.scenes.length;
+          if (j < 0) j = spec.scenes.length;
+          const firstStep = spec.scenes.findIndex((s) => s.type === 'step');
+          spec.scenes.splice(Math.max(j, firstStep < 0 ? spec.scenes.length : firstStep), 0, moved);
         }).catch(() => {});
       }
       if (kind === 'clone') {
@@ -404,7 +438,7 @@
       } else if (d.type === 'time') {
         player.t = Number(d.t) || 0; player.playing = !!d.playing; player.scene = d.scene || null;
         // The full preview carries the carousel along, unless a field is being edited.
-        if (player.playing && !player.bounded && d.scene && d.scene !== selected && steps().some((s) => s.id === d.scene) && !root.contains(document.activeElement?.closest?.('input,textarea,select'))) { selected = d.scene; paint(); }
+        if (player.playing && !player.bounded && d.scene && d.scene !== selected && steps().some((s) => s.id === d.scene) && !mine(document.activeElement?.closest?.('input,textarea,select'))) { selected = d.scene; paint(); }
       } else if (d.type === 'audio-blocked') player.blocked = true;
       else if (d.type === 'audio-running') player.blocked = false;
       paintPlayer();
@@ -460,6 +494,40 @@
       q('sound').hidden = !player.blocked;
       for (const n of ['playSlide', 'playAll', 'pause', 'scrub']) q(n).disabled = !player.ready;
       frame.hidden = player.showVideo; video.hidden = !player.showVideo;
+      if (studio) {
+        const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+        q('time').textContent = `${mmss(player.t)} / ${mmss(total)}`;
+        q('playToggle').innerHTML = player.playing ? '&#10074;&#10074;' : '&#9654;';
+        q('playToggle').setAttribute('aria-label', player.playing ? 'Pause' : 'Play');
+        q('playToggle').disabled = q('restart').disabled = !player.ready;
+      }
+    }
+    // The Studio layout's slide strip: one thumbnail per slide (its own screenshot), rebuilt only when the slides change.
+    let stripSig = '';
+    function paintStrip() {
+      if (!studio || !st) return;
+      const list = steps(), el = q('strip');
+      const sig = JSON.stringify(list.map((s) => [s.id, s.image || '']));
+      if (sig !== stripSig) {
+        stripSig = sig;
+        el.replaceChildren(...list.map((s, k) => {
+          const b = document.createElement('button');
+          b.type = 'button'; b.className = 'rv-thumb'; b.dataset.scene = s.id; b.draggable = true; b.setAttribute('role', 'option');
+          const img = document.createElement('img');
+          img.alt = ''; img.loading = 'lazy'; img.draggable = false;
+          img.src = `${bridge()}/motion/${enc(id)}/img/${enc(s.id)}?v=${enc(s.image || st.version)}`;
+          const n = document.createElement('span'); n.className = 'rv-thumb-n'; n.textContent = String(k + 1);
+          b.append(img, n);
+          return b;
+        }));
+      }
+      const busyNow = saving || !!st.review?.busy || !!voicing || !!blocked;
+      for (const b of el.children) {
+        const on = b.dataset.scene === selected, v = shown(b.dataset.scene);
+        b.classList.toggle('on', on); b.setAttribute('aria-selected', String(on));
+        b.title = `Slide ${[...el.children].indexOf(b) + 1}: ${(v?.narration || v?.caption || '').trim().slice(0, 120)}`;
+        b.draggable = !busyNow;
+      }
     }
     const setValue = (el, v) => { if (document.activeElement !== el && el.value !== v) el.value = v; };
     function paint() {
@@ -499,7 +567,7 @@
       if (selected) jump.value = selected;
       // the selected slide
       const s = selected ? shown(selected) : null;
-      root.querySelector('.rv-slide').hidden = !s;
+      q('slideBox').hidden = !s;
       if (s) {
         const acked = st.spec.scenes.find((x) => x.id === s.id);
         q('slideLabel').textContent = `Slide ${i + 1}`;
@@ -554,6 +622,7 @@
       q('rendered').hidden = draft || !r;
       q('rendered').textContent = player.showVideo ? 'Back to the live preview' : r?.stale ? 'Watch saved video (older than your edits)' : 'Watch saved video';
       paintPlayer();
+      paintStrip();
     }
 
     function select(sceneId, { seek = true } = {}) {
@@ -589,6 +658,7 @@
       try { video.removeAttribute('src'); video.load(); } catch { /* none */ }
       host.hidden = true;
       host.replaceChildren();
+      for (const p of placed) p.remove();
       if (mounts.get(host) === handle) mounts.delete(host);
     }
 
@@ -630,6 +700,30 @@
     field('sound', () => { toPlayer({ type: 'play', ...(player.lastPlay || {}) }); }, 'click');
     field('scrub', () => { const total = player.timeline?.total || 0; player.bounded = false; toPlayer({ type: 'seek', t: (Number(q('scrub').value) / 1000) * total }); });
     for (const k of ['clone', 'remove', 'up', 'down', 'undo']) field(k, () => structural(k), 'click');
+    // Studio layout: play/pause, play from the start, and the slide strip (click to select, drag to reorder, arrow keys).
+    field('playToggle', () => { if (player.playing) { player.bounded = false; toPlayer({ type: 'pause' }); } else { const total = player.timeline?.total || 0; play(player.t >= total - 0.05 ? { from: 0 } : {}); } }, 'click');
+    field('restart', () => play({ from: 0 }), 'click');
+    let dragging = null;
+    field('strip', (e) => { const b = e.target.closest?.('.rv-thumb'); if (b) select(b.dataset.scene); }, 'click');
+    field('strip', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const l = steps(), i = l.findIndex((s) => s.id === selected), j = i + (e.key === 'ArrowLeft' ? -1 : 1);
+      if (j >= 0 && j < l.length) { e.preventDefault(); select(l[j].id); q('strip').querySelector(`.rv-thumb[data-scene="${CSS.escape(l[j].id)}"]`)?.focus(); }
+    }, 'keydown');
+    field('strip', (e) => { const b = e.target.closest?.('.rv-thumb'); if (!b) return; dragging = b.dataset.scene; e.dataTransfer?.setData('text/plain', dragging); if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'; }, 'dragstart');
+    field('strip', (e) => { if (dragging) { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'; } }, 'dragover');
+    field('strip', (e) => {
+      if (!dragging) return;
+      e.preventDefault();
+      const from = dragging; dragging = null;
+      const b = e.target.closest?.('.rv-thumb'), l = steps();
+      if (!b || b.dataset.scene === from) return;
+      const fi = l.findIndex((s) => s.id === from), ti = l.findIndex((s) => s.id === b.dataset.scene);
+      const before = fi < ti ? (l[ti + 1]?.id || null) : b.dataset.scene;   // dropped on a later slide: lands after it
+      selected = from;
+      structural('move', before);
+    }, 'drop');
+    field('strip', () => { dragging = null; }, 'dragend');
     field('save', save, 'click');
     field('dismiss', dismiss, 'click');
     field('close', close, 'click');
@@ -707,6 +801,7 @@
   const finishClose = (id) => release(id);
   window.onMotionDraftReady = (id) => {
     if (!window.motionDraft?.enabled) return;
+    if (window.studioPanel?.draftReady?.(id)) return;                 // the Studio page's New video opens it in its Editor
     open(id, 'draft').catch((e) => console.warn('The review could not open', e));
   };
   // A reopened panel comes back to the review it left, after the flag is known.
@@ -716,6 +811,7 @@
     const { motionReviewSession: session } = await s.get('motionReviewSession');
     if (!session?.id || !window.motionDraft?.ready) return;
     if ((await window.motionDraft.ready()) !== true) return;
+    if (window.studioPanel && (await window.studioPanel.mode()) !== 'classic') return;   // the Studio page owns reviews now
     let res;
     try { res = await fetch(`${bridge()}/motion/${enc(session.id)}`, { cache: 'no-store' }); } catch { return; }   // keep it for later
     if (res.status === 404) { await s.remove(['motionReviewSession', 'motionReviewPending']); return; }

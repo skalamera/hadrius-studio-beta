@@ -87,6 +87,7 @@
   }
   async function openVideo(name, title) {
     if (!ed.enabled) return;
+    if (window.studioPanel?.openVideo?.(name, title)) return;        // inside the Studio page's Library: its Editor opens it
     const gen = leave();
     ed.name = name; ed.title = title || human(name);
     switchView('edit');
@@ -137,7 +138,9 @@
   async function mountReview(host, id) {
     const R = window.StudioReview;
     if (!R || typeof R.mount !== 'function') throw new Error('The slide review did not load, so this video was not opened. Reload the panel and try again.');
-    const h = await R.mount(host, { id, mode: 'saved', footer: false, onClose: () => back() });
+    // On the Studio page (studio.js) the same review is placed in the Editor's columns: window.studioReviewLayout() adds layout + regions.
+    const layout = typeof window.studioReviewLayout === 'function' ? window.studioReviewLayout() : {};
+    const h = await R.mount(host, { ...layout, id, mode: 'saved', footer: false, onClose: () => back() });
     if (!['flush', 'dispose', 'reload', 'save', 'lock'].every((k) => typeof h?.[k] === 'function')) { h?.dispose?.(); throw new Error('The slide review on this panel is too old to edit a saved video. Reload the panel and try again.'); }
     return h;
   }
@@ -362,7 +365,8 @@
     if (!shown) { ed.review?.pause(); try { $('#edVideo').pause(); } catch { /* none */ } return; }
     if (!ed.name) { show('edList'); loadList(); }
   };
-  window.studioEdit = { get enabled() { return ed.enabled; }, open: openVideo, get review() { return ed.review; } };
+  // leave(): the Studio page closes the open video (a job the bridge runs keeps running) before it opens a new draft.
+  window.studioEdit = { get enabled() { return ed.enabled; }, open: openVideo, get review() { return ed.review; }, leave: () => { leave(); ed.name = null; } };
   // The tab and the Recorded tab's Edit buttons exist only when the bridge says the new Studio is on. An unreachable
   // bridge is asked again a few times; it is never taken as "on".
   (async () => {

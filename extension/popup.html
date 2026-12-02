@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hadrius Studio</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <!-- Studio v2 (KBS_STUDIO_V2=1): the toolbar icon's popup. background.js sets it only while the bridge says the flag is on;
+       otherwise the icon opens the side panel as it always has. -->
+  <header class="pp-head"><img src="icons/wordmark.png" class="pp-wordmark" alt="Hadrius Studio"></header>
+  <button id="ppRecordNow" class="pp-btn pp-primary" type="button"><span class="pp-dot" aria-hidden="true">●</span><span><b>Record now</b><small>Opens the side panel and records this tab</small></span></button>
+  <button id="ppRecordClaude" class="pp-btn" type="button"><span class="pp-spark" aria-hidden="true">✨</span><span><b>Record with Claude</b><small>Opens the Studio page</small></span></button>
+  <p id="ppNote" class="pp-note" role="status" hidden></p>
+  <script src="studio-nav.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

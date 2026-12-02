@@ -1,6 +1,10 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const BRIDGE = 'http://127.0.0.1:8787';
+// Studio v2 (KBS_STUDIO_V2=1): the Studio page (studio.html) shows some of this panel's views inside an iframe,
+// sidepanel.html?studio=<library|slides|updates|newvideo>. Only that page ever adds the parameter (studio-mode.js / .css).
+const STUDIO_EMBED = new URLSearchParams(location.search).get('studio') || null;
+if (STUDIO_EMBED) document.body.classList.add('studio-embed', `studio-embed-${STUDIO_EMBED.replace(/[^a-z]/g, '')}`);
 let state = { recording:false, steps:[], script:{}, recordingId:null };
 let catalog = { modules:[] };
 let pylon = { modules:{} };
@@ -2001,6 +2005,8 @@ async function saveRecordPlanLater() {
 // Ad hoc recording: no plan, no modal — capture whatever the person does next in the active tab.
 async function recordNow() {
   if (state.recording) return;
+  // Studio v2 side panel (studio-mode.js): with no Clear button there, a new recording starts from an empty list.
+  if (window.studioPanel?.minimal && !(await window.studioPanel.beforeRecord())) return;
   await startRecordingDirectly();
 }
 
@@ -2301,6 +2307,7 @@ async function stopAndNarrate() {
       $('#narrationStatus').textContent = 'The video builder could not be checked. Your recording is saved. Try again when the bridge is available.';
       return;
     }
+    if (v2 && window.studioPanel?.minimal) return window.studioPanel.stopped();   // the Studio page's New video
     if (v2 && await window.motionDraft.offer()) return;
   }
   return classicNarrate();
@@ -4221,12 +4228,12 @@ function focusDriftJob(id) {
   driftUpdates.focus = id; driftUpdates.focusMissShown = false;
   openDriftUpdates();
 }
-chrome.storage.session.get(['pendingDriftJob'], (r) => {
+if (!STUDIO_EMBED) chrome.storage.session.get(['pendingDriftJob'], (r) => {
   const p = r?.pendingDriftJob;
   if (p?.id && Date.now() - (p.at || 0) < 60_000) { chrome.storage.session.remove('pendingDriftJob'); focusDriftJob(p.id); }
 });
 chrome.storage.onChanged.addListener((changes, area) => {
-  const p = area === 'session' && changes.pendingDriftJob?.newValue;
+  const p = !STUDIO_EMBED && area === 'session' && changes.pendingDriftJob?.newValue;
   if (p?.id) { chrome.storage.session.remove('pendingDriftJob'); focusDriftJob(p.id); }
 });
 async function loadDriftJobs() {

@@ -28,7 +28,33 @@ async function restore() {
 // then saved that empty list over the real draft — wiping every step.
 const restored = restore();
 
-chrome.runtime.onInstalled.addListener(() => chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }));
+chrome.runtime.onInstalled.addListener(() => chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).then(syncActionPopup, syncActionPopup));
+
+// Studio v2 (KBS_STUDIO_V2=1): the icon shows a small popup (popup.html: Record now / Record with Claude) instead of
+// opening the side panel. The bridge's GET /motion says whether the flag is on; off, a bridge without Motion, or no
+// answer at all leaves the icon exactly as it was (no popup, the side panel opens). Asked when the worker starts, on
+// browser startup, and whenever the side panel, the popup or the Studio page loads (STUDIO_SYNC_POPUP).
+async function readStudioFlag() {
+  const { bridgePort } = await getSettings();
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const r = await fetch(`http://127.0.0.1:${bridgePort}/motion`, { cache: 'no-store', signal: ctrl.signal });
+    if (r.status === 404) return false;
+    if (!r.ok) return null;
+    const body = await r.json().catch(() => null);
+    return body ? body.enabled === true : null;
+  } catch (_) { return null; } finally { clearTimeout(timer); }
+}
+async function syncActionPopup() {
+  const flag = await readStudioFlag();
+  try {
+    await chrome.action.setPopup({ popup: flag === true ? 'popup.html' : '' });
+    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: flag !== true });
+  } catch (_) { /* leave the icon as it is */ }
+  return flag;
+}
+syncActionPopup();
+chrome.runtime.onStartup.addListener(() => { syncActionPopup(); });
 
 // "Open in Studio" from a Slack drift notification: the webhook service's /api/studio-open page has a
 // button that extension/studio-open.js forwards here. Chrome only lets sidePanel.open() run during the
@@ -493,6 +519,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       case 'PANEL_RECIPE_LOOKUP': { try { return reply(await bridge('GET', `/recipe?name=${encodeURIComponent(msg.name)}`)); } catch (e) { return reply({ ok: false, error: String(e?.message || e) }); } }
       case 'PANEL_BRIDGE_HEALTH': { try { return reply(await bridge('GET', '/health')); } catch (e) { return reply({ ok: false, error: String(e?.message || e) }); } }
       case 'OPEN_DRIFT_JOB': return; // handled synchronously by the listener above (user-gesture rule)
+      case 'STUDIO_SYNC_POPUP': return reply({ ok: true, enabled: await syncActionPopup() });
       default: return reply({ ok: false, error: 'unknown message' });
     }
   })();
