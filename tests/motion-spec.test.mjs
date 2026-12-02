@@ -160,6 +160,31 @@ test('out-of-range values are refused with the field named', () => {
   for (const [tamper, why] of bad) { const next = editable(); tamper(next); const r = validateSpecEdit(editable(), next); assert.equal(r.ok, false); assert.match(r.error, why); }
 });
 
+test('highlight and typed text are separate: typedTarget is a box like the highlight, typed may be removed', () => {
+  const typing = () => { const s = editable(); s.scenes[1].typed = 'alex.rivera@example.com'; return s; };
+  // A typing box is checked like the highlight, and named as the typing box.
+  for (const bad of [{ x: 1, y: 1, width: 3, height: 9 }, { x: -1, y: 1, width: 9, height: 9 }, { x: 1, y: 1, width: 9 }, 'box'])
+    { const next = typing(); next.scenes[1].typedTarget = bad; const r = validateSpecEdit(typing(), next); assert.equal(r.ok, false); assert.match(r.error, /s01: typing box must be a box/); }
+  // Removing the highlight while moving the typing onto its old box: one edit, both fields explicit.
+  let next = typing(); next.scenes[1].typedTarget = { x: 10, y: 20, width: 72, height: 72, extra: 1 }; next.scenes[1].target = null;
+  let r = validateSpecEdit(typing(), next);
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual([r.spec.scenes[1].target, r.spec.scenes[1].typedTarget, r.spec.scenes[1].typed], [null, { x: 10, y: 20, width: 72, height: 72 }, 'alex.rivera@example.com']);
+  // Remove typing: typed null (or empty) and typedTarget null leave neither key behind; the highlight is untouched.
+  for (const gone of [null, '']) {
+    const prev = r.spec; next = structuredClone(prev); next.scenes[1].typed = gone; next.scenes[1].typedTarget = null; next.scenes[1].target = { x: 1, y: 2, width: 30, height: 40 };
+    const r2 = validateSpecEdit(prev, next);
+    assert.equal(r2.ok, true, r2.error);
+    assert.equal('typed' in r2.spec.scenes[1], false); assert.equal('typedTarget' in r2.spec.scenes[1], false);
+    assert.deepEqual(r2.spec.scenes[1].target, { x: 1, y: 2, width: 30, height: 40 });
+  }
+  // Narration and caption still refuse a missing value (only the typed text may be removed this way).
+  next = typing(); next.scenes[1].narration = null; assert.equal(validateSpecEdit(typing(), next).ok, false);
+  // A title has no typing box.
+  next = typing(); next.scenes[0].typedTarget = { x: 1, y: 1, width: 9, height: 9 }; r = validateSpecEdit(typing(), next);
+  assert.equal(r.ok, true); assert.equal('typedTarget' in r.spec.scenes[0], false);
+});
+
 test('the version changes with any change to the spec text', () => {
   assert.match(specVersion('{"a":1}'), /^[0-9a-f]{16}$/);
   assert.notEqual(specVersion('{"a":1}'), specVersion('{"a":2}'));

@@ -148,8 +148,10 @@ for (const s of scenes) {
       const k = Math.min(W / img.naturalWidth, H / img.naturalHeight);
       const ox = (W - img.naturalWidth * k) / 2, oy = (H - img.naturalHeight * k) / 2;
       Object.assign(img.style, { left: ox + 'px', top: oy + 'px', width: img.naturalWidth * k + 'px', height: img.naturalHeight * k + 'px' });
-      const g = s.target;
-      s.box = g && g.width >= 4 && g.height >= 4 ? { x: ox + g.x * k, y: oy + g.y * k, w: g.width * k, h: g.height * k } : null;
+      const fit = (g) => (g && g.width >= 4 && g.height >= 4 ? { x: ox + g.x * k, y: oy + g.y * k, w: g.width * k, h: g.height * k } : null);
+      s.box = fit(s.target);
+      // The typed text (TYPE chip) is its own overlay: on its own box (typedTarget), else on the highlight (older specs).
+      s.typeBox = s.typed ? (s.typedTarget ? fit(s.typedTarget) : s.box) : null;
     }));
   }
   $('layers').appendChild(el);
@@ -164,7 +166,8 @@ function plan() {
       const z = s.zoom ?? Math.min(CAM.maxZoom, Math.max(1, Math.min(W / (b.w * 3.2), H / (b.h * 3.2))));
       // Sit the target a little above centre so the caption band never covers it.
       s.view = clampView({ cx: b.x + b.w / 2, cy: b.y + b.h / 2 + (H * 0.07) / z, z });
-      s.rest = { x: b.x + (s.action === 'type' ? Math.min(b.w * 0.25, 60) : b.w / 2), y: b.y + b.h / 2 };
+      // A typing step's pointer rests at the start of the field, when the highlight is that field (no own typing box).
+      s.rest = { x: b.x + (s.action === 'type' && !s.typedTarget ? Math.min(b.w * 0.25, 60) : b.w / 2), y: b.y + b.h / 2 };
       const bottom = (b.y + b.h - (s.view.cy - H / (2 * z))) * z, top = (b.y - (s.view.cy - H / (2 * z))) * z;
       s.capTop = s.captionTop ?? bottom > H - 210;
       s.chipBelow = top < 110;
@@ -172,6 +175,7 @@ function plan() {
       s.view = s.zoom ? clampView({ cx: W / 2, cy: H / 2, z: s.zoom }) : wide;
       s.capTop = !!s.captionTop;
     }
+    if (s.typeBox && s.typeBox !== b) s.chipBelow = (s.typeBox.y - (s.view.cy - H / (2 * s.view.z))) * s.view.z < 110;
     // The camera sets off as the screen starts to change, so a transition is one movement, not a change and then a move.
     s.m0 = s.start; s.m1 = s.m0 + s.move;
     s.hlIn = Math.max(s.start + s.din, s.m0 + s.move * 0.6);    // the spotlight opens as the camera settles
@@ -247,7 +251,7 @@ function seek(t) {
   fxcam.style.transform = camT;
   const u = 1 / v.z;   // one screen pixel in world units: keeps strokes, pointer and chip a constant size on screen
 
-  let live = null, cap = null;
+  let live = null, typing = null, cap = null;
   for (const s of scenes) {
     const next = scenes[s.k + 1];
     const on = t >= s.start && (!next || t < next.start + next.din);      // until the next scene has fully replaced it
@@ -269,6 +273,7 @@ function seek(t) {
     } else {
       s.camEl.style.transform = camT;
       if (s.box && t >= s.hlIn && q < 1) live = s;
+      if (s.typeBox && t >= s.hlIn && q < 1) typing = s;
       const line = captionAt(s, t);
       if (line.text) {
         const cIn = s.start + (s.k ? Math.max(s.din * 0.8, 0.3) : 0.2), cOut = next ? s.out - 0.05 : total - 0.6;
@@ -290,16 +295,17 @@ function seek(t) {
   } else { hl.style.visibility = 'hidden'; spot.style.visibility = 'hidden'; }
 
   // typed value, spelled out beside the field
-  if (live && live.action === 'type' && live.typed) {
-    const b = live.box, text = String(live.typed).slice(0, 80), c0 = live.hlIn + 0.15;
-    const typeFor = Math.min(Math.max(text.length * 0.05, 0.4), 2.2, Math.max(0.4, live.out - c0 - 0.5));
+  // (its own overlay: shown whenever the slide has typed text and a box for it, with or without a highlight)
+  if (typing) {
+    const b = typing.typeBox, text = String(typing.typed).slice(0, 80), c0 = typing.hlIn + 0.15;
+    const typeFor = Math.min(Math.max(text.length * 0.05, 0.4), 2.2, Math.max(0.4, typing.out - c0 - 0.5));
     const p = ramp(t, c0, c0 + typeFor);
     chip.querySelector('span').textContent = text.slice(0, Math.round(text.length * p));
     chip.querySelector('i').style.opacity = p < 1 || Math.floor((t - c0) * 2) % 2 === 0 ? 1 : 0;
     Object.assign(chip.style, {
-      visibility: 'visible', opacity: lit,
-      left: b.x - 6 * u + 'px', top: (live.chipBelow ? b.y + b.h + 16 * u : b.y - 16 * u) + 'px',
-      transformOrigin: '0 0', transform: `scale(${u}) translateY(${live.chipBelow ? '0' : '-100%'})`,
+      visibility: 'visible', opacity: hlOpacity(typing, t),
+      left: b.x - 6 * u + 'px', top: (typing.chipBelow ? b.y + b.h + 16 * u : b.y - 16 * u) + 'px',
+      transformOrigin: '0 0', transform: `scale(${u}) translateY(${typing.chipBelow ? '0' : '-100%'})`,
     });
   } else chip.style.visibility = 'hidden';
 

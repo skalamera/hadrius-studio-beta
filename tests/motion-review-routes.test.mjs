@@ -361,6 +361,43 @@ test('undo restores spec and script together, advances the revision, never refun
   assert.equal(late.status, 409); assert.equal(late.body.code, 'conflict');
 });
 
+test('typed text and its typing box persist as one edit next to the highlight; Undo restores both; out-of-frame typing box refused', async (t) => {
+  const a = await app(t);
+  let r = await a.edit((s) => { s.scenes[1].typed = 'alex.rivera@example.com'; s.scenes[1].target = { x: 100, y: 200, width: 300, height: 40 }; });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const g1 = await a.get();
+  // The owner's sequence on the review: remove the highlight (typing keeps its box), then highlight something else.
+  r = await a.edit((s) => { s.scenes[1].typedTarget = { ...s.scenes[1].target }; s.scenes[1].target = null; });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual([r.body.spec.scenes[1].target, r.body.spec.scenes[1].typedTarget], [null, { x: 100, y: 200, width: 300, height: 40 }]);
+  r = await a.edit((s) => { s.scenes[1].target = { x: 500, y: 600, width: 200, height: 50 }; });
+  const onFile = JSON.parse(fs.readFileSync(path.join(a.dir, 'spec.json'), 'utf8')).scenes[1];
+  assert.deepEqual([onFile.target, onFile.typedTarget, onFile.typed], [{ x: 500, y: 600, width: 200, height: 50 }, { x: 100, y: 200, width: 300, height: 40 }, 'alex.rivera@example.com']);
+  const before = onDisk(a.dir);
+  r = await a.edit((s) => { s.scenes[1].typedTarget = { x: 1500, y: 10, width: 200, height: 40 }; });
+  assert.equal(r.status, 400); assert.match(r.body.error, /typing box of s01 goes outside its screenshot/);
+  assert.deepEqual(onDisk(a.dir), before, 'a refused typing box changes nothing');
+  // Remove typing: both keys go, the highlight stays.
+  r = await a.edit((s) => { s.scenes[1].typed = null; s.scenes[1].typedTarget = null; });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal('typed' in r.body.spec.scenes[1], false); assert.equal('typedTarget' in r.body.spec.scenes[1], false);
+  assert.deepEqual(r.body.spec.scenes[1].target, { x: 500, y: 600, width: 200, height: 50 });
+  // Undo x3: typing back, then the old highlight-less state, then the typing riding on the original highlight.
+  let u = await a.call('POST', '/undo', await a.tokens());
+  assert.deepEqual([u.body.spec.scenes[1].typed, u.body.spec.scenes[1].typedTarget], ['alex.rivera@example.com', { x: 100, y: 200, width: 300, height: 40 }]);
+  u = await a.call('POST', '/undo', await a.tokens());
+  assert.deepEqual([u.body.spec.scenes[1].target, u.body.spec.scenes[1].typedTarget], [null, { x: 100, y: 200, width: 300, height: 40 }]);
+  u = await a.call('POST', '/undo', await a.tokens());
+  assert.deepEqual([u.body.spec.scenes[1].target, 'typedTarget' in u.body.spec.scenes[1]], [{ x: 100, y: 200, width: 300, height: 40 }, false], 'one Undo restores the highlight and the typing anchor together');
+  assert.equal(u.body.version, g1.version);
+  // A copy of the slide keeps both overlays as they are.
+  await a.edit((s) => { s.scenes[1].typedTarget = { x: 100, y: 200, width: 300, height: 40 }; s.scenes[1].target = { x: 500, y: 600, width: 200, height: 50 }; });
+  const c = await a.call('POST', '/slides', { ...(await a.tokens()), source: 'copy', sceneId: 's01', afterId: 's01' });
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  const copy = c.body.spec.scenes.find((x) => x.id === c.body.sceneId);
+  assert.deepEqual([copy.typed, copy.typedTarget, copy.target], ['alex.rivera@example.com', { x: 100, y: 200, width: 300, height: 40 }, { x: 500, y: 600, width: 200, height: 50 }]);
+});
+
 test('undo is limited to the newest 30 edits', async (t) => {
   const a = await app(t);
   for (let i = 0; i < 31; i++) await a.edit((s) => { s.scenes[1].caption = `c${i}`; });

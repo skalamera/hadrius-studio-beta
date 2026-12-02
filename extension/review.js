@@ -28,7 +28,7 @@
     return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
   };
   const storage = () => (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) || null;
-  const STEP_FIELDS = ['narration', 'caption', 'typed', 'dur', 'target', 'zoom', 'captionTop', 'transition', 'voiceDelay'];
+  const STEP_FIELDS = ['narration', 'caption', 'typed', 'typedTarget', 'dur', 'target', 'zoom', 'captionTop', 'transition', 'voiceDelay'];
   const TITLE_FIELDS = ['title', 'kicker'];
   const BLOCKING = new Set(['conflict', 'damaged', 'operation_mismatch', 'operation_running']);
 
@@ -73,7 +73,17 @@
     </div>
     <p data-rv="durWarn" class="rv-warn" hidden></p>
     <label data-rv="zoomLabel" hidden>Custom zoom <span data-rv="zoomValue"></span><input data-rv="zoom" type="range" min="1" max="3" step="0.05"></label>
-    <div class="rv-row"><button data-rv="box" class="secondary" type="button">Adjust highlight</button><button data-rv="clearBox" class="secondary" type="button">Remove highlight</button></div>
+    <div class="rv-overlay" data-rv="hlSection" role="group" aria-labelledby="rv-hl-h">
+      <strong class="rv-overlay-h" id="rv-hl-h">Highlight</strong>
+      <p data-rv="hlNote" class="rv-muted"></p>
+      <div class="rv-row"><button data-rv="box" class="secondary" type="button">Adjust highlight</button><button data-rv="clearBox" class="secondary" type="button">Remove highlight</button></div>
+    </div>
+    <div class="rv-overlay" data-rv="typingSection" role="group" aria-labelledby="rv-ty-h">
+      <strong class="rv-overlay-h" id="rv-ty-h">Typed text</strong>
+      <label data-rv="typedLabel">Text shown being typed<input data-rv="typed" maxlength="1200" autocomplete="off" spellcheck="false"></label>
+      <p data-rv="typingNote" class="rv-muted"></p>
+      <div class="rv-row"><button data-rv="typingAdd" class="secondary" type="button">Add typing</button><button data-rv="typingMove" class="secondary" type="button">Move typing box</button><button data-rv="typingRemove" class="secondary" type="button">Remove typing</button></div>
+    </div>
     <details class="rv-more"><summary>More options</summary>
       <div class="rv-grid2">
         <label>Caption position<select data-rv="captionTop"><option value="auto">Auto</option><option value="top">Top</option><option value="bottom">Bottom</option></select></label>
@@ -88,7 +98,8 @@
   <footer class="rv-row rv-foot" data-rv="foot"><button data-rv="save" class="primary" type="button">Save on this Mac</button><button data-rv="dismiss" class="secondary" type="button">Dismiss draft</button><button data-rv="close" class="secondary" type="button" hidden>Close</button><button data-rv="rendered" class="secondary" type="button" hidden>Watch saved video</button></footer>
   <div data-rv="boxModal" class="rv-modal" role="dialog" aria-modal="true" aria-label="Adjust highlight" hidden>
     <div class="rv-modal-card">
-      <p>Drag on the screenshot to draw the highlight. Press Escape to cancel.</p>
+      <p data-rv="boxLead">Drag on the screenshot to draw the highlight. Press Escape to cancel.</p>
+      <label data-rv="boxTextLabel" hidden>Typed text<input data-rv="boxText" maxlength="1200" autocomplete="off" spellcheck="false"></label>
       <div class="rv-drawwrap" data-rv="boxWrap"><img data-rv="boxImg" alt="Screenshot of this slide" draggable="false"><div data-rv="boxRect" class="rv-rect" hidden></div></div>
       <p data-rv="boxHint" class="rv-muted"></p>
       <div class="rv-row"><button data-rv="boxApply" class="primary" type="button" disabled>Use this highlight</button><button data-rv="boxCancel" class="secondary" type="button">Cancel</button></div>
@@ -447,19 +458,36 @@
       paintPlayer();
     });
 
-    // ---------- the highlight editor ----------
-    let drag = null, drawn = undefined;
-    function openBox() {
+    // ---------- the box editor: the highlight, or the typing box ----------
+    // A slide has two separate overlays. The highlight (target) is the spotlight, outline and camera focus. The typed
+    // text (typed) is the TYPE chip, drawn on its own box (typedTarget) or, for slides made before that existed, on the
+    // highlight. The same drawing tool sets either; boxMode says which: 'target', 'typing-add' (text + box) or 'typing-move'.
+    let drag = null, drawn = undefined, boxMode = 'target', boxOpener = 'box';
+    const typingBoxOf = (s) => (s?.typed ? s.typedTarget || s.target || null : null);
+    function applyReady() {
+      q('boxApply').disabled = !drawn || (boxMode === 'typing-add' && !q('boxText').value.trim());
+    }
+    function openBox(kind = 'target') {
       const s = shown(selected);
       if (!s) return;
-      const img = q('boxImg');
-      drawn = undefined; q('boxApply').disabled = true; q('boxHint').textContent = '';
-      img.onload = () => paintRect(s.target || null);
+      const img = q('boxImg'), typing = kind !== 'target';
+      boxMode = kind; boxOpener = kind === 'target' ? 'box' : kind === 'typing-add' ? 'typingAdd' : 'typingMove';
+      // Typing starts from the box it already has, else the highlight: usually the field the text goes into.
+      const start = typing ? (typingBoxOf(s) || s.target || null) : (s.target || null);
+      drawn = typing && start ? { ...start } : undefined;
+      q('boxModal').setAttribute('aria-label', kind === 'target' ? 'Adjust highlight' : kind === 'typing-add' ? 'Add typing' : 'Move typing box');
+      q('boxLead').textContent = typing ? 'Drag over the field the text is typed into. The typed text shows just above it. Press Escape to cancel.' : 'Drag on the screenshot to draw the highlight. Press Escape to cancel.';
+      q('boxApply').textContent = kind === 'target' ? 'Use this highlight' : kind === 'typing-add' ? 'Add this typing' : 'Use this typing box';
+      q('boxTextLabel').hidden = kind !== 'typing-add';
+      q('boxText').value = kind === 'typing-add' ? (s.typed || '') : '';
+      q('boxHint').textContent = typing && start ? `Typing box ${start.width} by ${start.height} pixels${s.typedTarget ? '' : ' (the highlight)'}.` : '';
+      applyReady();
+      img.onload = () => paintRect(start);
       img.src = `${bridge()}/motion/${enc(id)}/img/${enc(selected)}?v=${enc(st.version)}`;
       q('boxModal').hidden = false;
-      q('boxCancel').focus();
+      (kind === 'typing-add' ? q('boxText') : q('boxCancel')).focus();
     }
-    function closeBox() { q('boxModal').hidden = true; drag = null; q('box').focus(); }
+    function closeBox() { q('boxModal').hidden = true; drag = null; q(boxOpener)?.focus(); }
     function paintRect(box) {
       const img = q('boxImg'), r = q('boxRect');
       if (!box || !img.naturalWidth) { r.hidden = true; return; }
@@ -473,11 +501,26 @@
     on(q('boxImg'), 'pointerup', (e) => {
       if (!drag) return;
       const box = screenshotBox(drag, { x: e.clientX, y: e.clientY }, q('boxImg').getBoundingClientRect(), natural());
-      drag = null; drawn = box; paintRect(box);
-      q('boxApply').disabled = !box;
-      q('boxHint').textContent = box ? `Highlight ${box.width} by ${box.height} pixels.` : 'That box is too small. Drag a larger area.';
+      drag = null; drawn = box || undefined; paintRect(box);
+      applyReady();
+      q('boxHint').textContent = box ? `${boxMode === 'target' ? 'Highlight' : 'Typing box'} ${box.width} by ${box.height} pixels.` : 'That box is too small. Drag a larger area.';
     });
-    on(q('boxApply'), 'click', () => { if (drawn) { setPatch(selected, 'target', drawn); closeBox(); paint(); changed(); } });
+    on(q('boxText'), 'input', applyReady);
+    on(q('boxApply'), 'click', () => {
+      if (!drawn) return;
+      if (boxMode === 'target') {
+        // Moving or adding a highlight never carries the typed text with it: pin an old slide's typing (no box of its
+        // own) to the field it was on, in the same edit.
+        const cur = shown(selected);
+        if (cur?.typed && !cur.typedTarget && cur.target) setPatch(selected, 'typedTarget', { ...cur.target });
+        setPatch(selected, 'target', drawn);
+      }
+      else {
+        if (boxMode === 'typing-add') { const text = q('boxText').value.trim(); if (!text) return; setPatch(selected, 'typed', text); }
+        setPatch(selected, 'typedTarget', drawn);           // one edit: text and box together, one Undo
+      }
+      closeBox(); paint(); changed();
+    });
     on(q('boxCancel'), 'click', closeBox);
     on(q('boxModal'), 'keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); closeBox(); } });
 
@@ -590,6 +633,18 @@
         setValue(q('voiceDelay'), s.voiceDelay != null ? String(s.voiceDelay) : '');
         q('clearBox').disabled = !s.target || busyNow;
         q('box').textContent = s.target ? 'Adjust highlight' : 'Add a highlight';
+        q('hlNote').textContent = s.target ? 'The spotlight and the camera focus on this box.' : 'No highlight on this slide.';
+        // Typed text: its own overlay, added and removed separately from the highlight.
+        const hasTyping = !!s.typed;
+        q('typedLabel').hidden = !hasTyping;
+        if (hasTyping) setValue(q('typed'), s.typed);
+        q('typingNote').textContent = !hasTyping ? 'No typed text on this slide.'
+          : s.typedTarget ? 'Shown just above its own typing box.'
+          : s.target ? 'Shown just above the highlight. Move the typing box to give it a box of its own.'
+          : 'Not shown: it has no box. Move the typing box onto the field.';
+        q('typingAdd').hidden = hasTyping;
+        q('typingMove').hidden = q('typingRemove').hidden = !hasTyping;
+        q('typingRemove').disabled = busyNow;
         const pending = (st.review?.pending || []).includes(s.id) || (acked && needsVoice(acked)) || (patched(s.id, 'narration') && needsVoice(s));
         const note = voicing === s.id ? 'ElevenLabs is voicing this line.' : lockText
           ? (pending ? `This line was not voiced. ${lockText} Put back the words it had to keep its audio.` : lockText)
@@ -608,7 +663,7 @@
         q('remove').disabled = busyNow || !!blocked || list.length <= 1;
         q('up').disabled = busyNow || !!blocked || idx <= firstStep;
         q('down').disabled = busyNow || !!blocked || idx >= st.spec.scenes.length - 1;
-        for (const n of ['narration', 'caption', 'dur', 'zoomMode', 'zoom', 'captionTop', 'transition', 'voiceDelay', 'box']) q(n).disabled = saving;
+        for (const n of ['narration', 'caption', 'dur', 'zoomMode', 'zoom', 'captionTop', 'transition', 'voiceDelay', 'box', 'typed', 'typingAdd', 'typingMove']) q(n).disabled = saving;
         if (lockText && !pending) q('narration').disabled = true;   // an edited line stays editable so its words can be put back
       }
       q('undo').disabled = busyNow || !!blocked || !st.history?.canUndo;
@@ -692,8 +747,25 @@
       if (raw && (!Number.isFinite(v) || v < 0 || v > 10)) { say('The voice delay is between 0 and 10 seconds. It was not saved.'); return; }
       setPatch(selected, 'voiceDelay', raw ? v : null); changed();
     }, 'change');
-    field('box', openBox, 'click');
-    field('clearBox', () => { setPatch(selected, 'target', null); paint(); changed(); }, 'click');
+    field('box', () => openBox('target'), 'click');
+    // Removing the highlight never takes the typed text with it: typing that sat on the highlight keeps that box as its
+    // own (typedTarget), in the same edit, so it stays on its field and does not follow a highlight drawn later.
+    field('clearBox', () => {
+      const s = shown(selected);
+      if (!s) return;
+      if (s.typed && !s.typedTarget && s.target) setPatch(selected, 'typedTarget', { ...s.target });
+      setPatch(selected, 'target', null); paint(); changed();
+    }, 'click');
+    field('typed', () => {
+      if (!selected) return;
+      const text = q('typed').value;
+      // An emptied box keeps the saved text (Remove typing removes it), so a half-cleared field never drops the chip.
+      if (!text.trim()) { const m = patches.get(selected); m?.delete('typed'); if (m && !m.size) patches.delete(selected); paintStatus(); return; }
+      setPatch(selected, 'typed', text); edited();
+    });
+    field('typingAdd', () => openBox('typing-add'), 'click');
+    field('typingMove', () => openBox('typing-move'), 'click');
+    field('typingRemove', () => { if (!selected) return; setPatch(selected, 'typed', null); setPatch(selected, 'typedTarget', null); paint(); changed(); }, 'click');
     field('prev', () => { const l = steps(), i = l.findIndex((s) => s.id === selected); if (i > 0) select(l[i - 1].id); }, 'click');
     field('next', () => { const l = steps(), i = l.findIndex((s) => s.id === selected); if (i >= 0 && i < l.length - 1) select(l[i + 1].id); }, 'click');
     field('jump', () => select(q('jump').value), 'change');

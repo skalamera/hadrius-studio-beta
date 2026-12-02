@@ -404,13 +404,17 @@ export function createMotionReview(deps) {
       }) };
       const v = validateSpecEdit(cur.spec, next);
       if (!v.ok) return fail(400, 'invalid_edit', `Nothing was saved: ${v.error}.`);
+      // The highlight (target) and the typing box (typedTarget, where the TYPE chip sits) are checked the same way.
       for (const s of v.spec.scenes) {
         const was = saved.get(s.id);
-        if (s.type !== 'step' || !s.target || same(s.target, was.target)) continue;
-        const size = imageSize(abs(s.image));
-        if (!size) return fail(400, 'invalid_edit', `Nothing was saved: the screenshot of ${s.id} could not be measured, so its highlight cannot be checked.`);
-        const t = s.target;
-        if (t.x < 0 || t.y < 0 || t.x + t.width > size.width || t.y + t.height > size.height) return fail(400, 'invalid_edit', `Nothing was saved: the highlight of ${s.id} goes outside its screenshot.`);
+        if (s.type !== 'step') continue;
+        for (const [key, what] of [['target', 'highlight'], ['typedTarget', 'typing box']]) {
+          if (!s[key] || same(s[key], was[key])) continue;
+          const size = imageSize(abs(s.image));
+          if (!size) return fail(400, 'invalid_edit', `Nothing was saved: the screenshot of ${s.id} could not be measured, so its ${what} cannot be checked.`);
+          const t = s[key];
+          if (t.x < 0 || t.y < 0 || t.x + t.width > size.width || t.y + t.height > size.height) return fail(400, 'invalid_edit', `Nothing was saved: the ${what} of ${s.id} goes outside its screenshot.`);
+        }
       }
       // A draft is saved under its title: a changed English title renames the draft's future folder (spec.name), so a
       // name already used on this Mac can be fixed by retitling. A saved project keeps its folder name; a Spanish draft

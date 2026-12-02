@@ -21,9 +21,11 @@ export const specVersion = (text) => crypto.createHash('sha256').update(text).di
 
 // What the panel may change, by scene type. Everything else in a saved spec (files, voice, takes, music, cards)
 // is taken from the saved copy, never from the request.
-const STEP_EDITS = { narration: 'text', caption: 'text', typed: 'text', dur: 'dur', target: 'target', zoom: 'zoom', captionTop: 'flag', transition: 'transition', voiceDelay: 'delay' };
+// A slide has two separate overlays: the highlight (target: spotlight, outline, camera focus) and the typed text
+// (typed: the TYPE chip). The chip sits on typedTarget when set, else on the highlight (specs made before typedTarget).
+const STEP_EDITS = { narration: 'text', caption: 'text', typed: 'text', typedTarget: 'target', dur: 'dur', target: 'target', zoom: 'zoom', captionTop: 'flag', transition: 'transition', voiceDelay: 'delay' };
 const TITLE_EDITS = { title: 'text', kicker: 'text' };
-const LABEL = { narration: 'narration', caption: 'caption', typed: 'typed text', dur: 'length', target: 'highlight', zoom: 'zoom', captionTop: 'caption position', transition: 'transition', voiceDelay: 'voice delay', title: 'title', kicker: 'badge' };
+const LABEL = { narration: 'narration', caption: 'caption', typed: 'typed text', typedTarget: 'typing box', dur: 'length', target: 'highlight', zoom: 'zoom', captionTop: 'caption position', transition: 'transition', voiceDelay: 'voice delay', title: 'title', kicker: 'badge' };
 const num = (v, lo, hi) => Number.isFinite(v) && v >= lo && v <= hi;
 const PROBLEM = {
   text: (v) => (typeof v === 'string' && v.length <= 1200 ? null : 'must be text of at most 1200 characters'),
@@ -52,9 +54,11 @@ export function validateSpecEdit(prev, next) {
   for (const [i, scene] of spec.scenes.entries()) {
     for (const [key, kind] of Object.entries(scene.type === 'title' ? TITLE_EDITS : STEP_EDITS)) {
       if (!(key in next.scenes[i])) continue;
-      const v = next.scenes[i][key], problem = PROBLEM[kind](v);
+      const v = next.scenes[i][key], problem = key === 'typed' && (v == null || v === '') ? null : PROBLEM[kind](v);   // no typed text = no TYPE chip
       if (problem) return { ok: false, error: `${scene.id}: ${LABEL[key]} ${problem}` };
-      if (kind === 'target') scene[key] = v ? { x: v.x, y: v.y, width: v.width, height: v.height } : null;
+      if (key === 'typed' && (v == null || v === '')) { delete scene[key]; continue; }
+      if (key === 'typedTarget') { if (v) scene[key] = { x: v.x, y: v.y, width: v.width, height: v.height }; else delete scene[key]; }
+      else if (kind === 'target') scene[key] = v ? { x: v.x, y: v.y, width: v.width, height: v.height } : null;
       else if (v == null) delete scene[key];
       else scene[key] = v;
     }

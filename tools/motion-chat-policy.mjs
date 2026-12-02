@@ -265,7 +265,7 @@ export function visualPatch(scene, proposal, frame) {
   return next;
 }
 
-const PROTECTED = ['id', 'type', 'image', 'audio', 'audioDur', 'audioText', 'narration', 'caption', 'typed', 'source', 'stepId', 'sourceStepId', 'drawn', 'overlays', 'route', 'action', 'viewport'];
+const PROTECTED = ['id', 'type', 'image', 'audio', 'audioDur', 'audioText', 'narration', 'caption', 'typed', 'typedTarget', 'source', 'stepId', 'sourceStepId', 'drawn', 'overlays', 'route', 'action', 'viewport'];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const top = (x) => { const { scenes, ...rest } = x; return rest; };
 // Why an answer that changes nothing changed nothing, in the owner's words (seen live: "remove zoom" answered zoom:null,
