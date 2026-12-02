@@ -94,6 +94,9 @@ export function syncScript(spec, previous) {
   return script;
 }
 
+// The bridge's (and the side panel's) safeName: a title as a file and folder name.
+export const safeFolderName = (name) => String(name || 'untitled').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'untitled';
+
 // ---------- Task 3: recoverable paired writes ----------
 export function recoverProject(dir) {
   const file = path.join(dir, TXN);
@@ -271,6 +274,7 @@ export function createMotionReview(deps) {
   const verifyRender = deps.verifyRender || verifyMp4;
   const imageSize = deps.imageSize || ((f) => pngSize(f));
   const nameExists = deps.nameExists || (() => false);
+  const safeName = deps.safeName || safeFolderName;
   const now = deps.now || (() => new Date().toISOString());
   const newId = deps.uuid || (() => crypto.randomUUID());
   const abs = (p) => (path.isAbsolute(p) ? p : path.resolve(REPO_ROOT, p));
@@ -377,6 +381,16 @@ export function createMotionReview(deps) {
   }
   const receipt = (kind, hash, extra = {}) => ({ kind, hash, status: 'done', at: now(), ...extra });
 
+  // The folder name a draft would be saved under after this edit, or null when the name stays as it is.
+  function draftName(id, before, after) {
+    if (!DRAFT_ID.test(id) || (after.language && after.language !== 'en')) return null;
+    const title = (s) => s.scenes.find((x) => x.type === 'title')?.title;
+    const t = title(after);
+    if (typeof t !== 'string' || !t.trim() || t === title(before)) return null;
+    const name = safeName(t.trim());
+    return name !== after.name ? name : null;
+  }
+
   // ---- POST /motion/:id/spec : wording, numbers, boxes, remove, reorder ----
   async function editSpec(id, body) {
     return guarded(id, body, 'edit', { spec: body?.spec }, async ({ dir, cur, operationId, hash }) => {
@@ -398,8 +412,14 @@ export function createMotionReview(deps) {
         const t = s.target;
         if (t.x < 0 || t.y < 0 || t.x + t.width > size.width || t.y + t.height > size.height) return fail(400, 'invalid_edit', `Nothing was saved: the highlight of ${s.id} goes outside its screenshot.`);
       }
+      // A draft is saved under its title: a changed English title renames the draft's future folder (spec.name), so a
+      // name already used on this Mac can be fixed by retitling. A saved project keeps its folder name; a Spanish draft
+      // keeps its English base name (the title there is the translation).
+      const renamed = draftName(id, cur.spec, v.spec);
+      if (renamed) v.spec.name = renamed;
       if (same(v.spec, cur.spec)) return ok(id, { changed: false });
       const script = syncScript(v.spec, cur.script);
+      if (renamed) script.name = renamed;
       commitProject(dir, cur, v.spec, script, { meta: withReceipt(cur.meta, operationId, receipt('edit', hash)) });
       lastError.delete(id);
       return ok(id, { changed: true });
@@ -460,7 +480,7 @@ export function createMotionReview(deps) {
       if (!/^el:[A-Za-z0-9]{20}$/.test(String(cur.spec.voice || ''))) return fail(409, 'voice_refused', 'This line was saved, but it was not voiced: the video has no ElevenLabs voice. Nothing was charged.');
       busy.set(id, 'voice');
       try {
-        return await inProviderLane(async () => {
+        const out = await inProviderLane(async () => {
           const request = {
             voice: cur.spec.voice, dir: path.join(dir, 'assets'), line: { id: sceneId, text }, operationId, journal: path.join(dir, 'voice-journal.json'),
             reference: cur.spec.scenes.filter((s) => s.audio).map((s) => ({ id: s.id, text: s.audioText || '', audio: s.audio })),
@@ -516,6 +536,10 @@ export function createMotionReview(deps) {
           lastError.delete(id);
           return ok(id, result);
         });
+        // The answer describes the project after this line: it is no longer being voiced.
+        busy.delete(id);
+        if (out.body?.review) out.body.review.busy = null;
+        return out;
       } finally { busy.delete(id); }
     });
   }

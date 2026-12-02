@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="sidepanel.css">
   <link rel="stylesheet" href="create.css">
   <link rel="stylesheet" href="draft.css">
+  <link rel="stylesheet" href="review.css">
 </head>
 <body>
   <header>
@@ -122,6 +123,8 @@
         <button id="mdAgain" class="secondary" type="button">Build it again</button>
       </div>
     </section>
+    <!-- Studio v2 (KBS_STUDIO_V2=1): the slide review of the ready draft (review.js / review.css). Hidden unless a draft is ready. -->
+    <section id="motionRecordReview" hidden></section>
     <section id="videoPreview" class="video-preview" hidden>
       <div class="video-preview-head">
         <span class="video-preview-title">Rendered video</span>
@@ -707,5 +710,6 @@
   <script src="sidepanel.js"></script>
   <script src="create.js"></script>
   <script src="draft.js"></script>
+  <script src="review.js"></script>
 </body>
 </html>

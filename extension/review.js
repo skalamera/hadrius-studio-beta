@@ -1,0 +1,719 @@
+// Studio v2 (KBS_STUDIO_V2=1): the slide review (M3). One component, mounted by the Record tab when a Motion draft is
+// ready (window.onMotionDraftReady, called once by draft.js) and, in M4, by Edit for a saved video:
+//   const handle = await window.StudioReview.mount(host, { id, mode: 'draft' | 'saved', onSaved, onDismiss, onClose });
+//   handle -> { flush, dispose, select, reload, pause }
+// Talks only to the bridge's review routes (tools/motion-review.mjs): GET/DELETE /motion/:id, POST spec, voice/:sceneId,
+// slides, undo, save. Every change carries the latest { revision, version } and a fresh operationId; a request whose
+// answer was lost is retried with the SAME operationId (Retry), so it is never applied or charged twice.
+// Edits are queued one at a time: text autosaves after a pause, numbers and choices on change, a narration line is
+// voiced again when its box loses focus (no confirmation; the characters used are shown). Structural actions, Save and
+// Dismiss wait for the queue first. All markup is static; narration, captions and reasons are set as text only.
+(() => {
+  'use strict';
+  const bridge = () => (typeof BRIDGE === 'string' ? BRIDGE : 'http://127.0.0.1:8787');
+  const enc = encodeURIComponent;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const count = (n) => Number(n || 0).toLocaleString();
+  const uuid = () => {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+    const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
+  const storage = () => (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) || null;
+  const STEP_FIELDS = ['narration', 'caption', 'typed', 'dur', 'target', 'zoom', 'captionTop', 'transition', 'voiceDelay'];
+  const TITLE_FIELDS = ['title', 'kicker'];
+  const BLOCKING = new Set(['conflict', 'damaged', 'operation_mismatch', 'operation_running']);
+
+  const SHELL = `
+<section class="rv-review" aria-label="Slide review">
+  <header class="rv-head"><strong class="rv-heading">Review your video</strong><span data-rv="state" class="rv-state" role="status"></span></header>
+  <p data-rv="saved" class="rv-saved" hidden></p>
+  <div data-rv="noticeBox" class="rv-notice" hidden>
+    <p data-rv="notice" role="alert"></p>
+    <div class="rv-row"><button data-rv="retry" class="secondary" type="button" hidden>Retry</button><button data-rv="reloadBtn" class="secondary" type="button" hidden>Reload</button><button data-rv="copy" class="secondary" type="button" hidden>Copy this slide's narration</button></div>
+  </div>
+  <div class="rv-titlebox">
+    <label>Video title<input data-rv="titleText" maxlength="1200" autocomplete="off" spellcheck="true"></label>
+    <p data-rv="nameHint" class="rv-muted"></p>
+    <p data-rv="nameError" class="rv-error" role="alert" hidden></p>
+  </div>
+  <div class="rv-grid2 rv-wide">
+    <label>Badge above title<input data-rv="kicker" maxlength="1200" autocomplete="off"></label>
+    <label>Captions<select data-rv="captions"><option value="narration">Show what is spoken</option><option value="caption">Show each slide's caption</option></select></label>
+  </div>
+  <div class="rv-stage"><iframe data-rv="frame" title="Animated slide preview" allow="autoplay"></iframe><video data-rv="video" controls preload="metadata" hidden></video></div>
+  <button data-rv="sound" class="secondary rv-sound" type="button" hidden>Sound is off in this panel. Turn on sound</button>
+  <div class="rv-row rv-carousel"><button data-rv="prev" class="secondary" type="button">&#8249; Previous</button><span data-rv="position" aria-live="polite"></span><button data-rv="next" class="secondary" type="button">Next &#8250;</button></div>
+  <div class="rv-row rv-play"><button data-rv="playSlide" class="primary" type="button">Play this slide</button><button data-rv="playAll" class="secondary" type="button">Play full preview</button><button data-rv="pause" class="secondary" type="button">Pause</button></div>
+  <div class="rv-grid2 rv-nav">
+    <label>Jump to slide<select data-rv="jump"></select></label>
+    <label>Preview position<input data-rv="scrub" type="range" min="0" max="1000" value="0"></label>
+  </div>
+  <p data-rv="clock" class="rv-muted"></p>
+  <div class="rv-slide">
+    <div class="rv-row rv-slidehead"><strong data-rv="slideLabel"></strong><span data-rv="drawn" class="rv-badge" hidden>Drawn, not captured</span></div>
+    <p data-rv="drawnReason" class="rv-muted" hidden></p>
+    <label>Narration<textarea data-rv="narration" maxlength="1200" rows="4"></textarea></label>
+    <p data-rv="voiceNote" class="rv-muted" aria-live="polite"></p>
+    <label data-rv="captionLabel">Caption<input data-rv="caption" maxlength="1200" autocomplete="off"></label>
+    <div class="rv-grid2">
+      <label>Length in seconds<input data-rv="dur" type="number" min="1" max="120" step="0.1"></label>
+      <label>Zoom<select data-rv="zoomMode"><option value="auto">Auto</option><option value="whole">Whole page</option><option value="custom">Custom</option></select></label>
+    </div>
+    <p data-rv="durWarn" class="rv-warn" hidden></p>
+    <label data-rv="zoomLabel" hidden>Custom zoom <span data-rv="zoomValue"></span><input data-rv="zoom" type="range" min="1" max="3" step="0.05"></label>
+    <div class="rv-row"><button data-rv="box" class="secondary" type="button">Adjust highlight</button><button data-rv="clearBox" class="secondary" type="button">Remove highlight</button></div>
+    <details class="rv-more"><summary>More options</summary>
+      <div class="rv-grid2">
+        <label>Caption position<select data-rv="captionTop"><option value="auto">Auto</option><option value="top">Top</option><option value="bottom">Bottom</option></select></label>
+        <label>Transition<select data-rv="transition"><option value="auto">Auto</option><option value="plain">Quick</option><option value="soft">Soft</option></select></label>
+        <label>Voice delay in seconds<input data-rv="voiceDelay" type="number" min="0" max="10" step="0.1" placeholder="Auto"></label>
+      </div>
+    </details>
+    <div class="rv-row rv-structure"><button data-rv="clone" class="secondary" type="button">Add a copy</button><button data-rv="remove" class="secondary" type="button">Remove slide</button><button data-rv="up" class="secondary" type="button">Move earlier</button><button data-rv="down" class="secondary" type="button">Move later</button><button data-rv="undo" class="secondary" type="button">Undo</button></div>
+    <p data-rv="source" class="rv-muted"></p>
+  </div>
+  <p data-rv="cost" class="rv-muted"></p>
+  <footer class="rv-row rv-foot"><button data-rv="save" class="primary" type="button">Save on this Mac</button><button data-rv="dismiss" class="secondary" type="button">Dismiss draft</button><button data-rv="close" class="secondary" type="button" hidden>Close</button><button data-rv="rendered" class="secondary" type="button" hidden>Watch saved video</button></footer>
+  <div data-rv="boxModal" class="rv-modal" role="dialog" aria-modal="true" aria-label="Adjust highlight" hidden>
+    <div class="rv-modal-card">
+      <p>Drag on the screenshot to draw the highlight. Press Escape to cancel.</p>
+      <div class="rv-drawwrap" data-rv="boxWrap"><img data-rv="boxImg" alt="Screenshot of this slide" draggable="false"><div data-rv="boxRect" class="rv-rect" hidden></div></div>
+      <p data-rv="boxHint" class="rv-muted"></p>
+      <div class="rv-row"><button data-rv="boxApply" class="primary" type="button" disabled>Use this highlight</button><button data-rv="boxCancel" class="secondary" type="button">Cancel</button></div>
+    </div>
+  </div>
+</section>`;
+
+  // A drag on the displayed screenshot -> a box in the screenshot's own pixels (its natural size), or null when smaller
+  // than 4 x 4. rect is the <img>'s bounding client rect, so scrolling and zoom are already accounted for.
+  function screenshotBox(a, b, rect, natural) {
+    const point = (p) => ({ x: Math.max(0, Math.min(natural.width, ((p.x - rect.left) * natural.width) / rect.width)), y: Math.max(0, Math.min(natural.height, ((p.y - rect.top) * natural.height) / rect.height)) });
+    const p = point(a), q = point(b), box = { x: Math.round(Math.min(p.x, q.x)), y: Math.round(Math.min(p.y, q.y)), width: Math.round(Math.abs(p.x - q.x)), height: Math.round(Math.abs(p.y - q.y)) };
+    return box.width >= 4 && box.height >= 4 ? box : null;
+  }
+
+  const mounts = new WeakMap();
+
+  async function mount(host, opts = {}) {
+    if (!host || !host.ownerDocument) throw new Error('StudioReview.mount needs an element to mount in.');
+    if (!opts.id) throw new Error('StudioReview.mount needs a video id.');
+    mounts.get(host)?.dispose();
+    const ac = new AbortController(), on = (el, type, fn, o = {}) => el.addEventListener(type, fn, { ...o, signal: ac.signal });
+    let id = String(opts.id), mode = opts.mode === 'saved' ? 'saved' : 'draft';
+    let st = null, selected = null, gen = 0, disposed = false, saving = false, voicing = null, busyText = '', closeTries = 0;
+    let tail = Promise.resolve(), timer = null, blocked = null, retry = null, reloadTimer = null, jumpSig = '';
+    const patches = new Map();              // sceneId ('' = the spec itself) -> Map(field -> { value, gen })
+    const voiceNotes = new Map();           // sceneId -> sentence about its last voicing
+    let notice = { text: '', retry: false, reload: false }, nameError = '', savedNote = '';
+    const player = { ready: false, timeline: null, t: 0, playing: false, scene: null, version: null, blocked: false, lastPlay: null, bounded: false, showVideo: false };
+
+    host.innerHTML = SHELL;
+    host.hidden = false;
+    const root = host.querySelector('.rv-review');
+    const q = (name) => root.querySelector(`[data-rv="${name}"]`);
+    const frame = q('frame'), video = q('video');
+
+    // ---------- talking to the bridge ----------
+    const P = (suffix = '') => `/motion/${enc(id)}${suffix}`;
+    async function call(path, body, method = body === undefined ? 'GET' : 'POST') {
+      let res;
+      try {
+        res = await fetch(bridge() + path, { method, cache: 'no-store', headers: body === undefined ? undefined : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+      } catch {
+        throw Object.assign(new Error('The bridge did not answer, so Studio cannot tell whether that change was made. Retry sends the same request again; it is never applied twice.'), { network: true });
+      }
+      let data = null;
+      try { data = await res.json(); } catch { /* not JSON */ }
+      if (!res.ok || !data || data.ok === false) throw Object.assign(new Error(data?.error || `The bridge answered with an error (HTTP ${res.status}). Nothing was changed.`), { status: res.status, code: data?.code || null, data });
+      return data;
+    }
+    const tokens = () => ({ revision: st.revision, version: st.version, operationId: uuid() });
+
+    // ---------- state ----------
+    const steps = () => (st?.spec?.scenes || []).filter((s) => s.type === 'step');
+    const titleScene = () => (st?.spec?.scenes || []).find((s) => s.type === 'title') || null;
+    function accept(data) {
+      const before = steps().map((s) => s.id), idx = before.indexOf(selected);
+      const versionChanged = data.version !== st?.version;
+      st = data;
+      const now = steps().map((s) => s.id);
+      if (!now.includes(selected)) selected = now.length ? now[Math.min(Math.max(idx, 0), now.length - 1)] : null;
+      if (versionChanged) reloadSoon();
+    }
+    function setPatch(key, field, value) {
+      if (!patches.has(key)) patches.set(key, new Map());
+      patches.get(key).set(field, { value, gen: ++gen });
+    }
+    const patched = (key, field) => patches.get(key)?.get(field);
+    function candidate() {
+      const spec = structuredClone(st.spec);
+      for (const [f, p] of patches.get('') || []) spec[f] = p.value;
+      for (const s of spec.scenes) for (const [f, p] of patches.get(s.id) || []) s[f] = p.value;
+      return spec;
+    }
+    const snapshot = () => { const out = []; for (const [k, m] of patches) for (const [f, p] of m) out.push([k, f, p.gen]); return out; };
+    function clearSnap(snap) {
+      for (const [k, f, g] of snap) { const m = patches.get(k); if (m?.get(f)?.gen === g) m.delete(f); if (m && !m.size) patches.delete(k); }
+    }
+    const editable = (spec) => JSON.stringify([spec.captions ?? null, spec.scenes.map((s) => [s.id, ...(s.type === 'title' ? TITLE_FIELDS : STEP_FIELDS).map((f) => s[f] ?? null)])]);
+    const shown = (sceneId) => {
+      const s = (st?.spec?.scenes || []).find((x) => x.id === sceneId);
+      if (!s) return null;
+      const out = { ...s };
+      for (const [f, p] of patches.get(sceneId) || []) out[f] = p.value;
+      return out;
+    };
+    const needsVoice = (s) => { const text = (s.narration || '').trim(); return !text ? !!s.audio : !(s.audio && text === (s.audioText || '').trim()); };
+
+    // ---------- the queue ----------
+    const closed = () => Object.assign(new Error('The review is closed.'), { closed: true });
+    function enqueue(fn) {
+      const run = tail.then(() => { if (disposed) throw closed(); if (blocked) throw blocked; return fn(); });
+      tail = run.catch(() => {});
+      return run;
+    }
+    function say(text, { retry: r = false, reload = false } = {}) { notice = { text: text || '', retry: r, reload }; paint(); }
+    // A lost answer or a project changed elsewhere stops the queue: nothing more is sent until Retry or Reload.
+    function fault(e, again) {
+      if (e.closed) return;
+      if (e.network || e.code === 'project_busy') { blocked = e; retry = again; say(e.message, { retry: true, reload: true }); }
+      else if (e.status === 409 && BLOCKING.has(e.code)) { blocked = e; retry = null; say(e.message, { reload: true }); }
+      else say(e.message);
+    }
+    function setBusy(text) { busyText = text; paintStatus(); }
+
+    // One attempt of a mutation; Retry repeats exactly this body (same operationId).
+    function mutation(path, body, { method = 'POST', busy = 'Saving', done, failed } = {}) {
+      const attempt = async () => {
+        setBusy(busy);
+        try {
+          const data = await call(path, body, method);
+          if (disposed) return data;
+          if (notice.retry || notice.reload) say('');
+          await done?.(data);
+          paint();
+          return data;
+        } catch (e) {
+          if (disposed) throw e;
+          if (!(await failed?.(e))) fault(e, attempt);
+          throw e;
+        } finally { setBusy(''); }
+      };
+      return attempt();
+    }
+
+    const saveSpec = (mutate) => enqueue(() => {
+      const cand = candidate(), snap = snapshot();
+      if (mutate) mutate(cand);
+      if (editable(cand) === editable(st.spec)) { clearSnap(snap); paint(); return null; }
+      return mutation(P('/spec'), { ...tokens(), spec: cand }, {
+        done: (d) => { accept(d); clearSnap(snap); },
+        // A refused edit (out of range, not allowed) keeps nothing of it: the saved values come back.
+        failed: (e) => { if (e.status === 400) { clearSnap(snap); say(e.message); return true; } return false; },
+      });
+    });
+    const edited = () => { clearTimeout(timer); timer = setTimeout(() => { timer = null; saveSpec().catch(() => {}); }, 600); paintStatus(); };
+    const changed = () => { clearTimeout(timer); timer = null; saveSpec().catch(() => {}); };
+    async function flushText() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (patches.size) await saveSpec();
+      await tail;
+      if (blocked) throw blocked;
+    }
+
+    function voicedSentence(d, s) {
+      if (d.voiced) return d.cached ? 'Voiced again from the narration cache: no ElevenLabs characters were used.' : `Voiced again: ${count(d.characters)} ElevenLabs characters used.`;
+      return (s?.narration || '').trim() ? 'This line already matches its narration. Nothing was charged.' : 'This slide has no narration now. Nothing was charged.';
+    }
+    async function voiceScene(sceneId) {
+      await flushText();
+      return enqueue(() => {
+        const scene = st.spec.scenes.find((s) => s.id === sceneId);
+        if (!scene || scene.type !== 'step' || !needsVoice(scene)) return null;
+        const body = tokens();
+        voicing = sceneId; paint();
+        storage()?.set({ motionReviewPending: { id, kind: 'voice', sceneId, operationId: body.operationId } })?.catch?.(() => {});
+        const settle = () => { voicing = null; storage()?.remove('motionReviewPending')?.catch?.(() => {}); };
+        return mutation(P(`/voice/${enc(sceneId)}`), body, {
+          busy: `ElevenLabs is voicing slide ${steps().findIndex((s) => s.id === sceneId) + 1}.`,
+          done: (d) => { settle(); accept(d); voiceNotes.set(sceneId, voicedSentence(d, scene)); },
+          failed: async (e) => {
+            if (e.network) return false;                     // the answer was lost: Retry repeats the same operation
+            settle();
+            voiceNotes.set(sceneId, e.message);
+            say(e.message);
+            try { const g = await call(P()); if (!disposed && !g.redirect) accept(g); } catch { /* the notice stands */ }
+            return true;
+          },
+        });
+      });
+    }
+    async function flush() {
+      await flushText();
+      for (const s of steps()) if (needsVoice(s)) await voiceScene(s.id);
+      await tail;
+      if (blocked) throw blocked;
+    }
+
+    // ---------- structural actions (each waits for the queue) ----------
+    async function structural(kind) {
+      if (!selected) return;
+      try { await flushText(); } catch { return; }
+      const sel = selected;
+      if (kind === 'remove' || kind === 'up' || kind === 'down') {
+        return saveSpec((spec) => {
+          const i = spec.scenes.findIndex((s) => s.id === sel);
+          if (i < 0) return;
+          if (kind === 'remove') { spec.scenes.splice(i, 1); return; }
+          const j = kind === 'up' ? i - 1 : i + 1;
+          if (j < 0 || j >= spec.scenes.length || spec.scenes[j].type !== 'step') return;
+          [spec.scenes[i], spec.scenes[j]] = [spec.scenes[j], spec.scenes[i]];
+        }).catch(() => {});
+      }
+      if (kind === 'clone') {
+        return enqueue(() => mutation(P('/slides'), { ...tokens(), source: 'copy', sceneId: sel, afterId: sel }, { busy: 'Adding a copy', done: (d) => { accept(d); if (d.sceneId) selected = d.sceneId; } })).catch(() => {});
+      }
+      if (kind === 'undo') {
+        return enqueue(() => mutation(P('/undo'), tokens(), { busy: 'Undoing', done: (d) => { accept(d); }, failed: (e) => { if (e.code === 'nothing_to_undo') { say(e.message); return true; } return false; } })).catch(() => {});
+      }
+    }
+
+    // ---------- Save / Dismiss / Close ----------
+    async function save() {
+      if (saving || !st) return;
+      saving = true; nameError = ''; say(''); paint();
+      try {
+        try { await flush(); } catch { return; }           // the reason is already on screen
+        await enqueue(async () => {
+          let r;
+          try {
+            r = await mutation(P('/save'), tokens(), {
+              busy: 'Studio is rendering the video on this Mac.',
+              failed: (e) => {
+                if (e.code === 'name_taken' || (e.code === 'invalid_edit' && /name/.test(e.message))) { nameError = e.message; return true; }
+                if (e.code === 'pending_narration' || e.code === 'voice_uncertain') { say(e.message); return true; }
+                return false;
+              },
+            });
+          } catch { return; }
+          await pollSave(r.save?.operationId || r.operationId);
+        });
+      } finally {
+        saving = false; setBusy(''); paint();
+        if (nameError && !disposed) q('titleText').focus();   // the name to change is the title
+      }
+    }
+    async function pollSave(op) {
+      const deadline = Date.now() + 30 * 60e3;
+      setBusy('Studio is rendering the video on this Mac.');
+      while (!disposed && Date.now() < deadline) {
+        await sleep(700);
+        if (disposed) return;
+        let g;
+        try { g = await call(P()); } catch (e) { if (e.network) continue; say(e.message); return; }
+        if (disposed) return;
+        if (g.redirect) {
+          let saved;
+          try { saved = await call(`/motion/${enc(g.redirect)}`); } catch (e) { say(`The video was saved as ${g.redirect}, but it could not be opened here: ${e.message}`); return; }
+          if (disposed) return;
+          id = g.redirect; mode = 'saved'; st = null; accept(saved);
+          savedNote = `Saved on this Mac as ${id}. Nothing was published.`;
+          paint();
+          try { await opts.onSaved?.(id, saved); } catch (e) { console.warn('onSaved failed', e); }
+          return;
+        }
+        const s = g.save;
+        if (s && (!op || s.operationId === op)) {
+          if (s.phase) setBusy(`${s.phase}.`);
+          if (s.status === 'failed') { accept(g); say(s.error || 'Nothing was saved: the render failed. The draft is unchanged.'); return; }
+          if (s.status === 'done' && !g.review?.busy) {
+            accept(g); savedNote = `Saved on this Mac as ${id}. Nothing was published.`; paint();
+            try { await opts.onSaved?.(id, g); } catch (e) { console.warn('onSaved failed', e); }
+            return;
+          }
+        }
+      }
+      if (!disposed) say('The save is taking longer than 30 minutes. It may still finish; reload the review to check.', { reload: true });
+    }
+    async function dismiss() {
+      if (mode !== 'draft' || !st) return;
+      if (!confirm('Dismiss this draft? Its slides, narration and edits are deleted from this Mac. Your recording is not deleted.')) return;
+      clearTimeout(timer); timer = null; patches.clear();
+      await tail;                                           // a paid line in flight finishes first; it cannot be cancelled
+      if (disposed) return;
+      setBusy('Dismissing the draft');
+      try {
+        await call(P(), { revision: st.revision, version: st.version, operationId: uuid() }, 'DELETE');
+      } catch (e) {
+        setBusy('');
+        if (e.status !== 404) { say(e.message, { reload: e.code === 'conflict' }); return; }
+      }
+      const gone = id;
+      dispose();
+      try { await opts.onDismiss?.(gone); } catch (e) { console.warn('onDismiss failed', e); }
+    }
+    async function close() {
+      try { await flush(); } catch (e) {
+        if (closeTries++ === 0) { say(`${e.message} Close again to leave anyway: your saved edits stay.`); return; }
+      }
+      dispose();
+      try { await opts.onClose?.(id); } catch (e) { console.warn('onClose failed', e); }
+    }
+
+    // ---------- the preview player (renderer/motion/player.html in embed mode) ----------
+    const origin = () => new URL(bridge()).origin;
+    const toPlayer = (msg) => { try { frame.contentWindow?.postMessage({ target: 'motion', ...msg }, origin()); } catch { /* not loaded */ } };
+    function reloadFrame() {
+      clearTimeout(reloadTimer); reloadTimer = null;
+      if (!st?.version || disposed) return;
+      player.ready = false; player.playing = false; player.version = st.version; player.blocked = false;
+      frame.src = `${bridge()}/motion/${enc(id)}/preview?embed=1&v=${enc(st.version)}`;
+      paintPlayer();
+    }
+    function reloadSoon() { clearTimeout(reloadTimer); reloadTimer = setTimeout(reloadFrame, 500); }
+    const timeOf = (sceneId) => player.timeline?.scenes?.find((s) => s.id === sceneId) || null;
+    function seekTo(sceneId) {
+      const sc = timeOf(sceneId);
+      if (!sc) return;
+      toPlayer({ type: 'pause' });
+      toPlayer({ type: 'seek', t: sc.focusAt ?? sc.start });
+    }
+    function play(msg) {
+      player.lastPlay = msg; player.bounded = !!msg.sceneId;
+      if (player.showVideo) { player.showVideo = false; paintPlayer(); }
+      toPlayer({ type: 'play', ...msg });
+    }
+    on(window, 'message', (e) => {
+      if (e.source !== frame.contentWindow || e.origin !== origin()) return;
+      const d = e.data;
+      if (!d || d.source !== 'motion') return;
+      if (d.type === 'ready') {
+        player.ready = true; player.timeline = d.timeline || null; player.t = 0;
+        if (selected) seekTo(selected);
+      } else if (d.type === 'time') {
+        player.t = Number(d.t) || 0; player.playing = !!d.playing; player.scene = d.scene || null;
+        // The full preview carries the carousel along, unless a field is being edited.
+        if (player.playing && !player.bounded && d.scene && d.scene !== selected && steps().some((s) => s.id === d.scene) && !root.contains(document.activeElement?.closest?.('input,textarea,select'))) { selected = d.scene; paint(); }
+      } else if (d.type === 'audio-blocked') player.blocked = true;
+      else if (d.type === 'audio-running') player.blocked = false;
+      paintPlayer();
+    });
+
+    // ---------- the highlight editor ----------
+    let drag = null, drawn = undefined;
+    function openBox() {
+      const s = shown(selected);
+      if (!s) return;
+      const img = q('boxImg');
+      drawn = undefined; q('boxApply').disabled = true; q('boxHint').textContent = '';
+      img.onload = () => paintRect(s.target || null);
+      img.src = `${bridge()}/motion/${enc(id)}/img/${enc(selected)}?v=${enc(st.version)}`;
+      q('boxModal').hidden = false;
+      q('boxCancel').focus();
+    }
+    function closeBox() { q('boxModal').hidden = true; drag = null; q('box').focus(); }
+    function paintRect(box) {
+      const img = q('boxImg'), r = q('boxRect');
+      if (!box || !img.naturalWidth) { r.hidden = true; return; }
+      const k = img.clientWidth / img.naturalWidth;
+      Object.assign(r.style, { left: `${img.offsetLeft + box.x * k}px`, top: `${img.offsetTop + box.y * k}px`, width: `${box.width * k}px`, height: `${box.height * k}px` });
+      r.hidden = false;
+    }
+    const natural = () => ({ width: q('boxImg').naturalWidth, height: q('boxImg').naturalHeight });
+    on(q('boxImg'), 'pointerdown', (e) => { if (!q('boxImg').naturalWidth) return; e.preventDefault(); q('boxImg').setPointerCapture?.(e.pointerId); drag = { x: e.clientX, y: e.clientY }; });
+    on(q('boxImg'), 'pointermove', (e) => { if (!drag) return; const box = screenshotBox(drag, { x: e.clientX, y: e.clientY }, q('boxImg').getBoundingClientRect(), natural()); paintRect(box); });
+    on(q('boxImg'), 'pointerup', (e) => {
+      if (!drag) return;
+      const box = screenshotBox(drag, { x: e.clientX, y: e.clientY }, q('boxImg').getBoundingClientRect(), natural());
+      drag = null; drawn = box; paintRect(box);
+      q('boxApply').disabled = !box;
+      q('boxHint').textContent = box ? `Highlight ${box.width} by ${box.height} pixels.` : 'That box is too small. Drag a larger area.';
+    });
+    on(q('boxApply'), 'click', () => { if (drawn) { setPatch(selected, 'target', drawn); closeBox(); paint(); changed(); } });
+    on(q('boxCancel'), 'click', closeBox);
+    on(q('boxModal'), 'keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); closeBox(); } });
+
+    // ---------- painting ----------
+    function paintStatus() {
+      const el = q('state');
+      if (!el) return;
+      el.textContent = busyText || (blocked ? 'Changes are not being saved.' : timer || patches.size ? 'Saving soon…' : st ? 'All changes saved.' : 'Loading…');
+    }
+    function paintPlayer() {
+      const total = player.timeline?.total || 0;
+      const sc = player.scene && steps().findIndex((s) => s.id === player.scene);
+      q('clock').textContent = !st ? '' : !player.ready ? 'The preview is loading.'
+        : `${player.t.toFixed(1)} s of ${total.toFixed(1)} s${sc >= 0 ? `, slide ${sc + 1}` : player.scene === 'title' ? ', title' : ''}${player.playing ? ', playing' : ''}.`;
+      const scrub = q('scrub');
+      if (document.activeElement !== scrub) scrub.value = total ? String(Math.round((player.t / total) * 1000)) : '0';
+      q('sound').hidden = !player.blocked;
+      for (const n of ['playSlide', 'playAll', 'pause', 'scrub']) q(n).disabled = !player.ready;
+      frame.hidden = player.showVideo; video.hidden = !player.showVideo;
+    }
+    const setValue = (el, v) => { if (document.activeElement !== el && el.value !== v) el.value = v; };
+    function paint() {
+      if (disposed) return;
+      paintStatus();
+      const box = q('noticeBox');
+      box.hidden = !notice.text;
+      q('notice').textContent = notice.text;
+      q('retry').hidden = !notice.retry || !retry;
+      q('reloadBtn').hidden = !notice.reload;
+      q('copy').hidden = !(notice.retry || notice.reload) || !selected;
+      q('saved').hidden = !savedNote; q('saved').textContent = savedNote;
+      if (!st) return;
+      const busyNow = saving || !!st.review?.busy || !!voicing;
+      const draft = mode === 'draft';
+      // title and name
+      const title = titleScene();
+      const tv = title ? shown(title.id) : null;
+      setValue(q('titleText'), tv?.title || '');
+      setValue(q('kicker'), tv?.kicker || '');
+      q('titleText').disabled = q('kicker').disabled = !title || saving;
+      const name = st.spec.name || id;
+      q('nameHint').textContent = draft ? (st.spec.language && st.spec.language !== 'en'
+        ? `Saves on this Mac as ${name}.` : `Saves on this Mac as ${name}. Change the title to save it under another name.`) : `Saved on this Mac as ${id}.`;
+      q('nameError').hidden = !nameError; q('nameError').textContent = nameError;
+      setValue(q('captions'), patched('', 'captions')?.value || st.spec.captions || 'narration');
+      // carousel
+      const list = steps(), i = list.findIndex((s) => s.id === selected);
+      q('position').textContent = list.length ? `Slide ${i + 1} of ${list.length}` : 'No slides';
+      q('prev').disabled = i <= 0; q('next').disabled = i < 0 || i >= list.length - 1;
+      const sig = JSON.stringify(list.map((s) => [s.id, (shown(s.id).narration || shown(s.id).caption || '').slice(0, 60)]));
+      const jump = q('jump');
+      if (sig !== jumpSig && document.activeElement !== jump) {
+        jumpSig = sig;
+        jump.replaceChildren(...list.map((s, k) => { const o = document.createElement('option'); const v = shown(s.id); o.value = s.id; o.textContent = `${k + 1}. ${(v.narration || v.caption || s.id).trim().slice(0, 60)}`; return o; }));
+      }
+      if (selected) jump.value = selected;
+      // the selected slide
+      const s = selected ? shown(selected) : null;
+      root.querySelector('.rv-slide').hidden = !s;
+      if (s) {
+        const acked = st.spec.scenes.find((x) => x.id === s.id);
+        q('slideLabel').textContent = `Slide ${i + 1}`;
+        const drawnInfo = (st.review?.drawn || []).find((d) => d.sceneId === s.id) || (s.source === 'drawn' ? { label: 'Drawn, not captured', reason: s.drawn?.reason || null } : null);
+        q('drawn').hidden = !drawnInfo; if (drawnInfo) q('drawn').textContent = drawnInfo.label || 'Drawn, not captured';
+        q('drawnReason').hidden = !drawnInfo?.reason; q('drawnReason').textContent = drawnInfo?.reason || '';
+        setValue(q('narration'), s.narration || '');
+        setValue(q('caption'), s.caption || '');
+        setValue(q('dur'), s.dur != null ? String(s.dur) : '');
+        const zm = s.zoom == null ? 'auto' : s.zoom === 1 ? 'whole' : 'custom';
+        if (document.activeElement !== q('zoomMode') || zm !== 'custom') setValue(q('zoomMode'), zm);
+        q('zoomLabel').hidden = q('zoomMode').value !== 'custom';
+        setValue(q('zoom'), String(s.zoom && s.zoom !== 1 ? s.zoom : 1.5));
+        q('zoomValue').textContent = `${Number(q('zoom').value).toFixed(2)}×`;
+        setValue(q('captionTop'), s.captionTop == null ? 'auto' : s.captionTop ? 'top' : 'bottom');
+        setValue(q('transition'), s.transition || 'auto');
+        setValue(q('voiceDelay'), s.voiceDelay != null ? String(s.voiceDelay) : '');
+        q('clearBox').disabled = !s.target || busyNow;
+        q('box').textContent = s.target ? 'Adjust highlight' : 'Add a highlight';
+        const pending = (st.review?.pending || []).includes(s.id) || (acked && needsVoice(acked)) || (patched(s.id, 'narration') && needsVoice(s));
+        const note = voicing === s.id ? 'ElevenLabs is voicing this line.' : pending
+          ? ((s.narration || '').trim() ? 'This line is not voiced yet. It is voiced in the original voice when you leave the box; the preview does not play the old take.' : 'This line is empty. Its old take is dropped when you leave the box, for free.')
+          : voiceNotes.get(s.id) || '';
+        q('voiceNote').textContent = note;
+        const at = timeOf(s.id), lead = at && at.voiceAt != null ? Math.max(0, at.voiceAt - at.start) : (s.voiceDelay || 0);
+        const over = s.audio && s.audioDur && !pending && s.dur && lead + s.audioDur > s.dur + 0.01;
+        q('durWarn').hidden = !over;
+        q('durWarn').textContent = over ? `The narration (${s.audioDur.toFixed(1)} s) runs past this slide's length; the next slide starts before it ends.` : '';
+        q('source').textContent = drawnInfo ? `Slide id ${s.id}. This screen was drawn, not captured from the recording.` : `Slide id ${s.id}, captured from the recording${s.action ? ` (${s.action})` : ''}.`;
+        const firstStep = st.spec.scenes.findIndex((x) => x.type === 'step');
+        const idx = st.spec.scenes.findIndex((x) => x.id === s.id);
+        q('clone').disabled = busyNow || !!blocked || !!drawnInfo;
+        q('remove').disabled = busyNow || !!blocked || list.length <= 1;
+        q('up').disabled = busyNow || !!blocked || idx <= firstStep;
+        q('down').disabled = busyNow || !!blocked || idx >= st.spec.scenes.length - 1;
+        for (const n of ['narration', 'caption', 'dur', 'zoomMode', 'zoom', 'captionTop', 'transition', 'voiceDelay', 'box']) q(n).disabled = saving;
+      }
+      q('undo').disabled = busyNow || !!blocked || !st.history?.canUndo;
+      // costs and charges
+      const unsure = st.review?.uncertain || [];
+      q('cost').textContent = `This video's narration has used ${count(st.costs?.characters)} ElevenLabs characters so far.${unsure.length
+        ? ` ${unsure.length === 1 ? 'One charge' : `${unsure.length} charges`} could not be confirmed (${unsure.map((u) => u.sceneId || 'a line').join(', ')}), so ${unsure.length === 1 ? 'it is' : 'they are'} shown as unknown, not zero. Save stays off until that is checked.` : ''}`;
+      // footer
+      q('save').disabled = busyNow || !!blocked || unsure.length > 0;
+      q('save').textContent = saving ? 'Saving…' : 'Save on this Mac';
+      q('dismiss').hidden = !draft; q('dismiss').disabled = saving;
+      q('close').hidden = draft;
+      const r = st.render;
+      q('rendered').hidden = draft || !r;
+      q('rendered').textContent = player.showVideo ? 'Back to the live preview' : r?.stale ? 'Watch saved video (older than your edits)' : 'Watch saved video';
+      paintPlayer();
+    }
+
+    function select(sceneId, { seek = true } = {}) {
+      if (!steps().some((s) => s.id === sceneId)) return false;
+      selected = sceneId;
+      paint();
+      if (seek && player.ready) { player.bounded = false; seekTo(sceneId); }
+      return true;
+    }
+    async function reload() {
+      clearTimeout(timer); timer = null;
+      await tail;
+      blocked = null; retry = null; patches.clear(); say('');
+      setBusy('Loading');
+      try {
+        let g = await call(P());
+        if (g.redirect) { id = g.redirect; mode = 'saved'; g = await call(P()); }
+        if (disposed) return;
+        st = null; accept(g);
+        if (!selected) selected = steps()[0]?.id || null;
+        reloadFrame();
+      } catch (e) { if (!disposed) say(e.message, { reload: true }); }
+      finally { setBusy(''); paint(); }
+    }
+    function pause() { toPlayer({ type: 'pause' }); try { video.pause(); } catch { /* none */ } }
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      clearTimeout(timer); clearTimeout(reloadTimer); timer = null;
+      pause();
+      ac.abort();
+      frame.src = 'about:blank';
+      try { video.removeAttribute('src'); video.load(); } catch { /* none */ }
+      host.hidden = true;
+      host.replaceChildren();
+      if (mounts.get(host) === handle) mounts.delete(host);
+    }
+
+    // ---------- wiring ----------
+    const field = (name, fn, type = 'input') => on(q(name), type, fn);
+    field('titleText', () => { const t = titleScene(); if (!t) return; nameError = ''; q('nameError').hidden = true; setPatch(t.id, 'title', q('titleText').value); edited(); });
+    field('kicker', () => { const t = titleScene(); if (t) { setPatch(t.id, 'kicker', q('kicker').value); edited(); } });
+    field('captions', () => { setPatch('', 'captions', q('captions').value); changed(); }, 'change');
+    field('narration', () => { if (selected) { setPatch(selected, 'narration', q('narration').value); voiceNotes.delete(selected); edited(); } });
+    field('narration', () => { const sid = selected; if (sid) voiceScene(sid).catch(() => {}).finally(paint); }, 'blur');
+    field('caption', () => { if (selected) { setPatch(selected, 'caption', q('caption').value); edited(); } });
+    field('dur', () => {
+      const v = Number(q('dur').value);
+      if (!q('dur').value || !Number.isFinite(v) || v < 1 || v > 120) { say('A slide lasts between 1 and 120 seconds. That length was not saved.'); paint(); return; }
+      setPatch(selected, 'dur', Math.round(v * 1000) / 1000); changed();
+    }, 'change');
+    field('zoomMode', () => {
+      const m = q('zoomMode').value;
+      setPatch(selected, 'zoom', m === 'auto' ? null : m === 'whole' ? 1 : Number(q('zoom').value) || 1.5);
+      changed();
+    }, 'change');
+    field('zoom', () => { q('zoomValue').textContent = `${Number(q('zoom').value).toFixed(2)}×`; });
+    field('zoom', () => { setPatch(selected, 'zoom', Number(q('zoom').value)); changed(); }, 'change');
+    field('captionTop', () => { const v = q('captionTop').value; setPatch(selected, 'captionTop', v === 'auto' ? null : v === 'top'); changed(); }, 'change');
+    field('transition', () => { const v = q('transition').value; setPatch(selected, 'transition', v === 'auto' ? null : v); changed(); }, 'change');
+    field('voiceDelay', () => {
+      const raw = q('voiceDelay').value.trim(), v = Number(raw);
+      if (raw && (!Number.isFinite(v) || v < 0 || v > 10)) { say('The voice delay is between 0 and 10 seconds. It was not saved.'); return; }
+      setPatch(selected, 'voiceDelay', raw ? v : null); changed();
+    }, 'change');
+    field('box', openBox, 'click');
+    field('clearBox', () => { setPatch(selected, 'target', null); paint(); changed(); }, 'click');
+    field('prev', () => { const l = steps(), i = l.findIndex((s) => s.id === selected); if (i > 0) select(l[i - 1].id); }, 'click');
+    field('next', () => { const l = steps(), i = l.findIndex((s) => s.id === selected); if (i >= 0 && i < l.length - 1) select(l[i + 1].id); }, 'click');
+    field('jump', () => select(q('jump').value), 'change');
+    field('playSlide', () => { const sc = timeOf(selected); if (sc) play({ from: sc.start, until: sc.end, sceneId: selected }); }, 'click');
+    field('playAll', () => { const total = player.timeline?.total || 0; play(player.t >= total - 0.05 ? { from: 0 } : {}); }, 'click');
+    field('pause', () => { player.bounded = false; toPlayer({ type: 'pause' }); }, 'click');
+    field('sound', () => { toPlayer({ type: 'play', ...(player.lastPlay || {}) }); }, 'click');
+    field('scrub', () => { const total = player.timeline?.total || 0; player.bounded = false; toPlayer({ type: 'seek', t: (Number(q('scrub').value) / 1000) * total }); });
+    for (const k of ['clone', 'remove', 'up', 'down', 'undo']) field(k, () => structural(k), 'click');
+    field('save', save, 'click');
+    field('dismiss', dismiss, 'click');
+    field('close', close, 'click');
+    field('rendered', () => {
+      player.showVideo = !player.showVideo;
+      if (player.showVideo) { toPlayer({ type: 'pause' }); video.src = `${bridge()}/motion/${enc(id)}/video.mp4?v=${enc(st.render?.specVersion || st.version)}`; } else video.pause();
+      paint();
+    }, 'click');
+    field('retry', () => { const again = retry; if (!again) return; blocked = null; retry = null; say(''); enqueue(again).catch(() => {}); }, 'click');
+    field('reloadBtn', () => reload(), 'click');
+    field('copy', async () => { const s = shown(selected); try { await navigator.clipboard.writeText(s?.narration || ''); say(`${notice.text}\nThis slide's narration was copied.`, { retry: notice.retry, reload: notice.reload }); } catch { /* no clipboard */ } }, 'click');
+
+    const handle = { flush, dispose, select: (sceneId) => select(sceneId), reload, pause,
+      get id() { return id; }, get mode() { return mode; }, get state() { return st; } };
+    mounts.set(host, handle);
+
+    // ---------- first load: resolves once the project is loaded (or its error is on screen), not on player readiness ----------
+    paint();
+    try {
+      let g = await call(P());
+      if (g.redirect) { id = g.redirect; mode = 'saved'; g = await call(P()); }
+      if (!disposed) {
+        accept(g);
+        selected = steps()[0]?.id || null;
+        reloadFrame();
+      }
+    } catch (e) { if (!disposed) say(e.message, { reload: true }); }
+    paint();
+    return handle;
+  }
+
+  window.StudioReview = { mount, geometry: { screenshotBox } };
+
+  // ---------- the Record tab (sidepanel.html): the review takes the place of the draft card's "Open the preview" ----------
+  // With the flag off draft.js never calls onMotionDraftReady and no review session is stored, so nothing here runs.
+  const host = document.getElementById('motionRecordReview');
+  if (!host) return;
+  let current = null;
+  const el = (sel) => document.getElementById(sel);
+  const own = (on) => { document.body.classList.toggle('motion-record-owned', on); if (typeof updateFloatingBarVisibility === 'function') updateFloatingBarVisibility(); };
+  async function open(id, mode) {
+    current?.dispose(); current = null;
+    own(true);
+    if (el('mdOpen')) el('mdOpen').hidden = true;
+    if (mode === 'saved' && el('mdDone')) el('mdDone').hidden = true;
+    await storage()?.set({ motionReviewSession: { id, mode } });
+    current = await window.StudioReview.mount(host, { id, mode, onSaved: finishLocalSave, onDismiss: finishDraftDismiss, onClose: finishClose });
+  }
+  async function finishLocalSave(savedId) {
+    await storage()?.set({ motionReviewSession: { id: savedId, mode: 'saved' } });
+    if (el('mdDone')) el('mdDone').hidden = true;
+  }
+  // Ends the v2 session on the Record tab: forget it, give the tab back, clear the recorder's draft (PANEL_CLEAR only:
+  // no render clear, no file or library deletion), then reload the panel state.
+  async function release(id) {
+    current = null;
+    const s = storage();
+    if (s) {
+      const got = await s.get(['motionReviewSession', 'motionReviewPending']);
+      const drop = ['motionReviewSession', 'motionReviewPending'].filter((k) => !got[k]?.id || got[k].id === id);
+      if (drop.length) await s.remove(drop);
+    }
+    own(false);
+    window.motionDraft?.dismissCard?.();
+    if (el('mdOpen')) el('mdOpen').hidden = false;
+    const r = typeof send === 'function' ? await send({ type: 'PANEL_CLEAR' }) : { ok: true };
+    if (r && r.ok === false && el('narrationStatus')) {
+      el('narrationStatus').hidden = false;
+      el('narrationStatus').textContent = 'The review is closed, but the recording form could not be cleared. Press Clear to try again.';
+    }
+    if (typeof loadState === 'function') await loadState();
+  }
+  const finishDraftDismiss = (id) => release(id);
+  const finishClose = (id) => release(id);
+  window.onMotionDraftReady = (id) => {
+    if (!window.motionDraft?.enabled) return;
+    open(id, 'draft').catch((e) => console.warn('The review could not open', e));
+  };
+  // A reopened panel comes back to the review it left, after the flag is known.
+  (async () => {
+    const s = storage();
+    if (!s) return;
+    const { motionReviewSession: session } = await s.get('motionReviewSession');
+    if (!session?.id || !window.motionDraft?.ready) return;
+    if ((await window.motionDraft.ready()) !== true) return;
+    let res;
+    try { res = await fetch(`${bridge()}/motion/${enc(session.id)}`, { cache: 'no-store' }); } catch { return; }   // keep it for later
+    if (res.status === 404) { await s.remove(['motionReviewSession', 'motionReviewPending']); return; }
+    const g = await res.json().catch(() => null);
+    if (!g || g.build?.status === 'building') return;
+    if (g.redirect) return open(g.redirect, 'saved');
+    if (g.spec) return open(session.id, session.mode === 'saved' ? 'saved' : 'draft');
+  })().catch(() => {});
+  // Leaving the Record tab pauses the preview; coming back shows a still frame.
+  document.addEventListener('click', (e) => {
+    const tab = e.target?.closest?.('.tab');
+    if (tab && !['record', 'recording'].includes(tab.dataset.view)) current?.pause();
+  }, true);
+})();

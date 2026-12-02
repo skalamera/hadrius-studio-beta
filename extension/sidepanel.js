@@ -2021,9 +2021,12 @@ if (window.ResizeObserver && document.querySelector('#floatingRenderBar')) {
     document.body.style.setProperty('--floating-bar-h', `${Math.ceil(entry.target.getBoundingClientRect().height)}px`);
   }).observe(document.querySelector('#floatingRenderBar'));
 }
+// Studio v2 (review.js): while a Motion draft/review owns the Record tab, the classic preview and render bar stay away.
+function motionOwned() { return document.body.classList.contains('motion-record-owned'); }
 function updateFloatingBarVisibility() {
   const bar = $('#floatingRenderBar');
   if (!bar) return;
+  if (motionOwned()) { bar.hidden = true; document.body.classList.remove('has-floating-bar'); return; }
   const hasSteps = (state.steps?.length || 0) > 0;
   const statusVisible = !$('#renderStatusRow').hidden;
   const show = hasSteps || isRenderingActive || statusVisible;
@@ -2317,7 +2320,7 @@ async function classicNarrate() {
 // shared-library save, Drive upload and Pylon article; the Render button still does those.
 let previewRenderTimer = null;
 async function startPreviewRender() {
-  if (!state.steps.length || isRenderingActive) return;
+  if (!state.steps.length || isRenderingActive || motionOwned()) return;
   const box = $('#videoPreview');
   const status = await send({ type: 'PANEL_RENDER_STATUS' });
   if (status?.running) return; // someone else's render owns the renderer; the user can render later
@@ -2427,6 +2430,7 @@ function currentVideoName() {
 async function loadVideoPreview(force = false) {
   const box = $('#videoPreview');
   if (!box) return;
+  if (motionOwned()) return;
   const name = currentVideoName();
   if (!name || !state.steps.length) { box.hidden = true; videoPreview.timeline = null; videoPreview.bySrc = {}; return; }
   if (!force && videoPreview.loadedFor === name) return;

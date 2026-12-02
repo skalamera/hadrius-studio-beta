@@ -202,6 +202,7 @@ test('a line is voiced in the project voice, capped at the dry count, journaled 
   const r = await a.call('POST', '/voice/s01', { ...body, voice: 'el:XXXXXXXXXXXXXXXXXXXX', text: 'ignored', dir: '/tmp' });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.voiced, true); assert.equal(r.body.characters, 'One, better.'.length);
+  assert.equal(r.body.review.busy, null, 'the answer to a finished line does not say the video is still being voiced');
   const [dry, wet] = a.state.calls;
   assert.equal(dry.dry, true); assert.equal(wet.dry, false); assert.equal(wet.maxCharacters, dry.line.text.length);
   assert.equal(wet.voice, VOICE); assert.equal(wet.line.text, 'One, better.'); assert.equal(wet.operationId, body.operationId);
@@ -441,6 +442,45 @@ test('saved-project Save renders in place, never promotes or deletes; a current 
   assert.equal((await a.get('Demo')).render.stale, false);
   assert.ok(fs.existsSync(path.join(a.root, 'out/_motion/Demo/spec.json')));
   assert.equal(g.video.kind, 'motion');
+});
+
+test('a draft retitle renames its save folder (English drafts only); a taken name can be fixed by retitling', async (t) => {
+  const a = await app(t, { nameExists: (n) => n === 'Taken-name' });
+  let r = await a.edit((s) => { s.scenes[0].title = 'Taken name'; });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.spec.name, 'Taken-name'); assert.equal(r.body.script.name, 'Taken-name'); assert.equal(r.body.script.title, 'Taken name');
+  r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.body.code, 'name_taken'); assert.match(r.body.error, /Taken-name already exists/); assert.equal(a.state.renders.length, 0);
+  // a caption-only edit never renames; an empty title keeps the last name
+  r = await a.edit((s) => { s.scenes[1].caption = 'Only the caption.'; });
+  assert.equal(r.body.spec.name, 'Taken-name');
+  r = await a.edit((s) => { s.scenes[0].title = '   '; });
+  assert.equal(r.body.spec.name, 'Taken-name');
+  r = await a.edit((s) => { s.scenes[0].title = 'Add a team member / v2'; });
+  assert.equal(r.body.spec.name, 'Add-a-team-member-v2');
+  // forged names in the edit body are ignored (name is not an allowed edit)
+  r = await a.edit((s) => { s.name = '../evil'; s.scenes[1].caption = 'Forged.'; });
+  assert.equal(r.body.spec.name, 'Add-a-team-member-v2');
+  // Undo restores the earlier name with the earlier title
+  r = await a.call('POST', '/undo', await a.tokens());
+  assert.equal(r.body.spec.name, 'Add-a-team-member-v2');
+  r = await a.edit((s) => { s.scenes[1].caption = 'Back.'; });
+  r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.status, 202, JSON.stringify(r.body));
+  const done = await a.waitSave(DRAFT);
+  assert.equal(done.redirect, 'Add-a-team-member-v2');
+  const saved = await a.get('Add-a-team-member-v2');
+  assert.equal(saved.spec.name, 'Add-a-team-member-v2'); assert.equal(saved.video.kind === 'draft', false);
+  // a saved project's title edit keeps its folder name
+  r = await a.edit((s) => { s.scenes[0].title = 'Something else'; }, 'Add-a-team-member-v2');
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.spec.name, 'Add-a-team-member-v2');
+});
+
+test('a Spanish draft retitle keeps its base name', async (t) => {
+  const a = await app(t);
+  const p = JSON.parse(fs.readFileSync(path.join(a.dir, 'spec.json'))); p.language = 'es'; p.name = 'Demo__es'; fs.writeFileSync(path.join(a.dir, 'spec.json'), JSON.stringify(p, null, 1));
+  const r = await a.edit((s) => { s.scenes[0].title = 'Demostración'; });
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.spec.name, 'Demo__es');
 });
 
 test('Save refuses unvoiced lines, taken names and a failed render, keeping the draft and old video', async (t) => {

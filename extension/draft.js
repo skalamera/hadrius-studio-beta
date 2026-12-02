@@ -185,5 +185,12 @@
   };
   $('#mdCancel').onclick = cancel;
   $('#mdAgain').onclick = () => { md.opKey = null; show('mdCard'); fail(''); fill().catch(() => {}); };
-  window.motionDraft = { get enabled() { return md.enabled; }, ready, offer };
+  // M3 (extension/review.js): hides this file's cards without touching a build. A running build keeps its progress
+  // card and a pending settings choice keeps its card.
+  const dismissCard = () => {
+    $('#mdDone').hidden = true;
+    if (!md.choose) $('#mdCard').hidden = true;
+    if (!md.active) $('#mdProgress').hidden = true;
+  };
+  window.motionDraft = { get enabled() { return md.enabled; }, ready, offer, dismissCard };
 })();
