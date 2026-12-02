@@ -52,7 +52,7 @@
   <div class="rv-stage" data-rv="stage"><iframe data-rv="frame" title="Animated slide preview" allow="autoplay"></iframe><video data-rv="video" controls preload="metadata" hidden></video></div>
   <button data-rv="sound" class="secondary rv-sound" type="button" hidden>Sound is off in this panel. Turn on sound</button>
   <div data-rv="sbar" class="rv-row rv-sbar" hidden><button data-rv="playToggle" class="secondary rv-sbtn" type="button" aria-label="Play">&#9654;</button><button data-rv="restart" class="secondary rv-sbtn" type="button" aria-label="Play from the start" title="Play from the start">&#8634;</button><span data-rv="time" class="rv-time">0:00 / 0:00</span></div>
-  <div data-rv="describe" class="rv-describe" hidden><input data-rv="describeText" type="text" placeholder="Describe a change" aria-label="Describe a change" disabled><span class="rv-muted">Claude chat comes next.</span></div>
+  <div data-rv="describe" class="rv-describe" hidden><input data-rv="describeText" type="text" placeholder="Describe a change" aria-label="Describe a change" maxlength="2000" autocomplete="off" disabled><button data-rv="describeSend" class="secondary" type="button" aria-label="Send to Claude" hidden>&#8629;</button><span data-rv="describeNote" class="rv-muted">Claude chat comes next.</span></div>
   <div data-rv="stripBox" class="rv-stripbox" hidden><div data-rv="strip" class="rv-strip" role="listbox" aria-label="Slides" tabindex="0"></div></div>
   <div class="rv-row rv-carousel" data-rv="carousel"><button data-rv="prev" class="secondary" type="button">&#8249; Previous</button><span data-rv="position" aria-live="polite"></span><button data-rv="next" class="secondary" type="button">Next &#8250;</button></div>
   <div class="rv-row rv-play" data-rv="playRow"><button data-rv="playSlide" class="primary" type="button">Play this slide</button><button data-rv="playAll" class="secondary" type="button">Play full preview</button><button data-rv="pause" class="secondary" type="button">Pause</button></div>
@@ -141,6 +141,9 @@
       for (const n of ['sbar', 'describe', 'stripBox']) q(n).hidden = false;
     }
     const mine = (el) => !!el && (root.contains(el) || placed.some((p) => p.contains(el)));
+    // Studio layout with a host slide chat (studio-chat.js passes opts.onDescribe): "Describe a change" sends its text for
+    // the selected slide; the host says when it is busy through handle.describe({ disabled, placeholder, note }).
+    const describing = !!studio && typeof opts.onDescribe === 'function';
 
     // ---------- talking to the bridge ----------
     const P = (suffix = '') => `/motion/${enc(id)}${suffix}`;
@@ -737,8 +740,26 @@
     field('copy', async () => { const s = shown(selected); try { await navigator.clipboard.writeText(s?.narration || ''); say(`${notice.text}\nThis slide's narration was copied.`, { retry: notice.retry, reload: notice.reload }); } catch { /* no clipboard */ } }, 'click');
 
     const lock = (text) => { lockText = String(text || ''); paint(); };
-    const handle = { flush, dispose, select: (sceneId) => select(sceneId), reload, pause, save, lock,
-      get id() { return id; }, get mode() { return mode; }, get state() { return st; } };
+    function describe({ disabled, placeholder, note } = {}) {
+      if (!describing || disposed) return;
+      if (disabled !== undefined) q('describeText').disabled = q('describeSend').disabled = !!disabled;
+      if (placeholder !== undefined) { q('describeText').placeholder = placeholder; q('describeText').setAttribute('aria-label', placeholder); }
+      if (note !== undefined) q('describeNote').textContent = note;
+    }
+    if (describing) {
+      q('describeText').disabled = false; q('describeSend').hidden = false; q('describeNote').textContent = '';
+      const submit = async () => {
+        const box = q('describeText'), text = box.value.trim();
+        if (!text || box.disabled) return;
+        let taken = false;
+        try { taken = await opts.onDescribe(text, selected); } catch (e) { console.warn('onDescribe failed', e); }
+        if (taken && !disposed && box.value.trim() === text) box.value = '';
+      };
+      field('describeText', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submit(); } }, 'keydown');
+      field('describeSend', submit, 'click');
+    }
+    const handle = { flush, dispose, select: (sceneId) => select(sceneId), reload, pause, save, lock, describe,
+      get id() { return id; }, get mode() { return mode; }, get state() { return st; }, get selected() { return selected; } };
     mounts.set(host, handle);
 
     // ---------- first load: resolves once the project is loaded (or its error is on screen), not on player readiness ----------

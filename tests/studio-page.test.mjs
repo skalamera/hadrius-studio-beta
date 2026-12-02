@@ -214,7 +214,8 @@ test('New video -> build -> Editor (draft): three columns, strip select and drag
   }
   assert.equal(await studio.locator('.rv-s-top [data-rv=titleText]').inputValue(), 'Demo');
   assert.equal(await studio.locator('.rv-s-top [data-rv=save]').textContent(), 'Save on this Mac');
-  assert.equal(await studio.locator('[data-rv=describeText]').isDisabled(), true);
+  // "Describe a change" is the slide chat's box now (studio-chat.js; tests/studio-chat.test.mjs)
+  await until(studio, () => !document.querySelector('[data-rv=describeText]').disabled && /slide 1/.test(document.querySelector('[data-rv=describeText]').placeholder));
   await studio.click('#svStrip .rv-thumb:nth-child(3)');
   assert.equal(await studio.locator('.rv-s-right [data-rv=narration]').inputValue(), 'Three.');
   await studio.dragAndDrop('#svStrip .rv-thumb:nth-child(1)', '#svStrip .rv-thumb:nth-child(3)');

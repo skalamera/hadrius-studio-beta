@@ -1,0 +1,612 @@
+// Studio v2 (KBS_STUDIO_V2=1): the Claude chat on the Studio page (studio.html), M5's panel half.
+//  - Create: Record with Claude. Describe a workflow, answer Claude's questions, approve its source-grounded plan with the
+//    settings (language, voice, output, module: motion-settings.js, the same lists as the New video card), then follow
+//    the capture in Hadrius Academy and the build. A ready draft opens in the Editor through window.studioDraftReady.
+//  - Editor: the slide chat. The left column and the review's "Describe a change" box ask Claude to change the SELECTED
+//    slide's visuals (highlight, zoom, timing, caption position, transition, voice delay). Applied -> the review reloads
+//    and keeps the slide; Undo is the review's own. History is kept per project in chrome.storage.local.
+// Routes (tools/motion-chat.mjs): POST /motion/chat, GET /motion/chat/:id[?after=seq], POST /motion/chat/:id/approve,
+// POST /motion/chat/:id/cancel, POST /motion/:id/slides/:sceneId/chat. One request in flight per poll loop; polling runs
+// only while the bridge is working and stops on a terminal state. Everything Claude wrote is set as text, never HTML.
+// Started by studio.js once the flag is on (window.studioChat.start()); with the flag off nothing here runs.
+(() => {
+  'use strict';
+  const B = () => (typeof BRIDGE === 'string' ? BRIDGE : 'http://127.0.0.1:8787');
+  const q = (s) => document.querySelector(s);
+  const enc = encodeURIComponent;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const count = (n) => Number(n || 0).toLocaleString();
+  const uuid = () => crypto.randomUUID();
+  const sentence = (t) => { const s = String(t || '').trim(); return !s || /[.!?]$/.test(s) ? s : `${s}.`; };
+  const mmss = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+
+  const ACTIVE = new Set(['thinking', 'capturing', 'building', 'cancelling', 'applying']);
+  const CONTINUABLE = new Set(['clarifying', 'awaiting_approval', 'failed', 'interrupted']);
+  const SLIDE_DONE = new Set(['applied', 'refused', 'failed', 'cancelled', 'interrupted']);
+  const OLD_BRIDGE = 'Record with Claude needs the bridge updated. Restart it to use the chat.';
+  const OLD_BRIDGE_SLIDE = 'Asking Claude about a slide needs the bridge updated. Restart it to use the chat.';
+  const NO_ANSWER = 'The bridge did not answer, so the message may not have arrived. Send it again: the same message is never handled twice.';
+  const OFF = 'Studio v2 is switched off on this Mac, so the chat is not available.';
+  const KEY = 'studioChat', SLIDES = 'studioSlideChats';
+  const FIELDS = { target: 'highlight', zoom: 'zoom', dur: 'timing', captionTop: 'caption position', transition: 'transition', voiceDelay: 'voice delay' };
+  const STATUS = { pending: 'Waiting', captured: 'Captured', blocked: 'Blocked', done: 'Done' };
+
+  // ---------------------------------------------------------------- the bridge
+  const local = () => (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) || null;
+  const load = async (key) => { try { return (await local()?.get(key))?.[key] ?? null; } catch { return null; } };
+  const keep = (key, value) => { try { local()?.set({ [key]: value })?.catch?.(() => {}); } catch { /* not an extension page */ } };
+  const drop = (key) => { try { local()?.remove(key)?.catch?.(() => {}); } catch { /* not an extension page */ } };
+  async function call(path, body) {
+    let res;
+    try {
+      res = await fetch(B() + path, { method: body === undefined ? 'GET' : 'POST', cache: 'no-store',
+        headers: body === undefined ? undefined : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    } catch { throw Object.assign(new Error(NO_ANSWER), { network: true }); }
+    let data = null;
+    try { data = await res.json(); } catch { /* not JSON */ }
+    // A bridge from before the chat routes answers 404 without one of the chat's codes.
+    if (res.status === 404 && !data?.code) throw Object.assign(new Error(OLD_BRIDGE), { status: 404, old: true });
+    if (!res.ok || !data || data.ok === false) throw Object.assign(new Error(sentence(data?.error) || `The bridge answered with an error (HTTP ${res.status}). Nothing was changed.`), { status: res.status, code: data?.code || null, data });
+    if (data.enabled === false) throw Object.assign(new Error(OFF), { off: true });
+    return data;
+  }
+  // An exact retry of a request whose answer was lost reuses its request id (the bridge answers it once).
+  const retryIds = new Map();
+  function requestIdFor(kind, body) {
+    const key = JSON.stringify(body), prior = retryIds.get(kind);
+    if (prior?.key === key) return prior.id;
+    const id = uuid(); retryIds.set(kind, { key, id }); return id;
+  }
+
+  // ---------------------------------------------------------------- small DOM helpers (text only)
+  function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+  function button(text, cls, fn) { const b = el('button', cls, text); b.type = 'button'; if (fn) b.addEventListener('click', fn); return b; }
+  function note(sel, text, kind = '') { const n = q(sel); if (!n) return; n.hidden = !text; n.textContent = text || ''; n.className = `cc-note${kind ? ` ${kind}` : ''}`; }
+
+  // Claude's questions are plain sentences. When one lists its choices after a colon or in brackets ("Which role:
+  // admin or employee?"), each choice is a button that answers it.
+  function choicesOf(question) {
+    const m = String(question).match(/\(([^()]{3,200})\)\s*\??\s*$/) || String(question).match(/:\s*([^:]{3,200}?)\s*\??\s*$/);
+    if (!m) return [];
+    const parts = m[1].split(/\s*,\s*(?:or\s+)?|\s+or\s+|\s*\/\s*/).map((s) => s.trim().replace(/[?.!]+$/, '')).filter(Boolean);
+    return parts.length >= 2 && parts.length <= 5 && parts.every((p) => p.length <= 48) ? parts : [];
+  }
+
+  // ================================================================ Create: Record with Claude
+  const cs = { started: false, id: null, chat: null, events: [], lastSeq: 0, opened: null, polling: false, sending: false, acting: false,
+    misses: 0, form: null, lists: null, listsFor: null, planNote: '', planSig: '', logSig: '', rightSig: '' };
+
+  const remember = () => (cs.id ? keep(KEY, { id: cs.id, opened: cs.opened }) : drop(KEY));
+  function merge(data, full) {
+    if (full || data.eventsTruncated) cs.events = data.events || [];
+    else { const seen = new Set(cs.events.map((e) => e.seq)); cs.events = [...cs.events, ...(data.events || []).filter((e) => !seen.has(e.seq))].slice(-200); }
+    cs.lastSeq = Number.isSafeInteger(data.lastSeq) ? data.lastSeq : cs.lastSeq;
+    cs.chat = data;
+  }
+  async function refresh(full = false) {
+    if (!cs.id) return;
+    const id = cs.id;
+    const data = await call(`/motion/chat/${enc(id)}${full || !cs.chat ? '' : `?after=${cs.lastSeq}`}`);
+    if (id !== cs.id) return;
+    merge(data, full || !cs.chat);
+    afterState();
+  }
+  // One loop, one request at a time, only while the bridge is working on the conversation.
+  async function poll() {
+    if (cs.polling) return;
+    cs.polling = true;
+    try {
+      while (cs.id && ACTIVE.has(cs.chat?.state)) {
+        await sleep(cs.chat.state === 'thinking' ? 1500 : 1000);
+        if (!cs.id) break;
+        try { await refresh(); cs.misses = 0; if (!cs.sending) note('#ccNote', ''); }
+        catch (e) {
+          if (e.network && ++cs.misses < 30) { if (cs.misses >= 3) note('#ccNote', 'The bridge is not answering. Studio keeps checking; nothing was stopped.', 'warn'); continue; }
+          gone(e); break;
+        }
+        paint();
+      }
+    } finally { cs.polling = false; }
+  }
+  // The conversation cannot be read any more: an older bridge, a deleted journal, or the flag switched off.
+  function gone(e) {
+    if (e.code === 'not_found') { cs.id = null; cs.chat = null; cs.events = []; remember(); note('#ccNote', 'That conversation is no longer on this Mac. Start a new one.', 'warn'); }
+    else note('#ccNote', e.message, e.old || e.off ? 'warn' : 'err');
+    paint();
+  }
+  function afterState() {
+    const c = cs.chat;
+    if (c?.state === 'ready' && c.result?.projectId && cs.opened !== c.result.projectId) {
+      cs.opened = c.result.projectId; remember();
+      if (typeof window.studioDraftReady === 'function') window.studioDraftReady(c.result.projectId);
+    }
+  }
+
+  async function send(text) {
+    const message = String(text ?? q('#ccText').value).trim();
+    if (!message || cs.sending) return false;
+    const c = cs.chat, state = c?.state;
+    if (c && ACTIVE.has(state)) { note('#ccNote', 'Claude is still working. Wait for it, or cancel it first.', 'warn'); return false; }
+    const cont = !!(c && cs.id && CONTINUABLE.has(state));
+    const body = cont ? { id: cs.id, message, revision: c.revision } : { message };
+    cs.sending = true; note('#ccNote', ''); paint();
+    try {
+      const r = await call('/motion/chat', { ...body, requestId: requestIdFor('send', body) });
+      retryIds.delete('send');
+      if (q('#ccText').value.trim() === message) q('#ccText').value = '';
+      const at = new Date().toISOString();
+      if (!cont) { cs.id = r.id; cs.opened = null; cs.events = []; cs.lastSeq = 0; cs.form = null; remember(); }
+      cs.chat = { ...(cont ? c : { kind: 'create', messages: [], progress: { steps: [] }, plan: null, model: c?.model }), id: r.id, revision: r.revision, state: r.state || 'thinking',
+        messages: [...(cont ? c.messages : []), { role: 'user', text: message, at }], plan: null, error: null, result: null, updatedAt: at };
+      cs.planNote = '';
+      try { await refresh(true); } catch { /* the poll reads it */ }
+      return true;
+    } catch (e) {
+      if (e.code === 'stale') { try { await refresh(true); } catch { /* shown below */ } }
+      if (!e.network) retryIds.delete('send');
+      note('#ccNote', e.message, e.old || e.off || e.network ? 'warn' : 'err');
+      return false;
+    } finally { cs.sending = false; paint(); poll(); }
+  }
+
+  function settings() {
+    const f = cs.form || {};
+    const out = window.MotionSettings.outputFor(f.language, f.output);
+    return { language: f.language === 'es' ? 'es' : 'en', voice: f.voice || '', output: out.output === 'video+article' ? 'video+article' : 'video', module: f.module || '' };
+  }
+  async function approve() {
+    const c = cs.chat;
+    if (!c || c.state !== 'awaiting_approval' || cs.acting) return;
+    const s = settings();
+    if (!window.MotionSettings.EL_VOICE.test(s.voice)) { cs.planNote = 'Pick an ElevenLabs voice first.'; paint(); return; }
+    const body = { revision: c.revision, planVersion: c.planVersion, settings: s };
+    cs.acting = true; cs.planNote = ''; paint();
+    try {
+      const r = await call(`/motion/chat/${enc(cs.id)}/approve`, { ...body, requestId: requestIdFor('approve', body) });
+      retryIds.delete('approve');
+      cs.chat = { ...c, state: r.state || 'capturing', revision: r.revision ?? c.revision, progress: { ...c.progress, phase: 'Starting the capture in Hadrius Academy' } };
+      try { await refresh(true); } catch { /* the poll reads it */ }
+    } catch (e) {
+      if (!e.network) retryIds.delete('approve');
+      cs.planNote = e.network ? 'The bridge did not answer, so the plan may not be approved yet. Approve it again: it is never started twice.' : e.message;
+      if (e.code === 'stale' || e.code === 'not_awaiting') { try { await refresh(true); } catch { /* the note stands */ } }
+    } finally { cs.acting = false; paint(); poll(); }
+  }
+  async function cancel() {
+    const c = cs.chat;
+    if (!c || !ACTIVE.has(c.state) || c.state === 'cancelling' || cs.acting) return;
+    const body = { revision: c.revision };
+    cs.acting = true; paint();
+    try {
+      const r = await call(`/motion/chat/${enc(cs.id)}/cancel`, { ...body, requestId: requestIdFor('cancel', body) });
+      retryIds.delete('cancel');
+      cs.chat = { ...c, state: r.state || 'cancelling', revision: r.revision ?? c.revision };
+      try { await refresh(true); } catch { /* the poll reads it */ }
+    } catch (e) {
+      if (!e.network) retryIds.delete('cancel');
+      note('#ccNote', e.network ? 'The cancel did not reach the bridge, so the work is still running. Try again.' : e.message, 'err');
+      if (e.code === 'stale') { try { await refresh(true); } catch { /* shown */ } }
+    } finally { cs.acting = false; paint(); poll(); }
+  }
+  function reset() {
+    if (cs.chat && ACTIVE.has(cs.chat.state)) return;
+    cs.id = null; cs.chat = null; cs.events = []; cs.lastSeq = 0; cs.opened = null; cs.form = null; cs.planNote = '';
+    remember(); note('#ccNote', ''); q('#ccText').value = ''; q('#ccText').placeholder = 'Describe the workflow to record…';
+    paint(); q('#ccText').focus();
+  }
+
+  // The settings lists (GET /voices, POST /resolve-module), loaded once per plan.
+  async function loadLists(plan) {
+    const forKey = cs.planSig;
+    if (cs.listsFor === forKey) return;
+    cs.listsFor = forKey;
+    const [v, m] = await Promise.all([
+      call('/voices').catch(() => null),
+      call('/resolve-module', { script: { title: plan?.title || '', name: plan?.title || '', module: plan?.module || '' } }).catch(() => null),
+    ]);
+    if (cs.listsFor !== forKey) return;
+    const choice = window.MotionSettings.voiceChoices(v?.voices || [], { preferred: cs.form?.voice, fallback: v?.default || null });
+    cs.lists = { loaded: !!v, voices: choice, credits: v?.elevenLabsCredits || null, modules: m?.modules || [], module: m?.module || plan?.module || '' };
+    cs.form = { language: cs.form?.language || 'en', output: cs.form?.output || 'video+article', voice: choice.pick?.value || '', module: cs.form?.module ?? (m?.module || '') };
+    cs.rightSig = ''; paint();
+  }
+
+  // ---------------------------------------------------------------- painting: the chat column
+  function paintLog() {
+    const c = cs.chat, log = q('#ccLog');
+    q('#ccHero').hidden = !!c; log.hidden = !c;
+    q('#ccNew').hidden = !c || ACTIVE.has(c.state);
+    if (c?.model?.name) q('#ccModel').textContent = `${/opus-5-5/.test(c.model.name) ? 'Claude Opus 5.5' : c.model.name} · ${c.model.effort || 'high'} effort`;
+    const busy = cs.sending || (c && ACTIVE.has(c.state));
+    q('#ccSend').disabled = busy; q('#ccText').disabled = !!(c && ACTIVE.has(c.state));
+    q('#ccSend').textContent = cs.sending ? 'Sending…' : 'Send';
+    if (!c) { log.replaceChildren(); cs.logSig = ''; return; }
+    q('#ccText').placeholder = c.state === 'clarifying' ? 'Answer Claude here…' : c.state === 'awaiting_approval' ? 'Say what to change in the plan…'
+      : c.state === 'ready' || c.state === 'cancelled' ? 'Describe another workflow to record…' : CONTINUABLE.has(c.state) ? 'Add detail and send it again…' : 'Claude is working…';
+    const sig = JSON.stringify([c.id, c.messages?.length, c.state, c.error?.message, c.result?.projectId, cs.opened]);
+    if (sig !== cs.logSig) {
+      cs.logSig = sig;
+      const items = [];
+      const msgs = c.messages || [];
+      const lastQ = msgs.map((m) => m.kind).lastIndexOf('questions');
+      msgs.forEach((m, i) => {
+        if (m.role === 'user' && m.kind === 'approval') { items.push(el('div', 'cc-msg cc-sys', `✓ ${m.text}`)); return; }
+        if (m.role === 'user') { items.push(el('div', 'cc-msg cc-user', m.text)); return; }
+        const box = el('div', 'cc-msg cc-claude');
+        if (m.kind === 'questions') {
+          const qs = Array.isArray(m.questions) && m.questions.length ? m.questions : String(m.text || '').split('\n').filter(Boolean);
+          const live = i === lastQ && c.state === 'clarifying';
+          box.append(el('p', 'cc-lead', qs.length > 1 ? 'Claude needs a few answers first:' : 'Claude needs an answer first:'));
+          qs.forEach((question) => {
+            const qd = el('div', 'cc-q'); qd.append(el('p', '', question));
+            const opts = choicesOf(question);
+            if (live && opts.length) {
+              const row = el('div', 'cc-choices');
+              for (const o of opts) row.append(button(o, 'cc-choice', () => answer(question, o, qs.length)));
+              qd.append(row);
+            }
+            box.append(qd);
+          });
+          if (live) box.append(el('p', 'cc-hint', qs.length > 1 ? 'Pick the choices or write your answers below, then send.' : 'Pick a choice, or write your answer below.'));
+        } else {
+          box.append(el('p', '', m.text));
+          if (m.kind === 'plan' && c.state === 'awaiting_approval' && i === msgs.length - 1) box.append(el('p', 'cc-hint', 'The plan and its settings are on the right.'));
+        }
+        items.push(box);
+      });
+      if (c.state === 'thinking') { const t = el('div', 'cc-thinking'); t.append(el('span', 'cc-dots'), el('span', 'cc-think-text', 'Claude is thinking')); t.dataset.since = c.updatedAt || ''; items.push(t); }
+      if (c.state === 'capturing' || c.state === 'building' || c.state === 'cancelling') items.push(el('div', 'cc-msg cc-sys', c.state === 'cancelling' ? 'Stopping…' : c.state === 'building' ? 'Building the video. The progress is on the right.' : 'Recording in Hadrius Academy. The progress is on the right.'));
+      if (['failed', 'interrupted', 'cancelled'].includes(c.state)) {
+        const box = el('div', `cc-msg ${c.state === 'cancelled' ? 'cc-sys' : 'cc-err'}`);
+        box.append(el('p', '', c.error?.message || (c.state === 'cancelled' ? 'Cancelled. Nothing was published.' : 'This stopped without saying why. Nothing was published.')));
+        box.append(el('p', 'cc-hint', c.state === 'cancelled' ? 'Send a message to start a new conversation.' : 'Send a message to continue: add detail, or ask Claude to try again.'));
+        items.push(box);
+      }
+      if (c.state === 'ready') {
+        const box = el('div', 'cc-msg cc-ok');
+        box.append(el('p', '', 'The video is ready to review in the Editor. Nothing was published.'));
+        for (const n of c.result?.notices || []) box.append(el('p', 'cc-hint', sentence(n)));
+        if (c.result?.projectId) box.append(button('Open it in the Editor', 'secondary cc-open', () => window.studioDraftReady?.(c.result.projectId)));
+        items.push(box);
+      }
+      log.replaceChildren(...items);
+      log.scrollTop = log.scrollHeight;
+    }
+    tick();
+  }
+  function answer(question, choice, many) {
+    if (many > 1) {                                            // several questions: collect the answers, then send once
+      const box = q('#ccText'), line = `${question} ${choice}`;
+      box.value = box.value.trim() ? `${box.value.trim()}\n${line}` : line;
+      box.focus();
+      return;
+    }
+    send(`${question} ${choice}`);
+  }
+  function tick() {
+    const t = q('#ccLog .cc-thinking .cc-think-text');
+    if (t) { const since = Date.parse(q('#ccLog .cc-thinking').dataset.since) || Date.now(); t.textContent = `Claude is thinking · ${mmss(Date.now() - since)}`; }
+    const e = q('#ccPlan .cc-elapsed');
+    if (e) e.textContent = mmss(Date.now() - (Date.parse(e.dataset.since) || Date.now()));
+  }
+
+  // ---------------------------------------------------------------- painting: the right side (plan, progress)
+  function paintRight() {
+    const c = cs.chat, host = q('#ccPlan'), newCard = q('#svNew'), idle = q('#svIdle');
+    const want = !!c && newCard.hidden && (c.state === 'awaiting_approval' || (c.plan && !['thinking', 'clarifying'].includes(c.state)) || ((c.progress?.steps || []).length > 0 && c.state !== 'thinking'));
+    host.hidden = !want;
+    if (newCard.hidden) idle.hidden = want;
+    if (!want) { cs.rightSig = ''; return; }
+    if (c.state === 'awaiting_approval') {
+      cs.planSig = `${c.id}|${c.planVersion}`;
+      if (cs.listsFor !== cs.planSig) { cs.lists = null; loadLists(c.plan).catch(() => {}); }
+      const sig = JSON.stringify(['plan', cs.planSig, c.revision, !!cs.lists, cs.acting, cs.planNote]);
+      if (sig === cs.rightSig) return;
+      cs.rightSig = sig;
+      host.replaceChildren(planCard(c), settingsCard(c));
+      return;
+    }
+    const sig = JSON.stringify(['progress', c.state, c.revision, c.progress, c.lastSeq, c.error, c.result, cs.acting, cs.opened]);
+    if (sig === cs.rightSig) return;
+    cs.rightSig = sig;
+    host.replaceChildren(progressCard(c));
+  }
+  function evidenceText(ev) {
+    if (!ev || !ev.file) return '';
+    const lines = ev.startLine ? `:${ev.startLine}${ev.endLine && ev.endLine !== ev.startLine ? `-${ev.endLine}` : ''}` : '';
+    return `${ev.file}${lines}`;
+  }
+  function planCard(c) {
+    const p = c.plan || {};
+    const card = el('section', 'cc-card cc-plan');
+    card.setAttribute('aria-label', 'Claude\'s plan');
+    const head = el('div', 'cc-card-head');
+    head.append(el('span', 'cc-kicker', 'Plan to record'), el('h1', 'cc-title', p.title || 'Untitled'));
+    const meta = el('div', 'cc-meta');
+    if (p.module) meta.append(el('span', 'cc-pill', p.module));
+    meta.append(el('span', 'cc-pill cc-pill-soft', 'Hadrius Academy'));
+    if (p.start_route) meta.append(el('span', 'cc-pill cc-pill-soft', `Starts at ${p.start_route}`));
+    head.append(meta);
+    card.append(head);
+    if (p.summary) card.append(el('p', 'cc-summary', p.summary));
+    if (Array.isArray(p.prerequisites) && p.prerequisites.length) {
+      const pre = el('div', 'cc-pre'); pre.append(el('strong', '', 'Before it starts'));
+      const ul = el('ul'); for (const x of p.prerequisites) ul.append(el('li', '', typeof x === 'string' ? x : x?.text || JSON.stringify(x)));
+      pre.append(ul); card.append(pre);
+    }
+    const ol = el('ol', 'cc-steps');
+    (p.steps || []).forEach((s, i) => {
+      const li = el('li', 'cc-step');
+      li.append(el('span', 'cc-n', String(i + 1)));
+      const body = el('div', 'cc-step-body');
+      body.append(el('p', 'cc-instr', s.instruction || s.label || ''));
+      if (s.narration) { const n = el('p', 'cc-line'); n.append(el('span', 'cc-k', 'Narration'), el('span', '', s.narration)); body.append(n); }
+      if (s.caption) { const n = el('p', 'cc-line'); n.append(el('span', 'cc-k', 'Caption'), el('span', '', s.caption)); body.append(n); }
+      const where = evidenceText(s.evidence);
+      if (where) {
+        const d = el('details', 'cc-src');
+        const sum = el('summary', '', s.evidence?.verified === false ? 'source (not verified)' : 'source');
+        sum.title = where;
+        d.append(sum, el('code', 'cc-src-file', where));
+        if (s.evidence?.quote) d.append(el('pre', 'cc-src-quote', s.evidence.quote));
+        body.append(d);
+      }
+      li.append(body); ol.append(li);
+    });
+    card.append(ol);
+    if (p.completion) { const done = el('p', 'cc-line cc-completion'); done.append(el('span', 'cc-k', 'Ends when'), el('span', '', p.completion)); card.append(done); }
+    return card;
+  }
+  function settingsCard(c) {
+    const MS = window.MotionSettings, L = cs.lists, f = cs.form || {};
+    const card = el('section', 'cc-card cc-settings');
+    card.setAttribute('aria-label', 'Settings for this video');
+    card.append(el('strong', 'cc-card-title', 'Settings'));
+    const grid = el('div', 'md-grid cc-grid');
+    const select = (label, id, html, value, onChange) => {
+      const l = el('label', '', label); l.htmlFor = id;
+      const s = el('select'); s.id = id; s.innerHTML = html; if (value !== undefined) s.value = value;
+      s.addEventListener('change', () => { onChange(s.value); });
+      grid.append(l, s); return s;
+    };
+    const lang = select('Language', 'ccLanguage', '<option value="en">English</option><option value="es">Spanish</option>', f.language || 'en', (v) => { cs.form = { ...cs.form, language: v }; cs.rightSig = ''; paint(); });
+    const voice = select('Voice', 'ccVoice', L ? MS.voiceOptions(L.voices) : '<option value="">Loading…</option>', f.voice, (v) => { cs.form = { ...cs.form, voice: v }; cs.rightSig = ''; paint(); });
+    const out = MS.outputFor(f.language, f.output || 'video+article');
+    const output = select('Output', 'ccOutput', '<option value="video+article">Video and Pylon article</option><option value="video">Video only</option>', out.output, (v) => { cs.form = { ...cs.form, output: v }; });
+    output.disabled = out.locked;
+    const mod = select('Module', 'ccModule', L ? MS.moduleOptions(L.modules, f.module || '') : '<option value="">Loading…</option>', f.module || '', (v) => { cs.form = { ...cs.form, module: v }; });
+    voice.disabled = !L; mod.disabled = !L; lang.disabled = !L;
+    card.append(grid);
+    let why = '';
+    if (L && !L.loaded) why = 'The voice list could not be read from the bridge, so the plan cannot be approved yet.';
+    else if (L && !L.voices.list.length) why = 'No ElevenLabs voice can be used on this Mac. Add ELEVENLABS_API_KEY to .env and restart the bridge.';
+    card.append(el('p', 'cc-hint', L ? MS.creditsHint(L.credits, f.language === 'es') : 'Studio is loading the voices and modules.'));
+    card.append(el('p', 'cc-hint', 'Approving starts the capture in Hadrius Academy and then builds the video with ElevenLabs narration. Screens that are drawn instead of captured are labeled "Drawn, not captured". Nothing is published: you review the draft in the Editor.'));
+    if (why || cs.planNote) card.append(el('p', 'md-error', why || cs.planNote));
+    const row = el('div', 'cc-actions');
+    const go = button(cs.acting ? 'Approving…' : 'Approve and record', 'primary', approve); go.id = 'ccApprove';
+    go.disabled = cs.acting || !L || !!why || !MS.EL_VOICE.test(f.voice || '');
+    const change = button('Change the plan', 'secondary', () => { const t = q('#ccText'); t.placeholder = 'Say what to change in the plan…'; t.focus(); }); change.id = 'ccChange';
+    row.append(go, change);
+    card.append(row);
+    return card;
+  }
+  function progressCard(c) {
+    const card = el('section', 'cc-card cc-progress');
+    card.setAttribute('aria-label', 'Progress');
+    const head = el('div', 'cc-card-head');
+    const label = { capturing: 'Recording in Hadrius Academy', building: 'Building the video', cancelling: 'Stopping', ready: 'Ready', failed: 'Stopped', interrupted: 'Interrupted', cancelled: 'Cancelled', awaiting_approval: 'Plan' }[c.state] || 'Working';
+    head.append(el('span', `cc-kicker cc-state-${c.state}`, label), el('h1', 'cc-title', c.plan?.title || 'Record with Claude'));
+    card.append(head);
+    if (ACTIVE.has(c.state)) {
+      const ph = el('p', 'cc-phase');
+      ph.append(el('span', 'cc-dots'), el('span', '', sentence(c.state === 'cancelling' ? 'Stopping…' : c.progress?.phase || 'Working')));
+      const since = el('span', 'cc-elapsed'); since.dataset.since = c.approval?.at || c.updatedAt || ''; ph.append(since);
+      card.append(ph);
+    }
+    if (c.error?.message && !ACTIVE.has(c.state)) card.append(el('p', c.state === 'cancelled' ? 'cc-hint' : 'md-error', c.error.message));
+    const steps = c.progress?.steps || [];
+    if (steps.length) {
+      const ol = el('ol', 'cc-steps cc-checks');
+      steps.forEach((s, i) => {
+        const li = el('li', `cc-step cc-st-${s.status}`);
+        li.dataset.step = s.id;
+        li.append(el('span', 'cc-n', String(i + 1)));
+        const body = el('div', 'cc-step-body'); body.append(el('p', 'cc-instr', s.instruction || s.id));
+        li.append(body, el('span', `cc-status cc-status-${s.status}`, STATUS[s.status] || s.status));
+        ol.append(li);
+      });
+      card.append(ol);
+    }
+    const b = c.progress?.build;
+    if (b && (c.state === 'building' || c.state === 'ready' || b.lines || b.characters)) {
+      const box = el('div', 'cc-build');
+      const n = b.lines || b.slides, share = c.state === 'ready' ? 1 : n?.total ? n.done / n.total : 0;
+      const bar = el('div', 'md-bar'); const fill = el('i'); fill.style.width = `${Math.round(share * 100)}%`; bar.append(fill);
+      box.append(el('p', 'cc-line', sentence(b.phase || 'Building')), bar);
+      const say = [];
+      if (b.lines) say.push(`ElevenLabs has voiced ${b.lines.done} of ${b.lines.total} lines.`);
+      else if (b.slides) say.push(`${b.slides.done} of ${b.slides.total} screenshots are fitted.`);
+      if (Number.isSafeInteger(b.characters)) say.push(`The narration needs ${count(b.characters)} ElevenLabs characters.`);
+      if (Number.isSafeInteger(b.creditsLeft)) say.push(`ElevenLabs had ${count(b.creditsLeft)} characters left at the last check.`);
+      if (b.spent > 0) say.push(`${count(b.spent)} characters have been charged so far.`);
+      if (b.unresolvedCharges > 0) say.push(`${b.unresolvedCharges} narration ${b.unresolvedCharges === 1 ? 'charge is' : 'charges are'} not confirmed yet, so shown as unknown, not as zero.`);
+      box.append(el('p', 'cc-hint', say.join(' ')));
+      card.append(box);
+    }
+    const evs = cs.events.filter((e) => e.message).slice(-6);
+    if (evs.length) {
+      const d = el('details', 'cc-events'); d.open = ACTIVE.has(c.state);
+      d.append(el('summary', '', 'What happened'));
+      const ul = el('ul'); for (const e of evs) ul.append(el('li', `cc-ev cc-ev-${e.status || e.kind}`, e.message)); d.append(ul);
+      card.append(d);
+    }
+    const row = el('div', 'cc-actions');
+    if (ACTIVE.has(c.state) && c.state !== 'thinking') {
+      const x = button(c.state === 'cancelling' ? 'Stopping…' : 'Cancel', 'secondary', cancel); x.id = 'ccCancel';
+      x.disabled = c.state === 'cancelling' || cs.acting; row.append(x);
+      row.append(el('span', 'cc-hint', c.state === 'building' ? 'Cancel stops the build. Characters already voiced stay charged.' : 'Cancel stops the capture. Nothing is published.'));
+    }
+    if (c.state === 'ready' && c.result?.projectId) row.append(button('Open it in the Editor', 'primary', () => window.studioDraftReady?.(c.result.projectId)));
+    if (c.state === 'ready' && Number.isSafeInteger(c.result?.spent)) row.append(el('span', 'cc-hint', `${count(c.result.spent)} ElevenLabs characters were used.`));
+    if (row.children.length) card.append(row);
+    return card;
+  }
+
+  // ================================================================ Editor: the slide chat
+  const sc = { project: null, entries: [], running: null, all: null, sig: '' };
+  const review = () => (typeof window.studioCurrentReview === 'function' ? window.studioCurrentReview() : null);
+  const stepsOf = (h) => (h?.state?.spec?.scenes || []).filter((s) => s.type === 'step');
+  const slideNo = (h, sceneId) => stepsOf(h).findIndex((s) => s.id === sceneId) + 1;
+  async function slideStore() { if (!sc.all) sc.all = (await load(SLIDES)) || {}; return sc.all; }
+  function saveSlides() {
+    if (!sc.all || !sc.project) return;
+    sc.all[sc.project] = sc.entries.slice(-40);
+    const ids = Object.keys(sc.all);
+    if (ids.length > 30) for (const k of ids.slice(0, ids.length - 30)) delete sc.all[k];
+    keep(SLIDES, sc.all);
+  }
+  async function syncProject() {
+    const h = review(), pid = h?.state ? h.id : null;
+    if (pid === sc.project) return;
+    const all = await slideStore();
+    if ((review()?.state ? review().id : null) !== pid) return;
+    sc.project = pid; sc.entries = pid ? [...(all[pid] || [])] : []; sc.sig = '';
+    for (const e of sc.entries) if (!e.chatId && !SLIDE_DONE.has(e.state)) { e.state = 'failed'; e.sentence = 'Nothing was sent: the page closed before the request left.'; }
+    sc.running = sc.entries.find((e) => e.chatId && !SLIDE_DONE.has(e.state)) || null;
+    if (sc.running) pollSlide(sc.running);
+    paintSlides();
+  }
+  // From the left column's composer or the review's "Describe a change" box.
+  async function describe(text, sceneIdArg) {
+    const h = review();
+    const message = String(text || '').trim();
+    if (!message) return false;
+    if (!h?.state) { note('#scNote', 'Open a video first.', 'warn'); return false; }
+    if (sc.running) { note('#scNote', 'Claude is still working on a slide. Wait for it to finish.', 'warn'); return false; }
+    const sceneId = sceneIdArg || h.selected;
+    if (!sceneId || !slideNo(h, sceneId)) { note('#scNote', 'Pick a slide in the strip first.', 'warn'); return false; }
+    await syncProject();
+    const entry = { key: uuid(), projectId: h.id, sceneId, slide: slideNo(h, sceneId), text: message, state: 'saving', at: new Date().toISOString() };
+    sc.running = entry; sc.entries.push(entry); note('#scNote', ''); paintSlides();
+    try { await h.flush(); }
+    catch (e) { return settle(entry, 'failed', `Nothing was sent: your edits could not be saved first (${sentence(e.message)}) Check the review, then ask again.`, false); }
+    if (review() !== h || !h.state) return settle(entry, 'failed', 'Nothing was sent: the video was closed.', false);
+    entry.projectId = h.id; entry.state = 'sending'; paintSlides();
+    const st = h.state;
+    const body = { projectRevision: st.revision, projectVersion: st.version, message };
+    try {
+      const r = await call(`/motion/${enc(h.id)}/slides/${enc(sceneId)}/chat`, { ...body, requestId: requestIdFor(`slide:${h.id}:${sceneId}`, body) });
+      retryIds.delete(`slide:${h.id}:${sceneId}`);
+      Object.assign(entry, { chatId: r.chatId, state: r.state || 'thinking', since: new Date().toISOString() });
+      saveSlides(); paintSlides();
+      pollSlide(entry);
+      return true;
+    } catch (e) {
+      if (!e.network) retryIds.delete(`slide:${h.id}:${sceneId}`);
+      const msg = e.old ? OLD_BRIDGE_SLIDE : e.message;
+      if (e.network) { sc.entries = sc.entries.filter((x) => x !== entry); sc.running = null; note('#scNote', NO_ANSWER, 'warn'); paintSlides(); return false; }
+      return settle(entry, e.status === 409 ? 'refused' : 'failed', msg, true);
+    }
+  }
+  function settle(entry, state, text, taken) {
+    entry.state = state; entry.sentence = text;
+    if (sc.running === entry) sc.running = null;
+    saveSlides(); paintSlides();
+    return taken;
+  }
+  const slidePolls = new Set();                                // entry keys with a poll loop running
+  async function pollSlide(entry) {
+    if (slidePolls.has(entry.key)) return;
+    slidePolls.add(entry.key);
+    let misses = 0;
+    try {
+      while (!SLIDE_DONE.has(entry.state)) {
+        await sleep(1200);
+        let c;
+        try { c = await call(`/motion/chat/${enc(entry.chatId)}?after=${entry.seq || 0}`); misses = 0; }
+        catch (e) {
+          if (e.network && ++misses < 30) continue;
+          settle(entry, 'failed', e.code === 'not_found' ? 'That request is no longer on this Mac. Ask again.' : e.message, true);
+          return;
+        }
+        entry.seq = c.lastSeq;
+        if (c.state !== entry.state) { entry.state = c.state; saveSlides(); paintSlides(); }
+        if (!SLIDE_DONE.has(c.state)) continue;
+        if (c.state === 'applied') {
+          entry.changed = c.result?.changed || [];
+          entry.notes = [...(c.result?.warnings || []), ...(c.result?.notices || [])];
+          if (c.result?.reconciled) entry.notes.push('Reload the video to see the change.');
+          const h = review();
+          if (h && h.id === entry.projectId) {
+            try { await h.reload(); } catch { /* the review shows why */ }
+            if (review() === h) h.select(entry.sceneId);
+          }
+          settle(entry, 'applied', '', true);
+        } else {
+          settle(entry, c.state, c.error?.message || (c.state === 'cancelled' ? 'Cancelled. The slide was not changed.' : 'The slide was not changed.'), true);
+        }
+      }
+    } finally { slidePolls.delete(entry.key); }
+  }
+
+  function paintSlides() {
+    const h = review(), log = q('#scLog');
+    if (!log) return;
+    const sig = JSON.stringify([sc.project, sc.entries.map((e) => [e.key, e.state, e.sentence, e.changed])]);
+    if (sig !== sc.sig) {
+      sc.sig = sig;
+      const items = [];
+      for (const e of sc.entries) {
+        const u = el('div', 'cc-msg cc-user'); u.append(el('span', 'cc-slide-tag', `Slide ${e.slide}`), document.createTextNode(e.text)); items.push(u);
+        if (!SLIDE_DONE.has(e.state)) {
+          const t = el('div', 'cc-thinking'); t.append(el('span', 'cc-dots'), el('span', 'cc-think-text', e.state === 'applying' ? 'Applying the change' : e.state === 'saving' ? 'Saving your edits first' : 'Claude is thinking'));
+          t.dataset.since = e.since || e.at; items.push(t);
+        } else if (e.state === 'applied') {
+          const box = el('div', 'cc-msg cc-ok');
+          const words = (e.changed || []).map((k) => FIELDS[k] || k);
+          box.append(el('p', '', words.length ? `Changed: ${words.join(', ')}` : 'The slide was changed.'));
+          for (const n of e.notes || []) box.append(el('p', 'cc-hint', n));
+          box.append(el('p', 'cc-hint', 'Undo in the top bar steps back.'));
+          items.push(box);
+        } else items.push(el('div', `cc-msg ${e.state === 'refused' || e.state === 'cancelled' ? 'cc-warn' : 'cc-err'}`, e.sentence || 'The slide was not changed.'));
+      }
+      if (!items.length) items.push(el('p', 'cc-empty', h?.state ? 'No changes asked for this video yet.' : 'Open a video to ask about its slides.'));
+      log.replaceChildren(...items);
+      log.scrollTop = log.scrollHeight;
+    }
+    const n = h?.state && h.selected ? slideNo(h, h.selected) : 0;
+    const busy = !!sc.running, ready = !!h?.state && n > 0;
+    q('#scSend').disabled = busy || !ready; q('#scText').disabled = busy || !h?.state;
+    const ph = busy ? `Claude is working on slide ${sc.running.slide}…` : n ? `Change slide ${n}: highlight, zoom, timing, caption position, transition or voice delay` : 'Pick a slide to describe a change';
+    if (q('#scText').placeholder !== ph) { q('#scText').placeholder = ph; q('#scText').setAttribute('aria-label', ph); }
+    h?.describe?.({ disabled: busy || !ready, placeholder: busy ? `Claude is working on slide ${sc.running.slide}…` : n ? `Describe a change to slide ${n}` : 'Describe a change', note: busy ? '' : 'Wording: settings panel' });
+    for (const t of log.querySelectorAll('.cc-thinking')) t.querySelector('.cc-think-text').textContent = `${t.querySelector('.cc-think-text').textContent.replace(/ · \d+:\d\d$/, '')} · ${mmss(Date.now() - (Date.parse(t.dataset.since) || Date.now()))}`;
+  }
+
+  // ---------------------------------------------------------------- paint + wiring
+  function paint() { paintLog(); paintRight(); }
+  async function start() {
+    if (cs.started) return;
+    cs.started = true;
+    q('#ccSend').addEventListener('click', () => send());
+    q('#ccText').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+    q('#ccNew').addEventListener('click', reset);
+    for (const b of document.querySelectorAll('#ccChips .cc-chip')) b.addEventListener('click', () => { q('#ccText').value = b.textContent; q('#ccText').focus(); });
+    q('#scSend').addEventListener('click', async () => { const t = q('#scText'); if (await describe(t.value)) t.value = ''; });
+    q('#scText').addEventListener('keydown', async (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); const t = e.target; const v = t.value; if (await describe(v) && t.value === v) t.value = ''; } });
+    setInterval(() => {
+      if (!q('#svCreate').hidden) { tick(); paintRight(); }
+      if (!q('#svEditor').hidden) { syncProject().catch(() => {}); paintSlides(); }
+    }, 500);
+    paint();
+    const saved = await load(KEY);
+    if (saved?.id && !cs.id) {
+      cs.id = saved.id; cs.opened = saved.opened || null;
+      try { await refresh(true); } catch (e) { gone(e); }
+      paint(); poll();
+    }
+  }
+
+  window.studioChat = { start, describe, get state() { return cs.chat; }, get slideEntries() { return sc.entries; } };
+})();

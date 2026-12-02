@@ -68,7 +68,11 @@ function switchView(name) {
 }
 
 // The Editor's three regions, for the review (edit.js asks through this too).
-window.studioReviewLayout = () => ({ layout: 'studio', regions: { top: $('#svTopReview'), right: $('#svRightReview'), strip: $('#svStrip') } });
+// onDescribe: the review's "Describe a change" box sends to the slide chat (studio-chat.js) for the selected slide.
+window.studioReviewLayout = () => ({ layout: 'studio', regions: { top: $('#svTopReview'), right: $('#svRightReview'), strip: $('#svStrip') },
+  onDescribe: (text, sceneId) => (window.studioChat ? window.studioChat.describe(text, sceneId) : false) });
+// The review open in the Editor: a new draft (mounted here) or a saved video (edit.js).
+window.studioCurrentReview = () => sv.draft || window.studioEdit?.review || null;
 
 // ---------------------------------------------------------------- a new draft (New video) in the Editor
 async function openDraft(id) {
@@ -171,6 +175,7 @@ async function boot() {
   $('#svOff').hidden = true; $('.sv-tabs').hidden = false;
   $('#svBridge').textContent = 'Bridge connected';
   $('#svBridge').classList.add('ok');
+  try { window.studioChat?.start(); } catch (e) { console.warn('The Claude chat did not start', e); }
   if (!sv.booted) {
     sv.booted = true;
     fetch(`${BRIDGE}/pylon/articles`, { cache: 'no-store' }).then((r) => r.json()).then((b) => { if (b && b.modules) pylon = b; }).catch(() => {});

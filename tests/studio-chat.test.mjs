@@ -1,0 +1,390 @@
+// Studio page Claude chat (studio-chat.js, KBS_STUDIO_V2=1) in a real Chromium with the REAL unpacked extension loaded and
+// a synthetic bridge: every http://127.0.0.1:8787 request is answered here (the M5 chat routes are a small scripted state
+// machine the test drives step by step), anything else is aborted or goes to a 503 catch-all proxy. No Claude, no
+// ElevenLabs, no network, no live bridge. Screenshots go to ~/.hermes/cache/scratch/chat-*.png.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EXT = path.join(ROOT, 'extension');
+const SHOTS = path.join(os.homedir(), '.hermes/cache/scratch');
+const A = 'el:AAAAAAAAAAAAAAAAAAAA', B = 'el:BBBBBBBBBBBBBBBBBBBB';
+const DRAFT = 'd0123456789ab';
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAJCAIAAAC0SDtlAAAAEklEQVR4nGNgGAWjYBSMAggAAAQQAAGFP6pVAAAAAElFTkSuQmCC', 'base64');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const OLD = 'Record with Claude needs the bridge updated. Restart it to use the chat.';
+const INTERRUPTED = 'Studio stopped before this video was ready. Nothing was published. Review the plan before trying again.';
+const EVIL = '<img src=x onerror="window.__xss=1">';
+
+const project = (id) => ({ ok: true, id, revision: 0, version: '0000000000000001', video: { kind: 'draft', title: 'Demo', steps: 3 },
+  spec: { version: 2, name: 'Demo', language: 'en', captions: 'narration', voice: A, scenes: [
+    { id: 'title', type: 'title', title: 'Demo', kicker: 'Marketing', dur: 3.4 },
+    ...['One.', 'Two.', 'Three.'].map((t, i) => ({ id: `s0${i + 1}`, type: 'step', image: `img${i + 1}`, narration: t, caption: t, audioText: t, audio: `take-${i}`, audioDur: 1, dur: 4, target: null, zoom: null, overlays: [] }))] },
+  costs: { version: 1, provider: 'elevenlabs', characters: 12, entries: [] }, history: { canUndo: false, count: 0 },
+  review: { busy: null, error: null, pending: [], uncertain: [], drawn: [] }, render: null, job: { status: 'idle' }, save: null });
+
+const PLAN = {
+  title: 'Add a team member', module: 'Marketing', start_route: '/people', start_route_evidence: { verified: true, file: 'src/routes.tsx', startLine: 40, endLine: 41, quote: "path: '/people'" },
+  summary: `An admin adds a new team member from People. ${EVIL}`, prerequisites: ['Signed in to Hadrius Academy as an admin'],
+  steps: [
+    { id: 'p01', instruction: 'Open People', label: 'People', action: 'click', route: '/people', narration: 'Start on the People page.', caption: 'Open People', evidence: { verified: true, file: 'src/pages/People.tsx', startLine: 12, endLine: 30, quote: '<Button>Add member</Button>' } },
+    { id: 'p02', instruction: 'Click Add member', label: 'Add member', action: 'click', route: '/people', narration: 'Click Add member to open the form.', caption: 'Add member', evidence: { verified: true, file: 'src/pages/People.tsx', startLine: 31, endLine: 44, quote: 'onClick={openAdd}' } },
+    { id: 'p03', instruction: 'Fill in the name and save', label: 'Save', action: 'type', route: '/people/new', narration: 'Type the name, then save.', caption: 'Save the member', evidence: { verified: true, file: 'src/pages/AddMember.tsx', startLine: 5, endLine: 22, quote: 'handleSave' } },
+  ],
+  completion: 'The new member appears in the list.', grounding: { source: 'codebase' },
+};
+
+function fakeBridge() {
+  const s = { enabled: true, old: false, requests: [], chats: {}, n: 0, project: project(DRAFT) };
+  const iso = () => new Date().toISOString();
+  const bump = (p) => { p.revision++; p.version = String(p.revision + 1).padStart(16, '0'); p.history = { canUndo: true, count: p.history.count + 1 }; };
+  const ev = (c, kind, message, extra = {}) => { c.events.push({ seq: ++c.seq, at: iso(), kind, stepId: null, message, status: null, ...extra }); c.updatedAt = iso(); };
+  const view = (c, after) => ({ ok: true, id: c.id, kind: c.kind, revision: c.revision, state: c.state, messages: c.messages, plan: c.plan, planVersion: c.planVersion, settings: c.settings || null,
+    approval: c.approval || null, progress: c.progress, events: after === null ? c.events.slice(-100) : c.events.filter((e) => e.seq > after), eventsTruncated: false, lastSeq: c.seq,
+    projectId: c.projectId || null, sceneId: c.sceneId || null, projectRevision: c.projectRevision ?? null, projectVersion: c.projectVersion ?? null, result: c.result || null, error: c.error || null,
+    modelEvidence: [], cancelRequested: !!c.cancelRequested, model: { name: 'claude-opus-5-5', effort: 'high' }, createdAt: c.createdAt, updatedAt: c.updatedAt });
+  const newChat = (kind, text) => { const id = `c${String(++s.n).padStart(12, '0')}`; const c = { id, kind, revision: 1, state: 'thinking', messages: [{ role: 'user', text, at: iso() }], plan: null, planVersion: null, progress: { phase: 'Reading the request', steps: [] }, events: [], seq: 0, createdAt: iso(), updatedAt: iso() }; s.chats[id] = c; s.last = c; return c; };
+  // the scripted transitions the test drives
+  s.toClarifying = (c = s.last) => { c.state = 'clarifying'; const qs = ['Which role should the video start as: admin or employee?']; c.messages.push({ role: 'assistant', kind: 'questions', text: qs.join('\n'), questions: qs, at: iso() }); ev(c, 'phase', 'Waiting for your answer'); };
+  s.toPlan = (c = s.last) => { c.state = 'awaiting_approval'; c.plan = structuredClone(PLAN); c.planVersion = `pv${c.revision}abcdef`; c.messages.push({ role: 'assistant', kind: 'plan', text: 'Here is the plan. Check the steps and narration, choose the settings, then approve it to start the capture in Hadrius Academy.', at: iso() }); c.progress = { phase: 'Waiting for your approval', steps: PLAN.steps.map((x) => ({ id: x.id, instruction: x.instruction, status: 'pending' })) }; ev(c, 'phase', 'Waiting for your approval'); };
+  s.capture = (stepId, c = s.last) => { c.progress.steps = c.progress.steps.map((x) => (x.id === stepId ? { ...x, status: 'captured' } : x)); ev(c, 'capture', `Captured a screen for ${stepId}.`, { stepId, status: 'captured' }); };
+  s.toBuilding = (c = s.last) => { c.state = 'building'; c.progress.steps = c.progress.steps.map((x) => ({ ...x, status: 'done' })); c.progress.phase = 'Building the video'; c.progress.build = { phase: 'Voicing narration', lines: { done: 1, total: 3 }, characters: 120, creditsLeft: 5000, spent: 40 }; ev(c, 'build', 'Voicing narration'); };
+  s.toReady = (c = s.last) => { c.state = 'ready'; c.projectId = DRAFT; c.result = { projectId: DRAFT, spent: 120, notices: [] }; c.progress.build = { ...c.progress.build, lines: { done: 3, total: 3 }, spent: 120 }; ev(c, 'state', 'The video is ready to review.', { status: 'ready' }); };
+  s.fail = (state, message, c = s.last) => { c.state = state; c.error = { code: state, message }; ev(c, 'state', message, { status: state }); };
+  s.finishSlide = (outcome, c = s.last) => {
+    if (outcome === 'applied') {
+      const p = s.project, sc = p.spec.scenes.find((x) => x.id === c.sceneId);
+      sc.target = { x: 10, y: 10, width: 40, height: 20 }; sc.zoom = 1.6; bump(p);
+      c.state = 'applied'; c.result = { projectRevision: p.revision, projectVersion: p.version, sceneId: c.sceneId, kind: 'patch', undoAvailable: true, changed: ['target', 'zoom'], warnings: [] };
+      ev(c, 'state', 'The slide was changed.', { status: 'applied' });
+    } else { c.state = 'refused'; c.error = { code: 'refuse', message: 'This slide was not changed: Claude could not find that button on this screenshot.' }; ev(c, 'state', c.error.message, { status: 'refused' }); }
+  };
+  s.answer = (method, url, body) => {
+    s.requests.push({ method, path: url.pathname + url.search, body, at: Date.now() });
+    const p0 = url.pathname;
+    if (p0 === '/voices') return { body: { ok: true, voices: [{ value: A, label: 'Elena', available: true }, { value: B, label: 'Josh', available: true }, { value: 'say:Samantha', label: 'Samantha (Mac)', available: true }, { value: 'el:CCCCCCCCCCCCCCCCCCCC', label: 'Not on this Mac', available: false }], default: B, elevenLabsCredits: { remaining: 5000 } } };
+    if (p0 === '/resolve-module') return { body: { ok: true, module: body?.script?.module || null, modules: ['Marketing', 'Testing Program'] } };
+    if (p0 === '/version') return { body: { ok: true, version: '0.1.0+7.abcdef0' } };
+    if (p0 === '/pylon/articles') return { body: { ok: true, modules: {} } };
+    if (!p0.startsWith('/motion')) return { status: 503, body: { ok: false, error: 'offline' } };
+    if (p0 === '/motion') return { body: { ok: true, enabled: s.enabled, items: [] } };
+    if (!s.enabled) return { body: { ok: true, enabled: false } };
+    const parts = p0.split('/').slice(2);
+    if (parts[0] === 'chat' || (parts[1] === 'slides' && parts[3] === 'chat')) {
+      if (s.old) return { status: 404, body: { ok: false, error: 'No rendered video with that name on this Mac.' } };
+      if (parts[0] === 'chat' && parts.length === 1) {
+        if (body.id) {
+          const c = s.chats[body.id];
+          if (!['clarifying', 'awaiting_approval', 'failed', 'interrupted'].includes(c.state)) return { status: 409, body: { ok: false, code: 'busy', error: 'Nothing was sent: this conversation is still working.' } };
+          if (c.revision !== body.revision) return { status: 409, body: { ok: false, code: 'stale', error: 'Nothing was sent: this conversation changed. Reload it and send your message again.' } };
+          c.messages.push({ role: 'user', text: body.message, at: iso() }); c.revision++; c.state = 'thinking'; c.plan = null; c.planVersion = null; c.error = null; c.progress = { phase: 'Reading your answer', steps: [] }; ev(c, 'phase', 'Reading your answer');
+          return { status: 202, body: { ok: true, id: c.id, revision: c.revision, state: 'thinking' } };
+        }
+        const c = newChat('create', body.message);
+        return { status: 202, body: { ok: true, id: c.id, revision: 1, state: 'thinking' } };
+      }
+      if (parts[0] === 'chat' && parts.length === 2) {
+        const c = s.chats[parts[1]];
+        if (!c) return { status: 404, body: { ok: false, code: 'not_found', error: 'There is no conversation with that id on this Mac.' } };
+        return { body: view(c, url.searchParams.has('after') ? Number(url.searchParams.get('after')) : null) };
+      }
+      if (parts[0] === 'chat' && parts[2] === 'approve') {
+        const c = s.chats[parts[1]];
+        if (c.state !== 'awaiting_approval') return { status: 409, body: { ok: false, code: 'not_awaiting', error: 'Nothing was approved: there is no plan waiting for approval.' } };
+        if (c.revision !== body.revision || c.planVersion !== body.planVersion) return { status: 409, body: { ok: false, code: 'stale', error: 'Nothing was approved: the plan changed. Review the plan again before approving it.' } };
+        c.revision++; c.state = 'capturing'; c.settings = body.settings; c.approval = { planVersion: c.planVersion, approvalVersion: 'av1', at: iso() };
+        c.messages.push({ role: 'user', kind: 'approval', text: 'Approved the plan and settings.', at: iso() }); c.progress.phase = 'Capturing in Hadrius Academy'; ev(c, 'phase', 'Approved. Starting the capture in Hadrius Academy.');
+        return { status: 202, body: { ok: true, id: c.id, revision: c.revision, state: 'capturing', approvalVersion: 'av1', projectId: null } };
+      }
+      if (parts[0] === 'chat' && parts[2] === 'cancel') {
+        const c = s.chats[parts[1]];
+        c.revision++; c.cancelRequested = true; c.state = 'cancelling'; ev(c, 'state', 'Stopping…', { status: 'cancelling' });
+        return { body: { ok: true, id: c.id, revision: c.revision, state: 'cancelling', projectId: null } };
+      }
+      // POST /motion/:id/slides/:sceneId/chat
+      const p = s.project;
+      if (body.projectRevision !== p.revision || body.projectVersion !== p.version) return { status: 409, body: { ok: false, code: 'conflict', error: 'Nothing was sent: this video changed. Reload it before asking about a slide.' } };
+      const c = newChat('slide', body.message);
+      Object.assign(c, { projectId: parts[0], sceneId: parts[2], projectRevision: p.revision, projectVersion: p.version, progress: { phase: 'Asking Claude about this slide', steps: [] } });
+      return { status: 202, body: { ok: true, chatId: c.id, revision: 1, state: 'thinking', projectId: parts[0], sceneId: parts[2], projectRevision: p.revision, projectVersion: p.version } };
+    }
+    const [id, action] = parts;
+    if (action === 'preview') return { type: 'text/html', body: '<!doctype html><title>Silent preview fixture</title>' };
+    if (action === 'img') return { type: 'image/png', raw: PNG };
+    if (id !== DRAFT) return { status: 404, body: { ok: false, error: 'not found' } };
+    const p = s.project;
+    if (method === 'GET' && !action) return { body: p };
+    if (action === 'spec') {
+      if (body.revision !== p.revision) return { status: 409, body: { ok: false, code: 'conflict', error: 'This video was not changed: it was edited somewhere else.' } };
+      const keep = new Map(p.spec.scenes.map((x) => [x.id, x]));
+      p.spec.scenes = body.spec.scenes.map((x) => ({ ...keep.get(x.id), ...x }));
+      bump(p);
+      return { body: p };
+    }
+    return { status: 409, body: { ok: false, error: `unexpected ${method} ${p0}` } };
+  };
+  return s;
+}
+
+async function launch(t, bridge) {
+  const escaped = [];
+  const proxy = http.createServer((req, res) => { escaped.push(`${req.method} ${req.url}`); res.writeHead(503, { 'Access-Control-Allow-Origin': '*' }); res.end('{"ok":false}'); });
+  proxy.on('connect', (req, sock) => { sock.on('error', () => {}); sock.end('HTTP/1.1 403 Forbidden\r\n\r\n'); });
+  proxy.on('connection', (sock) => sock.on('error', () => {}));
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'studio-chat-test-'));
+  const ctx = await chromium.launchPersistentContext(dir, { channel: 'chromium', headless: true, viewport: { width: 1440, height: 900 },
+    args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`, `--proxy-server=http://127.0.0.1:${proxy.address().port}`, '--proxy-bypass-list=<-loopback>', '--disable-background-networking', '--disable-component-update'] });
+  t.after(async () => { await ctx.close(); proxy.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const errors = [];
+  await ctx.route('**/*', async (route) => {
+    const req = route.request(), u = req.url();
+    if (/^(chrome-extension|data|blob):|^about:blank/.test(u)) return route.continue();
+    if (!u.startsWith('http://127.0.0.1:8787/')) return route.abort();
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,DELETE' } });
+    const a = bridge.answer(req.method(), new URL(u), req.postData() ? JSON.parse(req.postData()) : undefined);
+    return route.fulfill({ status: a.status || 200, headers: { 'Access-Control-Allow-Origin': '*' }, contentType: a.type || 'application/json', body: a.raw || (a.type ? a.body : JSON.stringify(a.body)) });
+  });
+  ctx.on('page', (p) => { p.on('pageerror', (e) => errors.push(e.message)); p.on('dialog', (d) => d.accept()); });
+  const sw = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker');
+  const id = sw.url().split('/')[2];
+  const page = async (file, width = 1440, height = 900) => { const p = await ctx.newPage(); p.on('pageerror', (e) => errors.push(e.message)); await p.setViewportSize({ width, height }); await p.goto(`chrome-extension://${id}/${file}`); return p; };
+  return { ctx, sw, id, page, errors, escaped, muts: () => bridge.requests.filter((r) => r.method !== 'GET') };
+}
+const until = (page, fn, arg, timeout = 15000) => page.waitForFunction(fn, arg, { timeout });
+const text = (page, sel) => page.evaluate((s) => document.querySelector(s)?.innerText || '', sel);
+async function shots(page, name) {
+  for (const [w, h] of [[1440, 900], [1280, 800]]) {
+    await page.setViewportSize({ width: w, height: h }); await sleep(350);
+    const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+    assert.ok(over <= 0, `${name} ${w}: horizontal overflow ${over}`);
+    await page.screenshot({ path: path.join(SHOTS, `chat-${name}-${w}.png`) });
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
+const chatGets = (bridge) => bridge.requests.filter((r) => r.method === 'GET' && r.path.startsWith('/motion/chat/'));
+
+test('Record with Claude: describe -> clarify (choices) -> plan + settings -> approve -> capture (reload resumes) -> build -> ready opens the Editor', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => !document.querySelector('#svCreate').hidden && window.studioChat);
+  assert.equal(await studio.locator('#ccHero').isVisible(), true);
+  assert.equal(await studio.locator('#svIdle').isVisible(), true);
+  await shots(studio, 'create-empty');
+  // describe
+  await studio.click('.cc-chip >> nth=0');
+  assert.equal(await studio.locator('#ccText').inputValue(), 'How an admin adds a team member');
+  await studio.press('#ccText', 'Enter');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  assert.deepEqual(env.muts().map((m) => [m.path, Object.keys(m.body).sort().join()]), [['/motion/chat', 'message,requestId']]);
+  assert.match(env.muts()[0].body.requestId, /^[0-9a-f-]{36}$/);
+  assert.equal(await studio.locator('#ccSend').isDisabled(), true);
+  await sleep(2200);
+  assert.match(await text(studio, '#ccLog .cc-thinking'), /Claude is thinking · 0:0[1-9]/);
+  assert.equal(await env.sw.evaluate(async () => (await chrome.storage.local.get('studioChat')).studioChat.id), bridge.last.id);
+  // clarifying: the question with its choices
+  bridge.toClarifying();
+  await until(studio, () => document.querySelectorAll('#ccLog .cc-choice').length === 2);
+  assert.deepEqual(await studio.$$eval('#ccLog .cc-choice', (b) => b.map((x) => x.textContent)), ['admin', 'employee']);
+  assert.equal(await studio.locator('#ccLog .cc-thinking').count(), 0);
+  await shots(studio, 'clarifying');
+  // polite polling: a pause between GETs while thinking, none while waiting for the answer
+  const gets = chatGets(bridge).map((r) => r.at);
+  const gaps = gets.slice(1).map((x, i) => x - gets[i]).filter((g) => g > 50);
+  assert.ok(gaps.length && Math.min(...gaps) >= 900, `poll gaps ${gaps}`);
+  const idleBefore = chatGets(bridge).length; await sleep(2500);
+  assert.equal(chatGets(bridge).length, idleBefore, 'no polling while Claude waits for the answer');
+  assert.ok(chatGets(bridge).some((r) => /\?after=\d+$/.test(r.path)), 'events read with ?after=seq');
+  await studio.click('#ccLog .cc-choice:text("admin")');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  const cont = env.muts().at(-1);
+  assert.deepEqual([cont.path, cont.body.id, cont.body.revision, cont.body.message], ['/motion/chat', bridge.last.id, 1, 'Which role should the video start as: admin or employee? admin']);
+  // the plan and the settings
+  bridge.toPlan();
+  await until(studio, () => !document.querySelector('#ccPlan').hidden && document.querySelector('#ccVoice')?.options.length === 2);
+  assert.equal(await studio.locator('#svIdle').isVisible(), false);
+  const plan = await studio.evaluate(() => ({ title: document.querySelector('.cc-plan .cc-title').textContent, steps: [...document.querySelectorAll('.cc-plan .cc-step')].map((li) => li.querySelector('.cc-instr').textContent),
+    narr: document.querySelector('.cc-plan .cc-step .cc-line').textContent, src: document.querySelector('.cc-plan .cc-src summary').title, summary: document.querySelector('.cc-summary').textContent, imgs: document.querySelectorAll('.cc-plan img').length,
+    voices: [...document.querySelector('#ccVoice').options].map((o) => o.value), voice: document.querySelector('#ccVoice').value, module: document.querySelector('#ccModule').value, modules: [...document.querySelector('#ccModule').options].map((o) => o.value) }));
+  assert.deepEqual(plan, { title: 'Add a team member', steps: ['Open People', 'Click Add member', 'Fill in the name and save'], narr: 'NarrationStart on the People page.', src: 'src/pages/People.tsx:12-30',
+    summary: PLAN.summary, imgs: 0, voices: [A, B], voice: B, module: 'Marketing', modules: ['Marketing', 'Testing Program'] });
+  assert.equal(await studio.evaluate(() => window.__xss), undefined);
+  await studio.click('.cc-plan .cc-src summary >> nth=0');
+  assert.match(await text(studio, '.cc-plan .cc-src[open]'), /People\.tsx:12-30[\s\S]*Add member/);
+  await shots(studio, 'plan');
+  // Spanish is video only (the New video card's rule); back to English, Josh -> Elena
+  await studio.selectOption('#ccLanguage', 'es');
+  assert.deepEqual(await studio.evaluate(() => [document.querySelector('#ccOutput').disabled, document.querySelector('#ccOutput').value]), [true, 'video']);
+  await studio.selectOption('#ccLanguage', 'en');
+  await studio.selectOption('#ccVoice', A);
+  await studio.selectOption('#ccOutput', 'video+article');
+  await studio.click('#ccChange');
+  assert.equal(await studio.evaluate(() => document.activeElement.id), 'ccText');
+  await studio.click('#ccApprove');
+  await until(studio, () => document.querySelector('#ccCancel'));
+  const ap = env.muts().at(-1);
+  assert.equal(ap.path, `/motion/chat/${bridge.last.id}/approve`);
+  assert.deepEqual({ ...ap.body, requestId: 'x' }, { revision: 2, planVersion: 'pv2abcdef', settings: { language: 'en', voice: A, output: 'video+article', module: 'Marketing' }, requestId: 'x' });
+  // capture progress
+  bridge.capture('p01');
+  await until(studio, () => document.querySelector('.cc-progress [data-step=p01] .cc-status')?.textContent === 'Captured');
+  assert.deepEqual(await studio.$$eval('.cc-progress .cc-status', (x) => x.map((s) => s.textContent)), ['Captured', 'Waiting', 'Waiting']);
+  await shots(studio, 'capturing');
+  // reload mid-capture: the chat comes back from storage and polling resumes
+  await studio.reload();
+  await until(studio, () => document.querySelectorAll('.cc-progress .cc-status').length === 3);
+  bridge.capture('p02');
+  await until(studio, () => document.querySelector('.cc-progress [data-step=p02] .cc-status')?.textContent === 'Captured');
+  assert.match(await text(studio, '#ccLog'), /How an admin adds a team member[\s\S]*Approved the plan and settings/);
+  // build
+  bridge.toBuilding();
+  await until(studio, () => /voiced 1 of 3 lines/.test(document.querySelector('.cc-build')?.textContent || ''));
+  assert.match(await text(studio, '.cc-build'), /120 ElevenLabs characters[\s\S]*5,000 characters left[\s\S]*40 characters have been charged/);
+  // ready -> the Editor opens on the draft
+  bridge.toReady();
+  await until(studio, () => !document.querySelector('#svEditor').hidden && window.studioCurrentReview()?.id === 'd0123456789ab' && document.querySelectorAll('#svStrip .rv-thumb').length === 3);
+  assert.match(studio.url(), /#editor=d0123456789ab$/);
+  const after = chatGets(bridge).length; await sleep(2500);
+  assert.equal(chatGets(bridge).length, after, 'polling stops on a terminal state');
+  // a reload does not open it again by itself, but the chat shows it is ready
+  await studio.evaluate(() => history.replaceState(null, '', '#create'));
+  await studio.reload();
+  await until(studio, () => document.querySelector('#ccLog .cc-ok'));
+  assert.equal(await studio.evaluate(() => document.querySelector('#svEditor').hidden), true);
+  assert.equal(await studio.locator('#ccNew').isVisible(), true);
+  assert.ok(env.escaped.filter((x) => x.includes('127.0.0.1:8787')).length === 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('cancel, interrupted and failed: the sentence and a way to continue', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => window.studioChat && !document.querySelector('#svCreate').hidden);
+  await studio.fill('#ccText', 'Show how to send an attestation');
+  await studio.click('#ccSend');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  bridge.toPlan();
+  await until(studio, () => document.querySelector('#ccApprove') && !document.querySelector('#ccApprove').disabled);
+  await studio.click('#ccApprove');
+  await until(studio, () => document.querySelector('#ccCancel'));
+  await studio.click('#ccCancel');
+  await until(studio, () => document.querySelector('#ccCancel')?.textContent === 'Stopping…' && document.querySelector('#ccCancel').disabled);
+  const c1 = bridge.last;
+  assert.deepEqual(Object.keys(env.muts().at(-1).body).sort(), ['requestId', 'revision']);
+  bridge.fail('cancelled', 'Nothing was built: the capture was cancelled. Anything already done in Hadrius Academy stays there; nothing was published.');
+  await until(studio, () => /capture was cancelled/.test(document.querySelector('#ccLog').textContent) && !document.querySelector('#ccSend').disabled);
+  assert.equal(await studio.locator('#ccCancel').count(), 0);
+  // after a cancel, a message starts a new conversation
+  await studio.fill('#ccText', 'Try again, as an employee');
+  await studio.click('#ccSend');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  assert.equal(env.muts().at(-1).body.id, undefined);
+  assert.notEqual(bridge.last.id, c1.id);
+  // interrupted: the sentence, then continuing the same conversation
+  bridge.fail('interrupted', INTERRUPTED);
+  await until(studio, (s) => document.querySelector('#ccLog .cc-err')?.textContent.includes(s), INTERRUPTED);
+  await shots(studio, 'interrupted');
+  await studio.fill('#ccText', 'Please try again');
+  await studio.click('#ccSend');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  assert.deepEqual([env.muts().at(-1).body.id, env.muts().at(-1).body.revision], [bridge.last.id, 1]);
+  bridge.fail('failed', 'Nothing was planned: the Hadrius source code (the codebase MCP) could not be reached, so a plan would not be grounded. Try again when it is back.');
+  await until(studio, () => /codebase MCP/.test(document.querySelector('#ccLog .cc-err')?.textContent || ''));
+  assert.match(await text(studio, '#ccLog .cc-err'), /Send a message to continue/);
+  // New conversation forgets it
+  await studio.click('#ccNew');
+  assert.equal(await studio.locator('#ccHero').isVisible(), true);
+  assert.equal(await env.sw.evaluate(async () => (await chrome.storage.local.get('studioChat')).studioChat), undefined);
+  assert.deepEqual(env.errors, []);
+});
+
+test('older bridge without the chat routes: a plain sentence, nothing breaks', async (t) => {
+  const bridge = fakeBridge(); bridge.old = true;
+  const env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => window.studioChat && !document.querySelector('#svCreate').hidden);
+  await studio.fill('#ccText', 'Add a team member');
+  await studio.click('#ccSend');
+  await until(studio, () => !document.querySelector('#ccNote').hidden);
+  assert.equal(await studio.locator('#ccNote').textContent(), OLD);
+  assert.equal(await studio.locator('#ccText').inputValue(), 'Add a team member', 'the message is kept');
+  assert.equal(await studio.locator('#ccSend').isDisabled(), false);
+  // the Editor's slide chat says the same kind of sentence
+  await studio.goto(studio.url().replace(/#.*$/, `#editor=${DRAFT}`));
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#svStrip .rv-thumb').length === 3 && !document.querySelector('[data-rv=describeText]').disabled);
+  await studio.fill('[data-rv=describeText]', 'Zoom in on the button');
+  await studio.press('[data-rv=describeText]', 'Enter');
+  await until(studio, () => /needs the bridge updated/.test(document.querySelector('#scLog').textContent));
+  assert.match(await text(studio, '#scLog .cc-err, #scLog .cc-warn'), /^Asking Claude about a slide needs the bridge updated\. Restart it to use the chat\.$/);
+  assert.deepEqual(env.errors, []);
+});
+
+test('Editor slide chat: flush first, applied reloads and keeps the slide, refused shows the sentence, history survives a reload', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page(`studio.html#editor=${DRAFT}`);
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#svStrip .rv-thumb').length === 3 && !document.querySelector('[data-rv=describeText]').disabled);
+  assert.equal(await studio.locator('#scLog .cc-empty').textContent(), 'No changes asked for this video yet.');
+  await studio.click('#svStrip .rv-thumb:nth-child(2)');
+  await until(studio, () => document.querySelector('[data-rv=describeText]').placeholder === 'Describe a change to slide 2');
+  assert.equal(await studio.getAttribute('#scText', 'placeholder'), 'Change slide 2: highlight, zoom, timing, caption position, transition or voice delay');
+  // a pending caption edit is saved before Claude is asked, and the request carries the saved version
+  await studio.fill('.rv-s-right [data-rv=caption]', 'Two, edited.');
+  await studio.fill('[data-rv=describeText]', 'Highlight the Add member button and zoom in');
+  await studio.press('[data-rv=describeText]', 'Enter');
+  await until(studio, () => /^Claude is thinking/.test(document.querySelector('#scLog .cc-thinking')?.textContent || ''));
+  const m = env.muts();
+  assert.deepEqual(m.map((x) => x.path), [`/motion/${DRAFT}/spec`, `/motion/${DRAFT}/slides/s02/chat`]);
+  assert.deepEqual({ ...m[1].body, requestId: 'x' }, { projectRevision: 1, projectVersion: '0000000000000002', message: 'Highlight the Add member button and zoom in', requestId: 'x' });
+  assert.equal(await studio.locator('[data-rv=describeText]').inputValue(), '');
+  assert.deepEqual(await studio.evaluate(() => [document.querySelector('[data-rv=describeText]').disabled, document.querySelector('#scSend').disabled, document.querySelector('#scText').disabled]), [true, true, true]);
+  assert.match(await studio.getAttribute('[data-rv=describeText]', 'placeholder'), /working on slide 2/);
+  // select another slide while Claude works: the request stays on slide 2
+  await studio.click('#svStrip .rv-thumb:nth-child(3)');
+  const loads = () => bridge.requests.filter((r) => r.method === 'GET' && r.path === `/motion/${DRAFT}`).length;
+  const before = loads();
+  await studio.click('#svStrip .rv-thumb:nth-child(2)');
+  bridge.finishSlide('applied');
+  await until(studio, () => /Changed: highlight, zoom/.test(document.querySelector('#scLog').textContent));
+  assert.ok(loads() > before, 'the review reloaded');
+  await until(studio, () => window.studioCurrentReview().state.version === '0000000000000003');
+  assert.deepEqual(await studio.evaluate(() => [window.studioCurrentReview().selected, document.querySelector('#svStrip .rv-thumb.on').dataset.scene, document.querySelector('[data-rv=describeText]').disabled, document.querySelector('[data-rv=undo]').disabled]), ['s02', 's02', false, false]);
+  assert.equal(await studio.locator('.rv-s-right [data-rv=zoomMode]').inputValue(), 'custom');
+  // refused, from the left column's composer
+  await studio.click('#svStrip .rv-thumb:nth-child(3)');
+  await studio.fill('#scText', 'Click the Save button for me');
+  await studio.press('#scText', 'Enter');
+  await until(studio, () => /^Claude is thinking/.test(document.querySelector('#scLog .cc-thinking')?.textContent || ''));
+  assert.equal(env.muts().at(-1).path, `/motion/${DRAFT}/slides/s03/chat`);
+  bridge.finishSlide('refused');
+  await until(studio, () => /could not find that button/.test(document.querySelector('#scLog').textContent));
+  assert.equal(await studio.evaluate(() => window.studioCurrentReview().selected), 's03');
+  assert.equal(await studio.locator('#scSend').isDisabled(), false);
+  await shots(studio, 'editor-history');
+  // history per project survives a page reload
+  await studio.reload();
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#scLog .cc-msg').length === 4);
+  const hist = await studio.$$eval('#scLog .cc-msg', (x) => x.map((m) => m.textContent));
+  assert.match(hist[0], /^Slide 2Highlight the Add member button and zoom in$/);
+  assert.match(hist[1], /^Changed: highlight, zoom/);
+  assert.match(hist[2], /^Slide 3Click the Save button for me$/);
+  assert.match(hist[3], /^This slide was not changed: Claude could not find that button/);
+  assert.deepEqual(env.errors, []);
+});
+
+test('flag off: the Studio page shows only its notice and no chat route is called', async (t) => {
+  const bridge = fakeBridge(); bridge.enabled = false;
+  const env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => !document.querySelector('#svOff').hidden);
+  await sleep(1500);
+  assert.equal(await studio.evaluate(() => document.querySelector('#svCreate').hidden && document.querySelector('#svEditor').hidden), true);
+  assert.equal(bridge.requests.filter((r) => r.path.includes('/chat')).length, 0);
+  assert.deepEqual(env.muts(), []);
+  assert.deepEqual(env.errors, []);
+});

@@ -5,7 +5,7 @@
 // The review that opens the finished draft is M3's: this file only announces a ready draft, once, through the single
 // callback window.onMotionDraftReady(id). With the flag off (or an older bridge), nothing here is shown.
 (() => {
-  const EL_VOICE = /^el:[A-Za-z0-9]{20}$/;
+  const EL_VOICE = window.MotionSettings.EL_VOICE;
   // The bridge's build phases (contract 3.2), said as sentences.
   const PHASES = {
     Starting: 'The build is starting.',
@@ -45,13 +45,14 @@
   let flag = readFlag().then(remember);
   const ready = () => flag.then((v) => (v !== null ? v : (flag = readFlag().then(remember))));
 
+  // The lists and the Spanish rule are shared with the Studio page's plan approval card (motion-settings.js).
+  const MS = window.MotionSettings;
   function hint() {
     const spanish = $('#mdLanguage').value === 'es';
-    $('#mdOutput').disabled = spanish;                         // Spanish is video only, as it is today
-    if (spanish) $('#mdOutput').value = 'video';
-    const c = voicePick.credits;
-    const left = c && Number.isFinite(c.remaining) ? `ElevenLabs has ${count(c.remaining)} characters left this month.` : 'The ElevenLabs balance is checked when the build starts.';
-    $('#mdHint').textContent = `${left}${spanish ? ' Spanish videos are video only, so no Pylon article is made.' : ''}`;
+    const out = MS.outputFor($('#mdLanguage').value, $('#mdOutput').value);
+    $('#mdOutput').disabled = out.locked;                      // Spanish is video only, as it is today
+    if (out.locked) $('#mdOutput').value = out.output;
+    $('#mdHint').textContent = MS.creditsHint(voicePick.credits, spanish);
   }
 
   // The render bar's own lists: GET /voices (only ElevenLabs voices this Mac can use) and POST /resolve-module.
@@ -61,14 +62,10 @@
     $('#mdHint').textContent = 'Studio is loading the voices and modules.';
     await Promise.all([loadVoices(), refreshModulePick().catch(() => {})]);
     if (gen !== md.fillGen) return;
-    const el = voicePick.voices.filter((v) => EL_VOICE.test(v.value) && v.available);   // nothing else may narrate a Motion video
-    const pick = el.find((v) => v.value === voicePick.value) || el.find((v) => v.value === voicePick.defaultValue) || el[0];
-    $('#mdVoice').innerHTML = el.map((v) => `<option value="${esc(v.value)}"${v === pick ? ' selected' : ''}>${esc(v.label)}</option>`).join('');
-    const current = modulePick.override || modulePick.resolved || '';
-    const mods = [...modulePick.modules];
-    if (current && !mods.includes(current)) mods.unshift(current);
-    $('#mdModule').innerHTML = (current ? '' : '<option value="" selected>Let Studio choose</option>')
-      + mods.map((m) => `<option value="${esc(m)}"${m === current ? ' selected' : ''}>${esc(m)}</option>`).join('');
+    const choice = MS.voiceChoices(voicePick.voices, { preferred: voicePick.value, fallback: voicePick.defaultValue });   // nothing else may narrate a Motion video
+    const el = choice.list;
+    $('#mdVoice').innerHTML = MS.voiceOptions(choice);
+    $('#mdModule').innerHTML = MS.moduleOptions(modulePick.modules, modulePick.override || modulePick.resolved || '');
     md.filling = false;
     if (!voicePick.loaded) fail('The voice list could not be read from the bridge, so a video cannot be built yet. Your recording is saved.');
     else if (!el.length) fail('No ElevenLabs voice can be used on this Mac, so a video cannot be built here. Add ELEVENLABS_API_KEY to .env and restart the bridge.');

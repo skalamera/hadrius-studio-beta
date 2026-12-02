@@ -13,6 +13,8 @@
   <link rel="stylesheet" href="edit.css">
   <link rel="stylesheet" href="studio-mode.css">
   <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="draft.css">
+  <link rel="stylesheet" href="studio-chat.css">
 </head>
 <!-- Studio v2 (KBS_STUDIO_V2=1): the Studio page, a normal tab (studio.js / studio.css). Create, Editor, Library, Slides and
      Updates. The Editor places the M3 slide review (review.js, layout 'studio') and the M4 Edit controls (edit.js) in three
@@ -35,16 +37,29 @@
     <div class="sv-off-card"><h1>The Studio page is switched off</h1><p id="svOffText" class="muted">Studio v2 is not on for this Mac. Use the side panel: click the Hadrius Studio icon.</p><button id="svOffRetry" class="secondary" type="button">Check again</button></div>
   </main>
 
-  <!-- Create: the Claude chat column (Record with Claude comes next) and the big player area, which holds the New video card. -->
+  <!-- Create: the Record with Claude chat (studio-chat.js, the M5 chat routes) on the left; the big player area on the right
+       holds Claude's plan and the settings to approve, the capture/build progress, or the New video card. -->
   <main id="svCreate" class="sv-view sv-create" hidden>
-    <aside class="sv-chat">
-      <div class="sv-chat-hero">
+    <aside class="sv-chat sv-cc" aria-label="Record with Claude">
+      <div class="sv-chat-head"><strong class="sv-chat-title">Record with Claude</strong><button id="ccNew" class="link-btn" type="button" hidden>New conversation</button></div>
+      <div id="ccHero" class="sv-chat-hero">
         <h2>What should the video show?</h2>
-        <p class="muted">Record with Claude arrives next: describe a workflow here, and Claude records and narrates it for you.</p>
+        <p class="muted">Describe a workflow in Hadrius. Claude asks what it needs, shows a plan checked against the source code, and records it in Hadrius Academy once you approve it.</p>
+        <div class="cc-chips" id="ccChips">
+          <button class="cc-chip" type="button">How an admin adds a team member</button>
+          <button class="cc-chip" type="button">How an employee submits a trade pre-clearance</button>
+          <button class="cc-chip" type="button">How to send an attestation campaign</button>
+        </div>
       </div>
-      <div class="sv-chat-box"><input type="text" placeholder="Record with Claude arrives next" aria-label="Describe a video (coming next)" disabled></div>
+      <div id="ccLog" class="cc-log" role="log" aria-live="polite" hidden></div>
+      <div class="sv-chat-box">
+        <p id="ccNote" class="cc-note" role="status" hidden></p>
+        <div class="cc-composer"><textarea id="ccText" rows="2" maxlength="4000" placeholder="Describe the workflow to record…" aria-label="Message to Claude"></textarea><button id="ccSend" class="primary" type="button">Send</button></div>
+        <p class="cc-foot"><span id="ccModel">Claude Opus 5.5 · high effort</span><span>Hadrius Academy only · nothing is published</span></p>
+      </div>
     </aside>
     <section class="sv-create-main">
+      <div id="ccPlan" class="cc-right" hidden></div>
       <div id="svNew" class="sv-new" hidden>
         <div class="sv-new-head"><h1>New video</h1><p class="muted">From the recording you just stopped. Pick the language, voice, output and module, then build it. The Editor opens when it is ready.</p></div>
         <div id="svNewHost" class="sv-new-host"></div>
@@ -76,9 +91,15 @@
         <button id="edRender" class="primary sv-edit-only" type="button">Render this version</button>
         <span class="sv-publish" title="Publishing to Drive and Pylon comes in a later version of Studio">Publishing comes later</span>
       </div>
-      <aside class="sv-chat sv-chat-slot" aria-label="Claude chat">
-        <p class="sv-chat-title">Claude</p>
-        <p class="muted">Claude chat comes next: ask for a change here and it is made on the slides.</p>
+      <aside class="sv-chat sv-chat-slot" aria-label="Claude chat about the slides">
+        <div class="sv-chat-head"><strong class="sv-chat-title">Claude</strong><span class="cc-tag">Slide changes</span></div>
+        <p class="muted cc-intro">Ask for a change to the selected slide: its highlight, zoom, timing, caption position, transition or voice delay. Narration and caption wording are edited in the settings panel on the right.</p>
+        <div id="scLog" class="cc-log" role="log" aria-live="polite"></div>
+        <div class="sv-chat-box">
+          <p id="scNote" class="cc-note" role="status" hidden></p>
+          <div class="cc-composer"><textarea id="scText" rows="3" maxlength="2000" placeholder="Describe a change to the selected slide" aria-label="Describe a change to the selected slide"></textarea><button id="scSend" class="primary" type="button">Send</button></div>
+          <p class="cc-foot"><span>Claude Opus 5.5 · high effort</span><span>Undo is in the top bar</span></p>
+        </div>
       </aside>
       <section class="sv-center">
         <p id="edNote" class="ed-note" role="status" hidden></p>
@@ -140,5 +161,7 @@
   <script src="studio.js"></script>
   <script src="review.js"></script>
   <script src="edit.js"></script>
+  <script src="motion-settings.js"></script>
+  <script src="studio-chat.js"></script>
 </body>
 </html>
