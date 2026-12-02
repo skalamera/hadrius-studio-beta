@@ -85,6 +85,23 @@ test('plans with unresolved routes, fake quotes, bad ids, markup or unverified s
   for (const [i, f] of bad.entries()) { const p = goodPlan(); f(p); assert.throws(() => validatePlan(p, { turns: 5 }), undefined, `case ${i}`); }
 });
 
+test('over-long display text is shortened, not a reason to discard the plan; spoken narration and captions stay strict', () => {
+  const long = 'An admin role with access to People Oversight is required. ' + 'The firm must already have at least one office and one supervisor configured in settings so the new member can be assigned. '.repeat(4);
+  const p = goodPlan();
+  p.prerequisites = [long, 'A demo company.'];
+  p.summary = 'Adds a member. ' + 'word '.repeat(200);
+  p.steps[0].instruction = 'Open People Oversight and look around the directory page for the add button ' + 'carefully '.repeat(60);
+  const v = validatePlan(p, { turns: 5 });
+  assert.match(v.prerequisites[0], /^An admin role with access to People Oversight is required\..*\.$/);   // cut at a sentence end
+  assert.ok(v.prerequisites[0].length <= 300 && v.prerequisites[1] === 'A demo company.');
+  assert.ok(v.summary.length <= 600 && v.summary.endsWith('…') && !/\s…$/.test(v.summary));
+  assert.ok(v.steps[0].instruction.length <= 400 && v.steps[0].instruction.endsWith('…'));
+  for (const f of [(q) => { q.steps[0].narration = 'x '.repeat(400); }, (q) => { q.steps[0].caption = 'y '.repeat(150); }]) {
+    const q = goodPlan(); f(q); assert.throws(() => validatePlan(q, { turns: 5 }), /too long/);
+  }
+  const q = goodPlan(); q.prerequisites = ['<b>admin</b> role']; assert.throws(() => validatePlan(q, { turns: 5 }), /markup/);
+});
+
 test('clarifying questions: one to three', () => {
   assert.deepEqual(validateQuestions(['Which role?']), ['Which role?']);
   assert.throws(() => validateQuestions([]));

@@ -74,6 +74,18 @@ const str = (v, max, what, { empty = false } = {}) => {
   if (HTMLISH.test(t)) no('invalid_plan', `${what} contains markup`);
   return t;
 };
+// Display-only text (title, summary, prerequisites, instructions, completion) is shown in the plan the owner approves,
+// so an over-long line is shortened at a sentence or word boundary instead of throwing away a whole grounded plan
+// (seen on the first real run: a 300+ character prerequisite discarded a 15-turn plan). Spoken narration, captions and
+// source labels stay strict: they are never cut.
+const clip = (v, max, what, opts) => {
+  const t = str(v, Number.MAX_SAFE_INTEGER, what, opts);
+  if (t.length <= max) return t;
+  const head = t.slice(0, max - 1);
+  const sentence = head.match(/^[\s\S]*[.!?](?=\s)/);
+  const cut = sentence && sentence[0].length >= max * 0.5 ? sentence[0] : head.replace(/\s+\S*$/, '').replace(/[\s,;:–—-]+$/, '') + '…';
+  return cut;
+};
 function evidenceOf(e, what) {
   if (!e || typeof e !== 'object' || Array.isArray(e)) no('ungrounded', `${what} has no source evidence`);
   const file = typeof e.file === 'string' ? e.file.trim() : '';
@@ -90,18 +102,18 @@ function evidenceOf(e, what) {
 export function validatePlan(raw, { turns = null } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) no('invalid_plan', 'the plan is not an object');
   const plan = {
-    title: str(raw.title, 120, 'the title'),
+    title: clip(raw.title, 120, 'the title'),
     module: typeof raw.module === 'string' ? str(raw.module, 80, 'the module', { empty: true }) : '',
     start_route: null,
-    summary: str(raw.summary, 600, 'the summary'),
+    summary: clip(raw.summary, 600, 'the summary'),
     prerequisites: [],
     steps: [],
-    completion: str(raw.completion, 400, 'the completion'),
+    completion: clip(raw.completion, 400, 'the completion'),
   };
   plan.start_route = appRoute(raw.start_route);
   if (!plan.start_route) no('invalid_route', 'the start route is not a relative Hadrius app path');
   if (!Array.isArray(raw.prerequisites) || raw.prerequisites.length > 12) no('invalid_plan', 'the prerequisites are not a short list');
-  plan.prerequisites = raw.prerequisites.map((p, i) => str(p, 300, `prerequisite ${i + 1}`));
+  plan.prerequisites = raw.prerequisites.map((p, i) => clip(p, 300, `prerequisite ${i + 1}`));
   plan.start_route_evidence = evidenceOf(raw.start_route_evidence, 'the start route');
   if (!/^apps\/hadrius-app\/(pages\/|next\.config\.js$)/.test(plan.start_route_evidence.file)) no('ungrounded', 'the start route is not proven by a route file');
   if (!Array.isArray(raw.steps) || raw.steps.length < 1 || raw.steps.length > 30) no('invalid_plan', 'the plan needs between 1 and 30 steps');
@@ -115,7 +127,7 @@ export function validatePlan(raw, { turns = null } = {}) {
     const route = appRoute(s.route ?? '', { allowEmpty: true });
     if (route === null) no('invalid_route', `${what} names a route that is not a relative Hadrius app path`);
     const step = {
-      id: s.id, instruction: str(s.instruction, 400, `${what}'s instruction`), label: typeof s.label === 'string' ? str(s.label, 200, `${what}'s label`, { empty: true }) : '',
+      id: s.id, instruction: clip(s.instruction, 400, `${what}'s instruction`), label: typeof s.label === 'string' ? str(s.label, 200, `${what}'s label`, { empty: true }) : '',
       action, route, narration: typeof s.narration === 'string' ? str(s.narration, 600, `${what}'s narration`, { empty: true }) : '',
       caption: typeof s.caption === 'string' ? str(s.caption, 200, `${what}'s caption`, { empty: true }) : '',
       evidence: evidenceOf(s.evidence, what),
