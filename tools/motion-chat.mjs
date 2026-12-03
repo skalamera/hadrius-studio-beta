@@ -22,12 +22,15 @@
 //    with narrate:false and the approved per-step narration; ElevenLabs in the picked voice only.
 //  - Files: this module writes only out/_motion/_chats/** and a ready draft's private chat.json. It never writes a
 //    project's spec/script/review/costs or assets; slide changes go through review.mutate with the snapshot's tokens.
-//  - Drawn screens (Task 10): only a safe, attempted blocked screen the RECORDER reported (typed report with the captured
-//    steps, policy captureFallback) is drawn; auth/model/tenant/credit holds never are. The drawing needs at least one
-//    same-run capture of a DIFFERENT screen as its visual reference (deps.draw = tools/motion-chat-drawn.mjs drawScreen).
-//    Only that one screen is drawn, as it looks before its action: nothing claims the action succeeded, and the approved
-//    steps after it are not recorded or invented (the video stops there, with a notice). M2 builds the real captures
-//    plus the drawn PNG through its trusted seam (startDraft preparedDrawn). Without deps.draw: DRAW_UNAVAILABLE.
+//  - Drawn screens (Task 10, continued 2026-12-02): only a safe, attempted blocked screen the RECORDER reported (typed
+//    report with the captured steps, policy captureFallback) is drawn; auth/model/tenant/credit holds never are. The
+//    capture then CONTINUES with the next approved step in a new take into the same recording, unless the unreachable
+//    step changes data (then every remaining step is drawn: nothing is captured as if that action had happened). At
+//    most DRAW_LIMIT drawn screens per video, else the chat asks first ("draw them anyway" lifts it for that chat).
+//    Each drawing needs same-run captures of OTHER screens as its references (deps.draw = motion-chat-drawn.mjs
+//    drawScreen); every drawn slide is labelled "Drawn, not captured" and keeps its approved line. M2 builds the real
+//    captures plus the drawn PNGs through its trusted seam (startDraft preparedDrawn). Without deps.draw:
+//    DRAW_UNAVAILABLE. See produce() for the whole rule.
 //  - Restart: an active job is never resumed. It is marked interrupted (or reconciled from a server receipt).
 //  - Save is not Publish: nothing here saves, renders, publishes or uploads.
 import fs from 'node:fs';
@@ -38,12 +41,17 @@ import { planPrompt, planRepairPrompt, routeRepairPrompt, stepRepairPrompt, slid
 import {
   MOTION_MODEL, MOTION_EFFORT, ACADEMY, DRAW_UNAVAILABLE, PolicyError, modelEvidence, modelRefusal, checkMessage, validatePlan, validateQuestions,
   planVersionOf, approvalVersionOf, validateSettings, stepRepairProblem, rejectedPlanOf, attachNarration, applyOneSlide, applyAllSlides, slideAnswer, captureFallback, holdSentence, drawingPhase,
+  drawingEvent, DRAW_LIMIT, DRAW_LIMIT_LIFTED, drawLimitMessage, drawLimitHard, isDrawAnyway, changesState, appRoute,
 } from './motion-chat-policy.mjs';
 import { pngSize } from './motion-drawn.mjs';
 import { createChatStore, newChatId, fingerprint, pushEvent, writeAtomic, StoreError, CHAT_ID, UUID, ACTIVE, TERMINAL, MAX_MESSAGES } from './motion-chat-state.mjs';
 
 const BODY_LIMIT = 64 * 1024;
 const DRAFT_ID = /^d[0-9a-f]{12}$/;
+const RECORDING_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+// Every take of one video together (the first take plus the takes that continue past unreachable screens).
+export const CAPTURE_BUDGET_MS = 60 * 60 * 1000;
+export const CAPTURE_TOO_LONG = 'Nothing was built: capturing in Hadrius Academy took longer than 60 minutes across its takes, so it was stopped. Nothing was drawn or published.';
 const SCENE_ID = /^s\d+$/;
 export const INTERRUPTED = 'Studio stopped before this video was ready. Nothing was published. Review the plan before trying again.';
 export const SLIDE_INTERRUPTED = 'Studio stopped before this change was applied. The slide was not changed.';
@@ -88,6 +96,31 @@ export function blockedStepOf(plan, report) {
   return null;
 }
 
+// The real captures of a take, as the finished script carries them (a slide PNG of its own, never a drawn step).
+export function realSteps(steps) {
+  return (Array.isArray(steps) ? steps : []).filter((st) => st && st.capture !== false && st.drawn !== true && typeof st.media?.pre === 'string' && /^[A-Za-z0-9_-]+\.png$/.test(st.media.pre)).map((st) => structuredClone(st));
+}
+
+// Where a take that resumes the approved plan at step i starts: that step's own route, else the route the stopped take
+// last reached (company/tenant parameters removed; the recorder adds Academy's itself), else the nearest earlier
+// step's route, else the plan's start route. Always a relative app path (appRoute).
+const TENANT_KEY = /^(company|company_id|companyid|tenant|org|org_id)$/i;
+export function resumeRoute(plan, i, lastSafeRoute) {
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  const own = steps[i]?.route ? appRoute(steps[i].route) : null;
+  if (own) return own;
+  if (typeof lastSafeRoute === 'string' && lastSafeRoute.startsWith('/')) {
+    try {
+      const u = new URL(lastSafeRoute, ACADEMY.stagingBase);
+      for (const k of [...u.searchParams.keys()]) if (TENANT_KEY.test(k)) u.searchParams.delete(k);
+      const r = u.origin === ACADEMY.stagingBase ? appRoute(u.pathname + u.search) : null;
+      if (r) return r;
+    } catch { /* not a usable route; fall through */ }
+  }
+  for (let j = Math.min(i, steps.length) - 1; j >= 0; j--) { const r = steps[j]?.route ? appRoute(steps[j].route) : null; if (r) return r; }
+  return plan.start_route;
+}
+
 export function createMotionChat(deps) {
   const { REPO_ROOT, studio, review } = deps;
   if (!REPO_ROOT || !studio || !review) throw new Error('createMotionChat needs REPO_ROOT, the bridge motion studio and the review');
@@ -105,6 +138,7 @@ export function createMotionChat(deps) {
   const projectHeld = deps.projectHeld || (() => null);     // M4's held(id): whole-video voicing or recovery
   const imageSize = deps.imageSize || (() => null);
   const draw = deps.draw || null;                           // (input) -> drawn result (tools/motion-chat-drawn.mjs drawScreen)
+  const clock = deps.clock || (() => Date.now());           // wall clock for CAPTURE_BUDGET_MS (tests inject it)
   const store = deps.store || createChatStore({ root: REPO_ROOT, now });
   const jobs = new Map();                                    // chatId -> { opId, abort }
   const abs = (p) => (path.isAbsolute(p) ? p : path.resolve(REPO_ROOT, p));
@@ -328,10 +362,33 @@ export function createMotionChat(deps) {
   // steps; stepRepairProblem proves nothing else changed (other steps, title, module, start route and its evidence...).
   const repairSteps = (raw, steps, signal) => repairTurn(stepRepairPrompt(raw, steps), 'plan-step-repair', true, signal, (p) => stepRepairProblem(raw, p, steps.map((st) => st.id)) === null);
 
-  // ---------- approved: capture in Academy, then build with M2 ----------
+  // ---------- approved: capture in Academy (continuing past screens it cannot reach), draw those, build with M2 ----------
+  // Owner decision 2026-12-02: "the whole purpose is to draw the screen that can't be reached so the recording can
+  // continue". So a blocked screen no longer ends the video:
+  //  1. CONTINUE. A take runs the approved plan. When the recorder proves a screen unreachable (a typed, attempted, safe
+  //     blocked report), that approved step is set aside to be drawn and the plan resumes at the step after it, in a new
+  //     take that writes into the SAME recording (runAiRecord continueRecording) and starts on that step's own route
+  //     (else the last route the stopped take reached; resumeRoute). Each take is the recorder's own bounded attempt
+  //     (lockPlan: no re-planned retry); every take starts strictly later in the plan, so there are at most as many
+  //     takes as steps, and all takes of one video together get CAPTURE_BUDGET_MS of wall clock.
+  //  2. STATE-CHANGING RULE (policy changesState). If the unreachable step changes data (submit, send, save, create,
+  //     delete, typing a value ...), it did not happen in Academy, so no later step is captured for real: a capture
+  //     would show the app without that result (or act on data that was never created) and pretend otherwise. Every
+  //     remaining step is drawn instead. After an unreachable view/navigation-only step, real capture resumes.
+  //  3. LIMIT. Nothing is drawn until the capture is over, so the count is known before anything is spent. More than
+  //     DRAW_LIMIT (6) drawn screens stops before the first drawing and asks in the chat; the person's explicit "draw
+  //     them anyway" lifts it to DRAW_LIMIT_LIFTED (15) for this chat only and resumes from the kept run (no re-capture
+  //     of what was already captured). A video with no real capture is never drawn (M2 also refuses an all-drawn video).
+  //  4. DRAW. Each screen, one at a time ("Drawing screen 2 of 3 from the app's code…"), from its approved plan step,
+  //     the app source and same-run REAL captures of other steps as visual references (never a capture tied to the step
+  //     itself), with this video's earlier drawings as context so consecutive drawn screens agree. Cancel stops it and
+  //     keeps nothing (no draft).
+  //  5. NARRATION. Every approved step keeps its approved line, on its real capture or on its drawn slide
+  //     (attachNarration over the whole plan); the notices and the chat log say which steps were captured and which drawn.
   async function produce(id, opId, signal) {
     const c0 = store.get(id);
     const plan = c0.plan, settings = c0.approval.settings;
+    const limit = c0.drawLimitLifted === true ? DRAW_LIMIT_LIFTED : DRAW_LIMIT;
     const capture = { purpose: 'capture', requested: MOTION_MODEL, effort: MOTION_EFFORT, actual: null, models: [], calls: 0, at: now(), ok: true };
     const evFn = (x) => { x.modelEvidence = [...x.modelEvidence.filter((e) => !(e.purpose === 'capture' && e.operationId === opId)), { ...capture, operationId: opId }].slice(-50); };
     const failCapture = (sentence, code) => Object.assign((x) => { evFn(x); failWith(sentence, code)(x); }, { onCancel: evFn });
@@ -339,7 +396,10 @@ export function createMotionChat(deps) {
     const ctl = new AbortController();
     const relay = () => ctl.abort();
     signal.addEventListener('abort', relay, { once: true });
-    // The M2 build of a narrated script (real captures, plus Studio's drawn screen when there is one).
+    const numberOf = (sid) => plan.steps.findIndex((s) => s.id === sid) + 1;
+    const setStatus = (x, ids, status) => { const set = new Set(ids); x.progress.steps = (x.progress.steps || []).map((s) => (set.has(s.id) ? { ...s, status } : s)); };
+    const list = (ns) => (ns.length === 1 ? `step ${ns[0]}` : `steps ${ns.slice(0, -1).join(', ')} and ${ns[ns.length - 1]}`);
+    // The M2 build of a narrated script (real captures, plus Studio's drawn screens when there are any).
     const buildIt = async (narrated, script, drawnRecords, extraNotices) => {
       const buildOp = uuid();
       const moved = step(id, opId, (x) => {
@@ -380,127 +440,218 @@ export function createMotionChat(deps) {
       const spentNote = done.spent ? ` ${done.spent} ElevenLabs characters were used.` : '';
       return finish(id, opId, Object.assign((x) => { x.projectId = null; failWith(`${String(done.error || 'No draft was made.')}${done.unresolvedCharges ? ' A narration charge is unresolved.' : ''}${spentNote && !String(done.error || '').includes('characters') ? spentNote : ''}`, 'build_failed')(x); }, { onCancel: (x) => { x.projectId = null; } }));
     };
-    // Task 10: draw the ONE screen the recorder could not reach, then build the captured steps before it plus the drawing.
-    const drawThenBuild = async (p, report, mark) => {
-      const n = plan.steps.findIndex((s) => s.id === p.id) + 1;
-      const partial = report.partial;
-      const recId = typeof partial?.recordingId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(partial.recordingId) ? partial.recordingId : null;
-      const recDir = recId ? path.join(REPO_ROOT, 'out', '_recordings', recId) : null;
-      const shots = (Array.isArray(partial?.steps) ? partial.steps : []).filter((st) => st && st.capture !== false && typeof st.media?.pre === 'string' && /^[A-Za-z0-9_-]+\.png$/.test(st.media.pre) && st.planStepId !== p.id);
-      const own = (st) => { try { const f = path.join(recDir, st.media.pre), real = fs.realpathSync(f); return !fs.lstatSync(f).isSymbolicLink() && path.dirname(real) === fs.realpathSync(recDir) && fs.statSync(real).isFile() ? real : null; } catch { return null; } };
-      // Same-run references: the last captures before the blocked screen (most recent first), never the screen itself.
-      const neighbors = recDir ? shots.slice().reverse().map((st) => ({ st, file: own(st) })).filter((x) => x.file).slice(0, 2)
-        .map(({ st, file }) => ({ file, captureId: st.captureId || null, shows: `the app at ${String(st.route || '').slice(0, 120) || 'an earlier screen'}, captured in this run just before (${st.action || 'view'} step)` })) : [];
-      if (!neighbors.length || !shots.length) {
-        return finish(id, opId, Object.assign((x) => { mark(x); failCapture('Nothing was built: the capture could not reach this screen, and no other screen was captured in this run to ground a drawing. Nothing was drawn or published.', 'no_reference')(x); }, { onCancel: evFn }));
-      }
-      let viewport = null;
-      try { viewport = pngSize(fs.readFileSync(neighbors[0].file)); } catch { viewport = null; }
-      if (!viewport) return finish(id, opId, Object.assign((x) => { mark(x); failCapture('Nothing was built: the reference screenshot could not be measured. Nothing was drawn.', 'no_reference')(x); }, { onCancel: evFn }));
-      const moved = step(id, opId, (x) => {
-        evFn(x); mark(x);
-        x.state = 'drawing';
-        phase(x, drawingPhase(n));
-        pushEvent(x, now(), { kind: 'drawing', stepId: p.id, message: drawingPhase(n), status: 'drawing' });
-      });
-      if (!moved) return finish(id, opId, failCapture('Nothing was built: it was cancelled.', 'cancelled'));
-      const typed = shots.filter((st) => st.action === 'type' && typeof st.value === 'string' && st.value.trim()).map((st) => `"${st.value.slice(0, 120)}" typed into ${String(st.target?.label || st.target?.name || 'a field').slice(0, 80)}`);
-      let drawn;
-      try {
-        drawn = await draw({
-          blocked: {
-            route: p.route || report.lastSafeRoute || plan.start_route, module: plan.module || '', reason: String(report.reason).slice(0, 300),
-            screen: `The screen where the walkthrough does plan step ${p.id} ("${p.instruction}"), as it looks just BEFORE that action: nothing from that action has happened yet. The last screen reached was ${String(report.lastSafeRoute || '').slice(0, 200) || 'the start route'}.`,
-            target: p.label ? `the control labelled "${p.label}" (mark it data-target)` : 'the element this step acts on (mark it data-target)',
-            known: [`Tenant: Hadrius Academy demo company (company ${ACADEMY.companyId}).`, ...(typed.length ? [`Values the walkthrough already entered: ${typed.join('; ')}.`] : [])].join(' '),
-            step: { id: p.id, instruction: p.instruction, label: p.label, action: p.action },
-          },
-          source: { repo: 'hadrius_frontend', route: p.route || plan.start_route, evidence: [p.evidence].filter(Boolean).map((e) => ({ file: e.file, startLine: e.startLine, endLine: e.endLine })) },
-          neighbors, viewport, signal,
-        });
-      } catch (e) {
-        const ev = Array.isArray(e?.evidence) ? e.evidence : [];
-        const addEv = (x) => { evFn(x); x.modelEvidence = [...x.modelEvidence, ...ev].slice(-50); };
-        if (signal.aborted || e?.code === 'cancelled') return finish(id, opId, Object.assign((x) => { addEv(x); failWith('Nothing was built: it was cancelled while the screen was being drawn.', 'cancelled')(x); }, { onCancel: addEv }));
-        const msg = typeof e?.message === 'string' && /^No screen was drawn/.test(e.message) ? `${e.message} Nothing was built or published.` : holdSentence('No screen was drawn', e);
-        return finish(id, opId, Object.assign((x) => { addEv(x); failWith(msg, e?.code === 'model_refused' ? 'model_refused' : 'draw_failed')(x); }, { onCancel: addEv }));
-      }
-      const key = `step_drawn_${drawn.sha256.slice(0, 16)}.png`;
-      const kept = shots;                                                        // the real captures before the blocked screen
-      const drawnStep = { index: kept.length, action: 'view', capture: false, drawn: true, drawnReason: drawn.reason, captureId: `drawn_${drawn.sha256.slice(0, 16)}`, planStepId: p.id,
-        route: p.route || report.lastSafeRoute || '', url: '', title: '', ts: Date.now() };
-      const script = { name: plan.title, title: plan.title, description: plan.summary || '', environment: { startUrl: partial.startUrl || '' }, recording: { id: recId, recordedAt: now() },
-        steps: [...kept.map((st, i) => ({ ...st, index: i })), drawnStep], createdAt: now(), updatedAt: now() };
-      const upTo = plan.steps.slice(0, n);                                       // approved steps after the drawn screen are not recorded
-      const skipped = plan.steps.slice(n);
-      let narrated;
-      try { narrated = attachNarration(script, { ...plan, steps: upTo }); }
-      catch (e) { if (e instanceof PolicyError) return finish(id, opId, failCapture(e.message, e.code)); throw e; }
-      const record = { png: drawn.png, sha256: drawn.sha256, target: drawn.target, viewport: drawn.viewport, html: drawn.html, reason: drawn.reason, references: drawn.references, label: drawn.label, planStepId: p.id };
-      const notices = [`Slide for step ${n} is drawn, not captured: ${drawn.reason}`,
-        ...(skipped.length ? [`The capture stopped at that screen, so the ${skipped.length} approved step${skipped.length > 1 ? 's' : ''} after it ${skipped.length > 1 ? 'were' : 'was'} not recorded and ${skipped.length > 1 ? 'are' : 'is'} not in this video. Nothing after it was performed in Academy or invented.`] : [])];
-      step(id, opId, (x) => {
-        x.modelEvidence = [...x.modelEvidence, ...(drawn.evidence || [])].slice(-50);
-        x.progress.steps = (x.progress.steps || []).map((s) => (s.id === p.id ? { ...s, status: 'drawn' } : skipped.some((k) => k.id === s.id) ? { ...s, status: 'not_recorded' } : s));
-        pushEvent(x, now(), { kind: 'drawn', stepId: p.id, message: `Screen ${n} was drawn from the app's code (labelled "Drawn, not captured").`, status: 'drawn' });
-      });
-      return buildIt(narrated, script, new Map([[key, record]]), notices);
-    };
+
+    // The run: takes of real captures and the steps to draw, in plan order. A "draw them anyway" resumes the run the
+    // chat kept when it asked (its captures are on disk); otherwise a fresh one.
+    const run = c0.drawPending?.run ? structuredClone(c0.drawPending.run)
+      : { recordingId: null, startUrl: '', segments: [], next: 0, lastSafeRoute: '', stateChangedBy: null, takes: 0 };
+    run.startedAt = clock();
+    if (c0.drawPending) step(id, opId, (x) => { x.drawPending = null; });
+    const drawsOf = () => run.segments.filter((g) => g.kind === 'draw');
+    let lastScript = null;                                                      // one take that finished on its own
     try {
-      step(id, opId, (x) => phase(x, 'Waiting for a recording browser'));
-      try { slot = await recorderSlot({ signal }); } catch (e) { return finish(id, opId, failCapture(holdSentence('Nothing was captured', signal.aborted ? new Error('cancelled') : e), 'hold')); }
-      if (signal.aborted) return finish(id, opId, failCapture('Nothing was captured: it was cancelled.', 'cancelled'));
-      step(id, opId, (x) => phase(x, 'Capturing in Hadrius Academy'));
-      const guidance = {
-        exists: true, planStepIds: true, summary: plan.summary, prerequisites: plan.prerequisites, completion: plan.completion, notes: '',
-        steps: plan.steps.map(({ id: sid, instruction, label, action, route }) => ({ id: sid, instruction, label, action, route })),
-      };
-      const onMeta = (m) => {
-        capture.calls += 1;
-        const a = typeof m?.model === 'string' ? m.model : null;
-        if (!capture.models.includes(a)) capture.models.push(a);
-        capture.actual = a;
-        if (a !== MOTION_MODEL) { capture.ok = false; wrongModel = a ?? 'unknown'; ctl.abort(); }
-      };
-      const onCapture = (e) => step(id, opId, (x) => {
-        const sid = typeof e?.planStepId === 'string' ? e.planStepId : null;
-        x.progress.steps = (x.progress.steps || []).map((s) => (s.id === sid ? { ...s, status: 'captured' } : s));
-        pushEvent(x, now(), { kind: 'capture', stepId: sid, message: sid ? `Captured a screen for ${sid}.` : 'Captured a screen.', status: 'captured' });
-      });
-      let result;
-      try {
-        result = await record({ title: plan.title, description: plan.summary, start_route: plan.start_route }, {
-          signal: ctl.signal, profileDir: slot?.profileDir, stagingBase: ACADEMY.stagingBase, companyId: ACADEMY.companyId, plan: guidance, endFrame: true, lockPlan: true,
-          modelOptions: { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, onMeta }, onCapture, onBlocked: (r) => { blocked = r; }, onLog: () => {},
-        });
-      } catch (e) {
-        if (wrongModel) return finish(id, opId, failCapture(`${modelRefusal('The capture was stopped', wrongModel)} Nothing was built.`, 'model_refused'));
+      // ---- 1. capture: takes until the plan is done, a hold, or more screens to draw than allowed ----
+      while (run.next !== null && drawsOf().length <= limit) {
         if (signal.aborted) return finish(id, opId, failCapture('Nothing was built: the capture was cancelled. Anything already done in Hadrius Academy stays there; nothing was published.', 'cancelled'));
-        if (blocked?.kind === 'blocked_screen' && !blocked.safetyHold) {
-          const p = blockedStepOf(plan, blocked);
-          let drawable = false;
-          try { captureFallback({ ...blocked, planStepId: p?.id, evidence: p ? [p.evidence] : [] }); drawable = !!p; } catch { drawable = false; }
-          const mark = (x) => {
-            if (p) x.progress.steps = (x.progress.steps || []).map((s) => (s.id === p.id ? { ...s, status: 'blocked' } : s));
-            pushEvent(x, now(), { kind: 'blocked', stepId: p?.id || null, message: `The capture could not reach this screen (${String(blocked.reason).slice(0, 200)}).`, status: 'blocked' });
-          };
-          if (drawable && draw) {
-            try { slot?.release?.(); } catch { /* the slot goes back either way */ }
-            slot = null;                                                         // drawing needs no recording browser
-            return await drawThenBuild(p, blocked, mark);
-          }
-          if (drawable) return finish(id, opId, Object.assign((x) => { mark(x); failCapture(DRAW_UNAVAILABLE, 'draw_unavailable')(x); }, { onCancel: evFn }));
-          return finish(id, opId, Object.assign((x) => { mark(x); failCapture(`Nothing was built: the capture stopped before the workflow finished (${String(blocked.reason).slice(0, 200)}). Nothing was drawn and nothing was published.`, 'capture_failed')(x); }, { onCancel: evFn }));
+        if (run.takes >= plan.steps.length || clock() - run.startedAt > CAPTURE_BUDGET_MS) return finish(id, opId, failCapture(CAPTURE_TOO_LONG, 'capture_budget'));
+        if (!slot) {
+          step(id, opId, (x) => phase(x, 'Waiting for a recording browser'));
+          try { slot = await recorderSlot({ signal }); } catch (e) { return finish(id, opId, failCapture(holdSentence('Nothing was captured', signal.aborted ? new Error('cancelled') : e), 'hold')); }
+          if (signal.aborted) return finish(id, opId, failCapture('Nothing was captured: it was cancelled.', 'cancelled'));
         }
-        return finish(id, opId, failCapture(holdSentence('Nothing was built: the capture did not finish', e), blocked?.kind || 'capture_failed'));
+        const resuming = run.recordingId !== null;
+        const remaining = plan.steps.slice(run.next);
+        step(id, opId, (x) => { x.state = 'capturing'; phase(x, resuming ? `Capturing in Hadrius Academy from step ${run.next + 1}` : 'Capturing in Hadrius Academy'); });
+        const guidance = {
+          exists: true, planStepIds: true, summary: plan.summary, prerequisites: plan.prerequisites, completion: plan.completion,
+          notes: resuming ? `This take continues an approved walkthrough after a screen that could not be reached. Steps ${plan.steps.slice(0, run.next).map((s) => s.id).join(', ')} came before it and were already captured or will be drawn: do not repeat them. Start on this page and do only the steps listed here, in order; "done" means the last of them has succeeded.` : '',
+          steps: remaining.map(({ id: sid, instruction, label, action, route }) => ({ id: sid, instruction, label, action, route })),
+        };
+        const onMeta = (m) => {
+          capture.calls += 1;
+          const a = typeof m?.model === 'string' ? m.model : null;
+          if (!capture.models.includes(a)) capture.models.push(a);
+          capture.actual = a;
+          if (a !== MOTION_MODEL) { capture.ok = false; wrongModel = a ?? 'unknown'; ctl.abort(); }
+        };
+        const onCapture = (e) => step(id, opId, (x) => {
+          const sid = typeof e?.planStepId === 'string' ? e.planStepId : null;
+          x.progress.steps = (x.progress.steps || []).map((s) => (s.id === sid ? { ...s, status: 'captured' } : s));
+          pushEvent(x, now(), { kind: 'capture', stepId: sid, message: sid ? `Captured a screen for ${sid}.` : 'Captured a screen.', status: 'captured' });
+        });
+        blocked = null; run.takes += 1;
+        let result;
+        try {
+          result = await record({ title: plan.title, description: plan.summary, start_route: resuming ? resumeRoute(plan, run.next, run.lastSafeRoute) : plan.start_route }, {
+            signal: ctl.signal, profileDir: slot?.profileDir, stagingBase: ACADEMY.stagingBase, companyId: ACADEMY.companyId, plan: guidance, endFrame: true, lockPlan: true,
+            modelOptions: { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, onMeta }, onCapture, onBlocked: (r) => { blocked = r; }, onLog: () => {},
+            ...(resuming ? { continueRecording: run.recordingId } : {}),
+          });
+        } catch (e) {
+          if (wrongModel) return finish(id, opId, failCapture(`${modelRefusal('The capture was stopped', wrongModel)} Nothing was built.`, 'model_refused'));
+          if (signal.aborted) return finish(id, opId, failCapture('Nothing was built: the capture was cancelled. Anything already done in Hadrius Academy stays there; nothing was published.', 'cancelled'));
+          if (blocked?.kind === 'blocked_screen' && !blocked.safetyHold) {
+            // The screen this take could not reach: an approved step of what this take was asked to do.
+            const p = blockedStepOf({ steps: remaining }, { ...blocked, planStepId: remaining.some((s) => s.id === blocked.planStepId) ? blocked.planStepId : null });
+            let drawable = false;
+            try { captureFallback({ ...blocked, planStepId: p?.id, evidence: p ? [p.evidence] : [] }); drawable = !!p; } catch { drawable = false; }
+            const why = String(blocked.reason).slice(0, 200);
+            const mark = (x) => {
+              if (p) setStatus(x, [p.id], 'blocked');
+              pushEvent(x, now(), { kind: 'blocked', stepId: p?.id || null, message: `The capture could not reach this screen (${why}).`, status: 'blocked' });
+            };
+            if (!drawable) return finish(id, opId, Object.assign((x) => { mark(x); failCapture(`Nothing was built: the capture stopped before the workflow finished (${why}). Nothing was drawn and nothing was published.`, 'capture_failed')(x); }, { onCancel: evFn }));
+            if (!draw) return finish(id, opId, Object.assign((x) => { mark(x); failCapture(DRAW_UNAVAILABLE, 'draw_unavailable')(x); }, { onCancel: evFn }));
+            const partial = blocked.partial;
+            const recId = typeof partial?.recordingId === 'string' && RECORDING_ID.test(partial.recordingId) ? partial.recordingId : null;
+            if (resuming && recId !== run.recordingId) return finish(id, opId, Object.assign((x) => { mark(x); failCapture('Nothing was built: the continued capture did not write into the same recording. Nothing was drawn or published.', 'capture_failed')(x); }, { onCancel: evFn }));
+            if (!resuming) { run.recordingId = recId; run.startUrl = typeof partial?.startUrl === 'string' ? partial.startUrl : ''; }
+            run.lastSafeRoute = String(blocked.lastSafeRoute || '').slice(0, 300);
+            run.segments.push({ kind: 'take', steps: realSteps(partial?.steps) }, { kind: 'draw', stepId: p.id, reason: String(blocked.reason).slice(0, 300), lastSafeRoute: run.lastSafeRoute });
+            const at = plan.steps.findIndex((s) => s.id === p.id), later = plan.steps.slice(at + 1);
+            const stateChanging = changesState(p) && later.length > 0;
+            if (stateChanging) {
+              // The state-changing rule: the action did not happen, so nothing after it is captured as if it had.
+              run.stateChangedBy = p.id;
+              for (const s of later) run.segments.push({ kind: 'draw', stepId: s.id, after: p.id, lastSafeRoute: run.lastSafeRoute,
+                reason: `it comes after step ${at + 1} ("${String(p.instruction).slice(0, 120)}"), which changes data and could not be performed in Academy, so it was not captured as if that had happened` });
+              run.next = null;
+            } else run.next = later.length ? at + 1 : null;
+            step(id, opId, (x) => {
+              mark(x);
+              if (stateChanging) {
+                setStatus(x, later.map((s) => s.id), 'blocked');
+                pushEvent(x, now(), { kind: 'blocked', stepId: p.id, status: 'blocked',
+                  message: `Step ${at + 1} changes data and was not performed in Academy, so ${list(later.map((s) => numberOf(s.id)))} after it will be drawn too, not captured as if it had happened.` });
+              } else if (run.next !== null) pushEvent(x, now(), { kind: 'phase', message: `Step ${at + 1} will be drawn. Continuing the capture in Academy from step ${run.next + 1}.` });
+            });
+            continue;
+          }
+          return finish(id, opId, failCapture(holdSentence('Nothing was built: the capture did not finish', e), blocked?.kind || 'capture_failed'));
+        }
+        if (wrongModel) return finish(id, opId, failCapture(`${modelRefusal('The capture was stopped', wrongModel)} Nothing was built.`, 'model_refused'));
+        const script = result?.script;
+        if (!script || !Array.isArray(script.steps) || typeof script.recording?.id !== 'string') return finish(id, opId, failCapture('Nothing was built: the capture returned no recording.', 'capture_failed'));
+        if (resuming && script.recording.id !== run.recordingId) return finish(id, opId, failCapture('Nothing was built: the continued capture did not write into the same recording. Nothing was drawn or published.', 'capture_failed'));
+        if (!resuming) { lastScript = script; run.recordingId = script.recording.id; run.startUrl = script.environment?.startUrl || ''; }
+        run.segments.push({ kind: 'take', steps: realSteps(script.steps) });
+        run.next = null;
       }
-      if (wrongModel) return finish(id, opId, failCapture(`${modelRefusal('The capture was stopped', wrongModel)} Nothing was built.`, 'model_refused'));
-      const script = result?.script;
-      if (!script || !Array.isArray(script.steps) || typeof script.recording?.id !== 'string') return finish(id, opId, failCapture('Nothing was built: the capture returned no recording.', 'capture_failed'));
+
+      const draws = drawsOf();
+      // Nothing to draw: one take captured the whole plan, built exactly as before.
+      if (!draws.length) {
+        let narrated;
+        try { narrated = attachNarration(lastScript, plan); }
+        catch (e) { if (e instanceof PolicyError) return finish(id, opId, failCapture(e.message, e.code)); throw e; }
+        return await buildIt(narrated, lastScript, null, []);
+      }
+      try { slot?.release?.(); } catch { /* the slot goes back either way */ }
+      slot = null;                                                              // drawing needs no recording browser
+      if (draws.length > limit) {
+        if (limit >= DRAW_LIMIT_LIFTED) return finish(id, opId, failCapture(drawLimitHard(draws.length), 'draw_limit'));
+        // Stop before any drawing and ask; the run (captures on disk, steps to draw) is kept for "draw them anyway".
+        const text = drawLimitMessage(draws.length);
+        return finish(id, opId, Object.assign((x) => {
+          evFn(x);
+          x.state = 'clarifying'; x.error = null;
+          x.drawPending = { run, screens: draws.length, at: now() };
+          x.messages.push({ role: 'assistant', kind: 'draw_limit', text, screens: draws.length, at: now() });
+          phase(x, 'Waiting for you');
+          pushEvent(x, now(), { kind: 'state', message: text, status: 'clarifying' });
+        }, { onCancel: evFn }));
+      }
+
+      // ---- 2. draw each unreachable screen, in plan order ----
+      const recDir = run.recordingId ? path.join(REPO_ROOT, 'out', '_recordings', run.recordingId) : null;
+      const own = (st) => { try { const f = path.join(recDir, st.media.pre), real = fs.realpathSync(f); return !fs.lstatSync(f).isSymbolicLink() && path.dirname(real) === fs.realpathSync(recDir) && fs.statSync(real).isFile() ? real : null; } catch { return null; } };
+      const seq = run.segments.flatMap((g) => (g.kind === 'take' ? g.steps.map((st) => ({ st })) : [{ d: g }]));
+      if (!recDir || !seq.some((e) => e.st)) {
+        return finish(id, opId, failCapture('Nothing was built: the capture could not reach this screen, and no other screen was captured in this run to ground a drawing. Nothing was drawn or published.', 'no_reference'));
+      }
+      const records = new Map(), drawnList = [];
+      for (let k = 0, i = 0; k < seq.length; k++) {
+        const d = seq[k].d;
+        if (!d) continue;
+        i += 1;
+        const p = plan.steps.find((s) => s.id === d.stepId), n = numberOf(p.id);
+        // Same-run references: the nearest REAL captures of other steps (before first), never one tied to this step.
+        const neighbors = seq.map((e, j) => ({ e, j })).filter(({ e }) => e.st && e.st.planStepId !== p.id)
+          .map(({ e, j }) => ({ st: e.st, j, dist: j < k ? k - j : j - k + 0.5 })).sort((a, b) => a.dist - b.dist)
+          .map((x) => ({ ...x, file: own(x.st) })).filter((x) => x.file).slice(0, 2)
+          .map(({ st, j, file }) => ({ file, captureId: st.captureId || null, shows: `the app at ${String(st.route || '').slice(0, 120) || 'an earlier screen'}, captured in this run ${j < k ? 'before' : 'after'} this screen (${st.action || 'view'} step)` }));
+        if (!neighbors.length) return finish(id, opId, failCapture('Nothing was built: the capture could not reach this screen, and no other screen was captured in this run to ground a drawing. Nothing was drawn or published.', 'no_reference'));
+        let viewport = null;
+        try { viewport = pngSize(fs.readFileSync(neighbors[0].file)); } catch { viewport = null; }
+        if (!viewport) return finish(id, opId, failCapture('Nothing was built: the reference screenshot could not be measured. Nothing was drawn.', 'no_reference'));
+        const moved = step(id, opId, (x) => {
+          evFn(x);
+          x.state = 'drawing';
+          setStatus(x, [p.id], 'drawing');
+          phase(x, drawingPhase(i, draws.length));
+          pushEvent(x, now(), { kind: 'drawing', stepId: p.id, message: drawingEvent(n, i, draws.length), status: 'drawing' });
+        });
+        if (!moved) return finish(id, opId, failCapture('Nothing was built: it was cancelled.', 'cancelled'));
+        const typed = seq.slice(0, k).filter((e) => e.st?.action === 'type' && typeof e.st.value === 'string' && e.st.value.trim())
+          .map((e) => `"${e.st.value.slice(0, 120)}" typed into ${String(e.st.target?.label || e.st.target?.name || 'a field').slice(0, 80)}`);
+        const cause = d.after ? plan.steps.find((s) => s.id === d.after) : null;
+        const known = [`Tenant: Hadrius Academy demo company (company ${ACADEMY.companyId}).`,
+          ...(typed.length ? [`Values the walkthrough already entered: ${typed.join('; ')}.`] : []),
+          ...(cause ? [`In the approved walkthrough, step ${numberOf(cause.id)} ("${String(cause.instruction).slice(0, 160)}") and the steps after it up to this one come before this screen. They were NOT performed in Academy; they are drawn slides too. Show this screen as the approved plan and the source say it looks at this point of the walkthrough; it is labelled "Drawn, not captured".`] : []),
+          ...(drawnList.length ? [`Screens drawn earlier in this video: ${drawnList.map((x) => `step ${numberOf(x.step.id)} ("${String(x.step.instruction).slice(0, 80)}")`).join('; ')}.`] : [])].join(' ');
+        let drawn;
+        try {
+          drawn = await draw({
+            blocked: {
+              route: p.route || d.lastSafeRoute || plan.start_route, module: plan.module || '', reason: d.reason,
+              screen: cause
+                ? `The screen where the walkthrough does plan step ${p.id} ("${p.instruction}"), as it looks just BEFORE that action, at this point of the approved walkthrough (see known: the earlier steps were drawn, not performed).`
+                : `The screen where the walkthrough does plan step ${p.id} ("${p.instruction}"), as it looks just BEFORE that action: nothing from that action has happened yet. The last screen reached was ${String(d.lastSafeRoute || '').slice(0, 200) || 'the start route'}.`,
+              target: p.label ? `the control labelled "${p.label}" (mark it data-target)` : 'the element this step acts on (mark it data-target)',
+              known,
+              step: { id: p.id, instruction: p.instruction, label: p.label, action: p.action },
+            },
+            source: { repo: 'hadrius_frontend', route: p.route || plan.start_route, evidence: [p.evidence].filter(Boolean).map((e) => ({ file: e.file, startLine: e.startLine, endLine: e.endLine })) },
+            neighbors, viewport, signal,
+            ...(drawnList.length ? { drawnBefore: drawnList.slice(-2).map((x) => ({ step: { id: x.step.id, instruction: x.step.instruction }, html: x.html })) } : {}),
+          });
+        } catch (e) {
+          const ev = Array.isArray(e?.evidence) ? e.evidence : [];
+          const addEv = (x) => { evFn(x); x.modelEvidence = [...x.modelEvidence, ...ev].slice(-50); };
+          if (signal.aborted || e?.code === 'cancelled') return finish(id, opId, Object.assign((x) => { addEv(x); failWith('Nothing was built: it was cancelled while the screen was being drawn.', 'cancelled')(x); }, { onCancel: addEv }));
+          const msg = typeof e?.message === 'string' && /^No screen was drawn/.test(e.message) ? `${e.message} Nothing was built or published.` : holdSentence('No screen was drawn', e);
+          return finish(id, opId, Object.assign((x) => { addEv(x); failWith(msg, e?.code === 'model_refused' ? 'model_refused' : 'draw_failed')(x); }, { onCancel: addEv }));
+        }
+        const key = `step_drawn_${drawn.sha256.slice(0, 16)}.png`;
+        if (records.has(key)) return finish(id, opId, failCapture('Nothing was built: two drawn screens came out identical, so they cannot both be slides. Nothing was published.', 'draw_failed'));
+        records.set(key, { png: drawn.png, sha256: drawn.sha256, target: drawn.target, viewport: drawn.viewport, html: drawn.html, reason: drawn.reason, references: drawn.references, label: drawn.label, planStepId: p.id });
+        seq[k].drawn = { key, drawn, p };
+        drawnList.push({ step: p, html: drawn.html });
+        step(id, opId, (x) => {
+          x.modelEvidence = [...x.modelEvidence, ...(drawn.evidence || [])].slice(-50);
+          setStatus(x, [p.id], 'drawn');
+          pushEvent(x, now(), { kind: 'drawn', stepId: p.id, message: `Screen ${n} was drawn from the app's code (labelled "Drawn, not captured").`, status: 'drawn' });
+        });
+      }
+
+      // ---- 3. one script: the real captures and the drawn screens in plan order; every approved line attached ----
+      const steps = seq.map((e) => (e.st ? structuredClone(e.st) : {
+        action: 'view', capture: false, drawn: true, drawnReason: e.drawn.drawn.reason, captureId: `drawn_${e.drawn.drawn.sha256.slice(0, 16)}`, planStepId: e.drawn.p.id,
+        route: e.drawn.p.route || e.d.lastSafeRoute || '', url: '', title: '', ts: Date.now(),
+      })).map((s, i) => ({ ...s, index: i }));
+      const script = { name: plan.title, title: plan.title, description: plan.summary || '', environment: { startUrl: run.startUrl || '' }, recording: { id: run.recordingId, recordedAt: now() },
+        steps, createdAt: now(), updatedAt: now() };
       let narrated;
       try { narrated = attachNarration(script, plan); }
       catch (e) { if (e instanceof PolicyError) return finish(id, opId, failCapture(e.message, e.code)); throw e; }
-      return await buildIt(narrated, script, null, []);
+      const drawnNs = draws.map((g) => numberOf(g.stepId));
+      const capturedNs = plan.steps.filter((s) => seq.some((e) => e.st?.planStepId === s.id)).map((s) => numberOf(s.id));
+      const summary = `${capturedNs.length ? `Captured in Academy: ${list(capturedNs)}. ` : ''}Drawn, not captured: ${list(drawnNs)}.`;
+      const notices = [summary,
+        ...seq.filter((e) => e.drawn).map((e) => `Slide for step ${numberOf(e.drawn.p.id)} is drawn, not captured: ${e.drawn.drawn.reason}`),
+        ...(run.stateChangedBy ? [`Step ${numberOf(run.stateChangedBy)} changes data and could not be performed in Academy, so the steps after it were drawn from the approved plan instead of recorded as if it had happened. Nothing after it was performed in Academy.`] : [])];
+      step(id, opId, (x) => pushEvent(x, now(), { kind: 'summary', message: summary }));
+      return await buildIt(narrated, script, records, notices);
     } finally {
       signal.removeEventListener('abort', relay);
       try { slot?.release?.(); } catch { /* the slot goes back either way */ }
@@ -665,11 +816,24 @@ export function createMotionChat(deps) {
     if (!['clarifying', 'awaiting_approval', 'failed', 'interrupted'].includes(cur.state)) return fail(409, 'busy', `Nothing was sent: this conversation is ${cur.state === 'ready' ? 'finished; start a new one for another video' : cur.state === 'cancelled' ? 'cancelled; start a new one' : 'still working'}.`);
     if (cur.revision !== body.revision) return fail(409, 'stale', 'Nothing was sent: this conversation changed. Reload it and send your message again.', { revision: cur.revision });
     if (cur.messages.length >= MAX_MESSAGES) return fail(409, 'too_long', 'Nothing was sent: this conversation is too long. Start a new conversation for this video.');
+    // Waiting on the drawn-screen limit: an explicit "draw them anyway" resumes THIS approved run (its captures are on
+    // disk) with the lifted limit, for this chat only; any other message is new detail and plans again.
+    const resume = cur.state === 'clarifying' && !!cur.drawPending?.run && !!cur.approval && !!cur.plan && isDrawAnyway(text);
     let ack;
     const next = store.update(body.id, (c) => {
       if (c.revision !== body.revision) throw new StoreError(409, 'stale', 'Nothing was sent: this conversation changed. Reload it and send your message again.');
       c.messages.push({ role: 'user', text, at: now() });
-      Object.assign(c, { state: 'thinking', plan: null, planVersion: null, planEvidence: null, approval: null, error: null, result: null, projectId: null, build: null });
+      if (resume) {
+        const capturing = c.drawPending.run.next !== null;
+        c.state = capturing ? 'capturing' : 'drawing'; c.drawLimitLifted = true; c.error = null; c.result = null; c.projectId = null; c.build = null;
+        c.operation = { id: uuid(), epoch: c.operation.epoch + 1, owner: bootId, cancelRequested: false };
+        c.progress = { ...c.progress, phase: capturing ? 'Continuing the capture in Hadrius Academy' : 'Drawing the screens that could not be reached' };
+        pushEvent(c, now(), { kind: 'phase', message: `Drawing them anyway (up to ${DRAW_LIMIT_LIFTED} drawn screens for this video). Each one is labelled "Drawn, not captured".` });
+        ack = { ok: true, id: c.id, revision: c.revision + 1, state: c.state };
+        c.requests[body.requestId.toLowerCase()] = { fingerprint: fp, ack };
+        return c;
+      }
+      Object.assign(c, { state: 'thinking', plan: null, planVersion: null, planEvidence: null, approval: null, error: null, result: null, projectId: null, build: null, drawPending: null, drawLimitLifted: false });
       c.operation = { id: uuid(), epoch: c.operation.epoch + 1, owner: bootId, cancelRequested: false };
       c.progress = { phase: 'Reading your answer', steps: [] };
       pushEvent(c, now(), { kind: 'phase', message: 'Reading your answer' });
@@ -677,7 +841,7 @@ export function createMotionChat(deps) {
       c.requests[body.requestId.toLowerCase()] = { fingerprint: fp, ack };
       return c;
     });
-    launch(next.id, think);
+    launch(next.id, resume ? produce : think);
     return { status: 202, body: ack };
   }
 
@@ -703,7 +867,7 @@ export function createMotionChat(deps) {
       const operationId = uuid();
       const approvalVersion = approvalVersionOf(c.planVersion, settings);
       c.approval = { planVersion: c.planVersion, approvalVersion, settings, at: now(), operationId, model: { name: MOTION_MODEL, effort: MOTION_EFFORT, evidence: c.planEvidence } };
-      c.state = 'capturing'; c.projectId = null; c.error = null; c.result = null;
+      c.state = 'capturing'; c.projectId = null; c.error = null; c.result = null; c.drawPending = null; c.drawLimitLifted = false;
       c.operation = { id: operationId, epoch: c.operation.epoch + 1, owner: bootId, cancelRequested: false };
       c.messages.push({ role: 'user', kind: 'approval', text: 'Approved the plan and settings.', at: now() });
       c.progress = { phase: 'Starting the capture in Hadrius Academy', steps: c.plan.steps.map((s) => ({ id: s.id, instruction: s.instruction, status: 'pending' })) };

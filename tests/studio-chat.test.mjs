@@ -696,7 +696,7 @@ test('Past chats on an older bridge without the list route: a plain sentence', a
   assert.deepEqual(env.errors, []);
 });
 
-test('Record with Claude: a blocked screen shows "drawing it from the app\'s code" while it is drawn, keeps polling, and the step says Drawn, not captured', async (t) => {
+test('Record with Claude: unreachable screens show "Drawing screen i of n" while drawn, keep polling, and each step says Captured, Drawing… or Drawn, not captured', async (t) => {
   const bridge = fakeBridge(), env = await launch(t, bridge);
   const studio = await env.page('studio.html#create');
   await until(studio, () => window.studioChat && !document.querySelector('#svCreate').hidden);
@@ -709,19 +709,51 @@ test('Record with Claude: a blocked screen shows "drawing it from the app\'s cod
   await until(studio, () => document.querySelector('#ccCancel'));
   const c = bridge.last, ids = c.progress.steps.map((x) => x.id);
   bridge.capture(ids[0]);
-  const msg = "Screen 2 could not be reached in Academy — drawing it from the app's code";
+  const msg = "Drawing screen 1 of 2 from the app's code…";
   c.state = 'drawing'; c.progress.phase = msg;
-  c.progress.steps = c.progress.steps.map((x, i) => (i === 1 ? { ...x, status: 'blocked' } : x));
-  c.events.push({ seq: ++c.seq, at: new Date().toISOString(), kind: 'drawing', stepId: ids[1], message: msg, status: 'drawing' });
+  c.progress.steps = c.progress.steps.map((x, i) => (i === 1 ? { ...x, status: 'drawing' } : i > 1 ? { ...x, status: 'blocked' } : x));
+  c.events.push({ seq: ++c.seq, at: new Date().toISOString(), kind: 'drawing', stepId: ids[1], message: "Screen 2 could not be reached in Academy — drawing it from the app's code (1 of 2).", status: 'drawing' });
   await until(studio, (m) => document.querySelector('.cc-phase')?.textContent.includes(m), msg);
-  assert.match(await text(studio, '.cc-actions'), /Cancel stops the drawing/);
-  await until(studio, () => /Claude is drawing it from the app's code/.test(document.querySelector('#ccLog').textContent));
-  // drawn, then the steps after it are not recorded; polling is still going (drawing is an active state)
-  c.progress.steps = c.progress.steps.map((x, i) => (i === 1 ? { ...x, status: 'drawn' } : i > 1 ? { ...x, status: 'not_recorded' } : x));
-  bridge.toBuilding(); c.progress.steps = c.progress.steps.map((x, i) => (i === 1 ? { ...x, status: 'drawn' } : i > 1 ? { ...x, status: 'not_recorded' } : { ...x, status: 'done' }));
+  assert.match(await text(studio, '.cc-actions'), /Cancel stops the drawing\. Nothing is built or published, and the screens drawn so far are not kept\./);
+  await until(studio, () => /Claude is drawing them from the app's code, one at a time/.test(document.querySelector('#ccLog').textContent));
+  assert.equal(await text(studio, '.cc-status-drawing'), 'Drawing…');
+  // drawn; polling is still going (drawing is an active state); no approved step is ever "Not recorded"
+  c.progress.steps = c.progress.steps.map((x, i) => (i >= 1 ? { ...x, status: 'drawn' } : x));
+  bridge.toBuilding(); c.progress.steps = c.progress.steps.map((x, i) => (i >= 1 ? { ...x, status: 'drawn' } : { ...x, status: 'done' }));
   await until(studio, () => document.querySelector('.cc-status-drawn'));
   assert.equal(await text(studio, '.cc-status-drawn'), 'Drawn, not captured');
-  if (ids.length > 2) assert.equal(await text(studio, '.cc-status-not_recorded'), 'Not recorded');
+  assert.equal(await studio.evaluate(() => document.querySelectorAll('.cc-status-not_recorded').length), 0);
   await shots(studio, 'drawing');
+  assert.deepEqual(env.errors, []);
+});
+
+test('Record with Claude: more screens than Studio draws by itself -> the plain question and a "Draw them anyway" button that answers in that chat', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => window.studioChat && !document.querySelector('#svCreate').hidden);
+  await studio.fill('#ccText', 'Show how to add an employee');
+  await studio.click('#ccSend');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  bridge.toPlan();
+  await until(studio, () => document.querySelector('#ccApprove') && !document.querySelector('#ccApprove').disabled);
+  await studio.click('#ccApprove');
+  await until(studio, () => document.querySelector('#ccCancel'));
+  const c = bridge.last;
+  const ask = "7 more screens can't be reached in Academy. Drawing them would make most of this video drawn — add detail, change the plan, or ask me to draw them anyway.";
+  c.state = 'clarifying'; c.revision++;
+  c.messages.push({ role: 'assistant', kind: 'draw_limit', text: ask, screens: 7, at: new Date().toISOString() });
+  c.events.push({ seq: ++c.seq, at: new Date().toISOString(), kind: 'state', message: ask, status: 'clarifying' });
+  await until(studio, () => document.querySelector('.cc-draw-anyway'));
+  assert.ok((await text(studio, '#ccLog')).includes(ask));
+  assert.match(await text(studio, '#ccLog'), /Nothing has been drawn yet\./);
+  assert.equal(await studio.evaluate(() => document.querySelector('#ccText').disabled), false, 'the person can also add detail instead');
+  const rev = c.revision;
+  await studio.click('.cc-draw-anyway');
+  await until(studio, () => !document.querySelector('.cc-draw-anyway'));
+  const sent = bridge.requests.filter((r) => r.method === 'POST' && r.path === '/motion/chat').at(-1);
+  assert.equal(sent.body.id, c.id);
+  assert.equal(sent.body.message, 'Draw them anyway.');
+  assert.equal(sent.body.revision, rev);
+  await shots(studio, 'draw-limit');
   assert.deepEqual(env.errors, []);
 });

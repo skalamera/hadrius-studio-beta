@@ -114,3 +114,25 @@ test('an all-drawn video and a Spanish drawn video are refused', async (t) => {
   await assert.rejects(make(root, allDrawn, [], { preparedDrawn: new Map([[key, record]]) }), /no captured slides|every slide would be drawn|at least one real capture/);
   await assert.rejects(make(root, script, [], { preparedDrawn: new Map([[key, record]]) }, { language: 'es' }), /English only/);
 });
+
+test('continued capture: several drawn screens between real captures build in plan order, each with its own drawing and line', async (t) => {
+  const { root, rec, script, record, key } = setup(t);
+  fs.writeFileSync(path.join(rec, 'step_c.png'), png(1600, 900, 'step_c.png'));
+  const url = 'https://app.hadrius.com/people';
+  const p2 = png(1600, 900, 'drawn two'), s2 = sha(p2), key2 = `step_drawn_${s2.slice(0, 16)}.png`;
+  const record2 = { ...record, png: p2, sha256: s2, reason: 'The capture could not reach this screen: it comes after step 3, which changes data', planStepId: 'p05' };
+  // capture, capture, DRAWN (p03), capture again after it (a continued take), DRAWN (p05)
+  const steps = [...script.steps,
+    { index: 3, action: 'click', route: '/people', url, captureId: 'c', media: { pre: 'step_c.png' }, narration: 'Open the list again.', caption: 'List', capture: true },
+    { index: 4, action: 'view', route: '/people', url, captureId: `drawn_${s2.slice(0, 16)}`, capture: false, drawn: true, drawnReason: record2.reason, planStepId: 'p05', narration: 'See the new employee.', caption: 'Saved' }];
+  const calls = [];
+  const r = await make(root, { ...script, steps }, calls, { preparedDrawn: new Map([[key, record], [key2, record2]]) });
+  const scenes = r.spec.scenes.filter((s) => s.type === 'step');
+  assert.deepEqual(scenes.map((s) => s.source), ['capture', 'capture', 'drawn', 'capture', 'drawn']);
+  assert.deepEqual(scenes.map((s) => s.narration), ['Start here.', 'Click Add.', 'Fill in the form.', 'Open the list again.', 'See the new employee.']);
+  assert.deepEqual(calls[0].drawnSources, { s03: `assets/drawn/${record.sha256}.png`, s05: `assets/drawn/${s2}.png` });
+  assert.ok(scenes.filter((s) => s.source === 'drawn').every((s) => s.drawn.label === 'Drawn, not captured'));
+  // Still refused when every step slide would be drawn.
+  const allDrawn = { ...script, steps: steps.filter((s) => s.drawn) };
+  await assert.rejects(make(root, allDrawn, [], { preparedDrawn: new Map([[key, record], [key2, record2]]) }), /captured slides|every slide would be drawn/);
+});

@@ -125,3 +125,21 @@ test('reference copies refuse non-PNGs and links; sourceReferences keeps only fr
   await assert.rejects(withReferenceCopies([link], async () => 1), /not a file/);
   assert.deepEqual(sourceReferences([{ file: 'packages/ui/src/a.tsx', startLine: 2, endLine: 1 }, { file: 'src/a.tsx', startLine: 1, endLine: 1 }, null]), []);
 });
+
+test('earlier drawings of the same video go to the prompt as context (last two, size-capped), never as references', async (t) => {
+  const ref = await refPng(t);
+  const seen = [];
+  const before = [{ step: { id: 'p02', instruction: 'Type a title.' }, html: '<p>one</p>' }, { step: { id: 'p03', instruction: 'Click Save.' }, html: '<p>two</p>' }, { step: { id: 'p04', instruction: 'x' }, html: 'x'.repeat(20000) }];
+  await drawScreen({ blocked: BLOCKED, neighbors: [{ file: ref, captureId: 'aaaaaaaaaaaa', shows: 'the form' }], viewport: VIEW, drawnBefore: before },
+    { ask: fakeAsk([{ text: JSON.stringify({ kind: 'drawn', html: GOOD, references: [] }) }], seen), fonts: [] });
+  const p = seen[0].prompt;
+  assert.match(p, /DATA\.drawnBefore holds screens drawn EARLIER in this same video/);
+  assert.match(p, /take the app's look from the reference screenshots and the source/);
+  const data = JSON.parse(p.slice(p.indexOf('DATA\n') + 5, p.lastIndexOf('\nEND_DATA')));
+  assert.deepEqual(data.drawnBefore.map((d) => d.step.id), ['p03', 'p04']);
+  assert.equal(data.drawnBefore[1].html.length, 12000);
+  assert.equal(seen[0].copies.length, 1, 'only the real capture is a readable reference');
+  // Without earlier drawings the prompt is as before.
+  const plain = drawnPrompt({ blocked: BLOCKED, source: null, references: [], viewport: VIEW, icons: 'x' });
+  assert.doesNotMatch(plain, /drawnBefore/);
+});

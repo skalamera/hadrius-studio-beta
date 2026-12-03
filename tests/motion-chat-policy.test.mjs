@@ -354,3 +354,46 @@ test('rejected plan: sanitized, only id/instruction/label/action/evidence per st
   assert.ok(capped.steps.length >= 1);
   assert.deepEqual(rejectedPlanOf(null, null, 't').steps, []);
 });
+
+// ---------- continuing past an unreachable screen (owner decision 2026-12-02) ----------
+import { changesState, isDrawAnyway, DRAW_LIMIT, DRAW_LIMIT_LIFTED, drawLimitMessage, drawingPhase, drawingEvent } from '../tools/motion-chat-policy.mjs';
+import { resumeRoute, realSteps, blockedStepOf } from '../tools/motion-chat.mjs';
+
+test('changesState: data entry and committing clicks change state; view/navigate/hover and plain opening clicks do not; plan metadata wins', () => {
+  for (const s of [{ action: 'type', label: 'Title' }, { action: 'select', label: 'Owner' }, { action: 'check', label: 'Agree' }, { action: 'upload', label: 'File' },
+    { action: 'click', label: 'Send campaign' }, { action: 'click', label: '', instruction: 'Click Save to keep the changes.' }, { action: 'click', label: 'Delete' },
+    { action: 'click', label: 'Create test' }, { action: 'other', instruction: 'Submit the form.' }]) assert.equal(changesState(s), true, JSON.stringify(s));
+  for (const s of [{ action: 'view', label: 'Save' }, { action: 'navigate', label: 'Send' }, { action: 'hover', label: 'Delete' }, { action: 'click', label: 'Details', instruction: 'Open the Details tab.' },
+    { action: 'click', label: 'Filters' }, null, undefined]) assert.equal(changesState(s), false, JSON.stringify(s));
+  assert.equal(changesState({ action: 'click', label: 'Send', changesState: false }), false);
+  assert.equal(changesState({ action: 'view', changesState: true }), true);
+});
+
+test('the limit: 6 drawn screens, 15 after an explicit "draw them anyway"; the ask and progress sentences', () => {
+  assert.equal(DRAW_LIMIT, 6);
+  assert.equal(DRAW_LIMIT_LIFTED, 15);
+  assert.equal(drawLimitMessage(8), "8 more screens can't be reached in Academy. Drawing them would make most of this video drawn — add detail, change the plan, or ask me to draw them anyway.");
+  for (const yes of ['draw them anyway', 'Please draw them anyway.', 'OK, draw it anyway', 'Draw anyways', 'go ahead and draw all of them anyway']) assert.equal(isDrawAnyway(yes), true, yes);
+  for (const no of ['draw them', 'anyway, use the Details tab', 'do not draw. Anyway, add detail', 'redraw', '']) assert.equal(isDrawAnyway(no), false, no);
+  assert.equal(drawingPhase(3, 4), "Drawing screen 3 of 4 from the app's code…");
+  assert.equal(drawingEvent(5, 3, 4), "Screen 5 could not be reached in Academy — drawing it from the app's code (3 of 4).");
+});
+
+test('resumeRoute: the step\'s own route, else the last route reached (tenant removed), else an earlier step\'s, else the start route; never off-app', () => {
+  const p = { start_route: '/marketing', steps: [{ id: 'p01', route: '/marketing' }, { id: 'p02', route: '/marketing/items' }, { id: 'p03', route: '' }, { id: 'p04', route: '/marketing/review' }] };
+  assert.equal(resumeRoute(p, 3, '/x?company_id=1150'), '/marketing/review');
+  assert.equal(resumeRoute(p, 2, '/marketing/items/12?tab=a&company_id=1150'), '/marketing/items/12?tab=a');
+  assert.equal(resumeRoute(p, 2, 'https://evil.example/x'), '/marketing/items');
+  assert.equal(resumeRoute(p, 2, '//evil.example/x'), '/marketing/items');
+  assert.equal(resumeRoute(p, 2, ''), '/marketing/items');
+  assert.equal(resumeRoute({ start_route: '/s', steps: [{ id: 'p01', route: '' }, { id: 'p02', route: '' }] }, 1, null), '/s');
+});
+
+test('realSteps keeps only real captures with a slide of their own; blockedStepOf names the first uncaptured step of what a take was asked', () => {
+  const st = [{ capture: true, media: { pre: 'step_a.png' } }, { capture: false, media: { pre: 'step_b.png' } }, { drawn: true, capture: false }, { capture: true, media: { pre: '../x.png' } }, { capture: true }, null];
+  assert.deepEqual(realSteps(st).map((s) => s.media.pre), ['step_a.png']);
+  const remaining = { steps: [{ id: 'p03' }, { id: 'p04' }, { id: 'p05' }] };
+  assert.equal(blockedStepOf(remaining, { planStepId: null, partial: { steps: [] } }).id, 'p03');
+  assert.equal(blockedStepOf(remaining, { planStepId: 'p03', partial: { steps: [{ planStepId: 'p03', media: { pre: 'a.png' } }] } }).id, 'p04');
+  assert.equal(blockedStepOf(remaining, { planStepId: 'p01', partial: { steps: [] } }), null);
+});

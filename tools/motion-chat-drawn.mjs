@@ -85,14 +85,15 @@ export function sourceReferences(raw) {
 }
 
 /**
- * drawScreen({ blocked, source, neighbors:[{file, captureId|stepId, shows}], viewport, previousHtml?, request?, signal },
+ * drawScreen({ blocked, source, neighbors:[{file, captureId|stepId, shows}], viewport, previousHtml?, request?, drawnBefore?, signal },
+ *   drawnBefore: [{ step, html }] the screens drawn earlier in the same video, as context for consistency (drawnPrompt).
  *            { ask, render?, fonts?, icons?, now?, tmpRoot? })
  *   -> { png, sha256, target, viewport, html, reason, references, label, features, evidence:[...] }
  * Throws DrawError(code, sentence, { evidence }) with code no_reference | model_error | model_refused | refused |
  * invalid_reply | render_refused | cancelled. `evidence` lists every model call made (requested/actual model, turns, cost).
  */
 export async function drawScreen(input, deps) {
-  const { blocked, source = null, neighbors = [], viewport, previousHtml = null, request = null, signal = null } = input || {};
+  const { blocked, source = null, neighbors = [], viewport, previousHtml = null, request = null, drawnBefore = [], signal = null } = input || {};
   const { ask, render = renderDrawn, now = () => new Date().toISOString(), tmpRoot } = deps || {};
   const fonts = deps?.fonts ?? defaultDrawnFonts();
   const icons = deps?.icons === undefined ? iconSet() : deps.icons;
@@ -129,7 +130,7 @@ export async function drawScreen(input, deps) {
       if (reply?.kind !== 'drawn' || typeof reply.html !== 'string' || !reply.html.trim()) throw new DrawError('invalid_reply', 'No screen was drawn: Claude\'s answer was not a drawing.', { evidence });
       return reply;
     };
-    const base = { blocked, source, references, viewport, icons: iconList, previousHtml, request };
+    const base = { blocked, source, references, viewport, icons: iconList, previousHtml, request, drawnBefore };
     let reply = await call(drawnPrompt(base), previousHtml ? 'redraw' : 'draw');
     let out;
     try { out = await render({ html: reply.html, viewport, fonts, icons, signal }); }

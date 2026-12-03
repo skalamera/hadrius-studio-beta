@@ -808,6 +808,7 @@ html[data-theme=dark] .cc-status{background:var(--soft);color:var(--muted)}
 html[data-theme=dark] .cc-status-captured,html[data-theme=dark] .cc-status-done{background:#14341e;color:#a3ebbe}
 html[data-theme=dark] .cc-status-blocked{background:#26242d;color:#eea0a0}
 html[data-theme=dark] .cc-status-drawn{background:#4a411c;color:#f5bc99}
+html[data-theme=dark] .cc-status-drawing{background:#4a411c;color:#f5bc99}
 html[data-theme=dark] .cc-status-not_recorded{background:#26242d;color:#a19dae}
 html[data-theme=dark] .cc-st-captured .cc-n,html[data-theme=dark] .cc-st-done .cc-n{background:#14341f;color:#a3ebbe}
 html[data-theme=dark] .cc-st-blocked .cc-n{background:#341414;color:#eea0a0}

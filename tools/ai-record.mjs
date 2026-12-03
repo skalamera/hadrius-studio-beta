@@ -157,6 +157,18 @@ export function roleViewWrites(entries, want) {
 }
 
 /** Persistent profile for one parallel AI slot (1-based). Created on first use; keeps its own sign-in. */
+// Studio v2 chat continuation (runAiRecord continueRecording): the existing recording folder a resumed take writes into.
+// Only a UUID-named, real (not linked) folder under out/_recordings; anything else throws before a browser opens.
+const RECORDING_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function continuedRecordingDir(id, root = REPO_ROOT) {
+  if (typeof id !== 'string' || !RECORDING_UUID.test(id)) throw new Error('the recording to continue has no valid id');
+  const dir = path.join(root, 'out', '_recordings', id);
+  let st;
+  try { st = fs.lstatSync(dir); } catch { throw new Error('the recording to continue does not exist'); }
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('the recording to continue is not a folder');
+  return dir;
+}
+
 export function slotProfileDir(slot) { return path.join(REPO_ROOT, `.browser-profile-ai-${slot}`); }
 
 /**
@@ -1100,11 +1112,15 @@ function describeOutcome(before, after) {
  * Throws Error('cancelled') if `signal` aborts at any point — including mid-action or mid-model-call.
  */
 export async function runAiRecord(item, { onLog = () => {}, signal, profileDir = slotProfileDir(1), stagingBase = STAGING_BASE, plan = null, onPlan = null, companyId = RECORD_COMPANY_ID, rehearsal = false, endFrame = false,
-  modelOptions = null, onCapture = null, onBlocked = null, lockPlan = false } = {}) {
+  modelOptions = null, onCapture = null, onBlocked = null, lockPlan = false, continueRecording = null } = {}) {
   // Studio v2 chat options (all opt-in; absent, the take runs exactly as before): modelOptions scopes every model call of
   // this take (scopedModelOptions); onCapture({captureId, file, action, index, planStepId}) is told after each slide's PNG
   // is on disk; onBlocked(report) gets a typed report just before an unfinished take throws; lockPlan keeps the approved
   // plan (no re-planned retry). A plan with planStepIds:true makes each action name the plan step it performs.
+  // continueRecording: the id of an earlier take's recording; this take resumes the approved plan after a screen that
+  // take could not reach and writes its captures into the SAME folder (continuedRecordingDir), so one build holds every
+  // real capture of the run. A resumed take may finish on a look-only step (its opening screen is that step's slide).
+  const continuedDir = continueRecording == null ? null : continuedRecordingDir(continueRecording);
   if (rehearsal) item = { ...item, rehearsal: true };
   let rehearsalCommit = null; // the committing control a rehearsal located instead of pressing
   // Pin the tenant explicitly. Without ?company_id the agent lands on whatever company its own
@@ -1215,8 +1231,8 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
     let progress = reshootProgress();
     const reshooting = () => (guidance && typeof guidance === 'object' && guidance.reshoot && Array.isArray(guidance.steps) ? guidance : null);
 
-    const recordingId = crypto.randomUUID();
-    const recordingDir = path.join(REPO_ROOT, 'out', '_recordings', recordingId);
+    const recordingId = continuedDir ? continueRecording : crypto.randomUUID();
+    const recordingDir = continuedDir || path.join(REPO_ROOT, 'out', '_recordings', recordingId);
     fs.mkdirSync(recordingDir, { recursive: true });
 
     // A clean screenshot of the page: the HUD and cursor are hidden while it is taken. One at a time, so a toast's
@@ -1825,7 +1841,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       onLog(`Rehearsal passed — ${steps.filter((x) => x.action !== 'navigate').length} action(s) performed${rehearsalCommit ? `, final control "${rehearsalCommit}" located` : ''}.`);
       return { rehearsal: { ok: true, actions: steps.filter((x) => x.action !== 'navigate').length, commitControl: rehearsalCommit } };
     }
-    if (!steps.some((s) => s.action !== 'navigate')) throw new Error('the model finished without performing any recordable action');
+    if (!steps.some((s) => s.action !== 'navigate') && !continuedDir) throw new Error('the model finished without performing any recordable action');
 
     // Each step's slide shows the page BEFORE its action, so the result of the last action is on no
     // slide. With `endFrame` the take closes on one more slide of the finished state (a "view" step,

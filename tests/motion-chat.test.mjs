@@ -960,7 +960,8 @@ test('a server-proven blocked screen is drawn once, from a same-run capture of a
   assert.match(d.blocked.target, /"Assign risk"/);
   assert.deepEqual(d.source.evidence, [{ file: 'apps/hadrius-app/src/pages/coreloop/marketing/Item.tsx', startLine: 40, endLine: 41 }]);
   // Progress said so in plain words, and the step is marked drawn.
-  assert.ok(done.events.some((e) => e.kind === 'drawing' && e.message === "Screen 2 could not be reached in Academy — drawing it from the app's code"), JSON.stringify(done.events.map((e) => e.message)));
+  assert.ok(done.events.some((e) => e.kind === 'drawing' && e.message === "Screen 2 could not be reached in Academy — drawing it from the app's code (1 of 1)."), JSON.stringify(done.events.map((e) => e.message)));
+  assert.ok(done.events.some((e) => e.kind === 'phase' && e.message === "Drawing screen 1 of 1 from the app's code…"));
   assert.equal(done.progress.steps.find((s) => s.id === 'p02').status, 'drawn');
   assert.ok(done.modelEvidence.some((e) => e.purpose === 'draw' && e.actual === 'claude-opus-5-5'));
   assert.ok(done.result.notices.some((n) => /drawn, not captured/.test(n)));
@@ -1020,7 +1021,7 @@ test('a drawing that is refused stops with its plain sentence and the model evid
   assert.equal(h.py.requests.length, 0);
 });
 
-test('steps after the drawn screen are not recorded or invented (the action never happened)', async (t) => {
+test('a blocked state-changing step: the step after it is drawn too (never captured as if it had happened) and keeps its approved line', async (t) => {
   const draws = [];
   const h = await harness(t, { deps: { draw: fakeDraw(draws) } });
   h.rec.mode = 'blocked';
@@ -1032,12 +1033,17 @@ test('steps after the drawn screen are not recorded or invented (the action neve
   await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
   const done = await h.until(g.id, h.stateIs('ready', 'failed'));
   assert.equal(done.state, 'ready', JSON.stringify(done.error));
-  assert.equal(draws.length, 1);
-  assert.equal(done.progress.steps.find((s) => s.id === 'p03').status, 'not_recorded');
-  assert.ok(done.result.notices.some((n) => /1 approved step after it was not recorded/.test(n)));
+  assert.equal(h.records.length, 1, '"Assign risk" changes data: no take continues after it');
+  assert.equal(draws.length, 2);
+  assert.deepEqual(draws.map((d) => d.blocked.step.id), ['p02', 'p03']);
+  assert.match(draws[1].blocked.reason, /comes after step 2 .* changes data and could not be performed in Academy/);
+  assert.deepEqual(done.progress.steps.map((s) => s.status), ['done', 'drawn', 'drawn']);
+  assert.ok(!done.progress.steps.some((s) => s.status === 'not_recorded'));
+  assert.ok(done.result.notices.some((n) => /Step 2 changes data and could not be performed in Academy/.test(n)));
   const spec = JSON.parse(fs.readFileSync(path.join(h.root, 'out', '_motion', '_drafts', done.projectId, 'spec.json'), 'utf8'));
-  assert.equal(spec.scenes.filter((s) => s.type === 'step').length, 2, 'no slide for the step after the drawn screen');
-  assert.ok(!JSON.stringify(spec).includes('Save the score.'));
+  const steps = spec.scenes.filter((s) => s.type === 'step');
+  assert.deepEqual(steps.map((s) => s.source), ['capture', 'drawn', 'drawn']);
+  assert.deepEqual(steps.map((s) => s.narration), ['Start on the marketing list.', 'Click Assign risk to score the item.', 'Save the score.']);
 });
 
 test('slide chat redraw: a DRAWN slide is drawn again from its own HTML + the request, through an M3 artifact handle; one Undo restores it', async (t) => {
@@ -1113,4 +1119,291 @@ test('the bridge wires drawing: drawScreen with the strict runner; the draw bran
   assert.match(branch, /strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT/);
   assert.match(branch, /allowedTools: draw\.allowedTools, permissionMode: draw\.permissionMode/);
   assert.doesNotMatch(branch, /builtinTools|restricted|strictMcp|fallback/i);
+});
+
+// ---------- continuing past an unreachable screen (owner decision 2026-12-02) ----------
+// A scripted recorder: one entry per take. Each take writes its PNGs into its recording (a continued take into the
+// SAME folder, as runAiRecord continueRecording does), reports its captures, then either finishes (end frame) or reports
+// a blocked screen with its partial captures, exactly like the real recorder's onBlocked.
+function scriptedRecord(root, takes, seen) {
+  return async (item, opts) => {
+    const take = takes[seen.length];
+    seen.push({ item, opts });
+    opts.modelOptions?.onMeta?.({ model: 'claude-opus-5-5', turns: 1 });
+    if (!take) throw new Error('no take scripted');
+    if (take.gate) await Promise.race([take.gate, new Promise((r) => opts.signal.addEventListener('abort', r, { once: true }))]);
+    if (opts.signal.aborted) throw new Error('cancelled');
+    const id = opts.continueRecording || crypto.randomUUID(), dir = path.join(root, 'out', '_recordings', id);
+    if (opts.continueRecording) assert.ok(fs.statSync(dir).isDirectory(), 'a continued take writes into the existing recording');
+    fs.mkdirSync(dir, { recursive: true });
+    const steps = [];
+    const shot = (fields) => {
+      const captureId = crypto.randomBytes(6).toString('hex'), file = `step_${captureId}.png`;
+      fs.writeFileSync(path.join(dir, file), Buffer.concat([PNG, Buffer.from(file)]));
+      const route = fields.route || item.start_route;
+      const s = { index: steps.length, ...fields, url: `https://app.hadrius.com${route}?company_id=1150`, route, title: '', ts: 1, capture: true, captureId, media: { pre: file } };
+      steps.push(s);
+      opts.onCapture?.({ captureId, file, action: s.action, index: s.index, planStepId: s.planStepId ?? null });
+    };
+    for (const c of take.captures || []) shot(c);
+    if ('blockedAt' in take) {
+      const reason = take.reason || 'the control was not on the page';
+      opts.onBlocked?.({ kind: 'blocked_screen', attempted: true, planStepId: take.blockedAt, reason, safetyHold: false, neighbors: steps.map((s) => s.captureId), lastSafeRoute: take.lastSafeRoute || `${item.start_route}?company_id=1150`,
+        partial: { recordingId: id, startUrl: `https://app.hadrius.com${item.start_route}?company_id=1150`, steps: structuredClone(steps) } });
+      throw new Error(reason);
+    }
+    shot({ action: 'view', endFrame: true });
+    return { script: { name: item.title, title: item.title, recording: { id, recordedAt: 'x' }, environment: { startUrl: `https://app.hadrius.com${item.start_route}?company_id=1150` }, steps } };
+  };
+}
+const EV = (label, line = 60) => ({ verified: true, file: 'apps/hadrius-app/src/pages/coreloop/marketing/Item.tsx', startLine: line, endLine: line + 1, quote: `<Button>${label}</Button>` });
+const pstep = (n, action, label, extra = {}) => ({ id: `p${String(n).padStart(2, '0')}`, instruction: `${action === 'type' ? 'Type into' : action === 'view' ? 'Look at' : 'Click'} ${label}.`, label, action, route: '',
+  narration: `Line for step ${n}.`, caption: `Caption ${n}`, evidence: EV(label, 10 + n * 5), ...extra });
+const multiPlan = (steps) => plan({ steps: [{ ...plan().steps[0], narration: 'Line for step 1.' }, ...steps] });
+async function runPlan(h, p) {
+  h.replies.push({ text: planReply(p) });
+  const a = await h.call('POST', '/motion/chat', { message: 'Show the workflow.', requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+  assert.equal(g.state, 'awaiting_approval', JSON.stringify(g.error));
+  await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  return g.id;
+}
+const specOf = (h, done) => JSON.parse(fs.readFileSync(path.join(h.root, 'out', '_motion', '_drafts', done.projectId, 'spec.json'), 'utf8'));
+// Every drawing's references are real captures of OTHER steps (never one tied to the drawn step) from this run.
+function assertReferences(h, draws) {
+  for (const d of draws) {
+    assert.ok(d.neighbors.length >= 1 && d.neighbors.length <= 2);
+    for (const n of d.neighbors) {
+      assert.match(n.file, /out\/_recordings\/[^/]+\/step_[0-9a-f]{12}\.png$/);
+      const tagged = h.takes.flatMap((t) => t.captured).find((c) => c.captureId === n.captureId);
+      assert.ok(tagged, 'a reference is a capture of this run');
+      assert.notEqual(tagged.planStepId, d.blocked.step.id, 'never the drawn step\'s own capture');
+    }
+  }
+}
+async function contHarness(t, takes, over = {}) {
+  const draws = [], seen = [];
+  const h0 = { root: null };
+  const record = (item, opts) => {
+    const captured = [];
+    const wrapped = { ...opts, onCapture: (e) => { captured.push(e); opts.onCapture?.(e); } };
+    h0.takes.push({ item, opts, captured });
+    return h0.record(item, wrapped);
+  };
+  h0.takes = [];
+  const h = await harness(t, { ...over, deps: { draw: fakeDraw(draws, over.drawOpts), record, ...(over.deps || {}) } });
+  h0.record = scriptedRecord(h.root, takes, seen);
+  return Object.assign(h, { draws, seen, takes: h0.takes });
+}
+
+test('a blocked VIEW/navigation step: it is drawn and the capture continues for real in a new take into the same recording', async (t) => {
+  const takes = [
+    { captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01', lastSafeRoute: '/marketing?tab=list&company_id=1150', reason: 'the Details tab was not on the page' },
+    { captures: [{ action: 'navigate' }, { action: 'click', planStepId: 'p03', target: { name: 'Export' } }] },
+  ];
+  const h = await contHarness(t, takes);
+  const id = await runPlan(h, multiPlan([pstep(2, 'click', 'Details', { route: '' }), pstep(3, 'click', 'Open preview')]));
+  const done = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  // Two takes: the second resumes at step 3, into the first take's recording, on the last route reached (tenant removed).
+  assert.equal(h.seen.length, 2);
+  const [first, second] = h.seen;
+  assert.equal(first.opts.continueRecording, undefined, 'the first take is a fresh recording');
+  assert.equal(first.opts.plan.notes, '');
+  assert.deepEqual(first.opts.plan.steps.map((s) => s.id), ['p01', 'p02', 'p03']);
+  assert.match(second.opts.continueRecording, /^[0-9a-f-]{36}$/);
+  assert.ok(fs.existsSync(path.join(h.root, 'out', '_recordings', second.opts.continueRecording)));
+  assert.equal(second.item.start_route, '/marketing?tab=list');
+  assert.deepEqual(second.opts.plan.steps.map((s) => s.id), ['p03']);
+  assert.match(second.opts.plan.notes, /do not repeat them/);
+  assert.equal(second.opts.lockPlan, true);
+  // One drawing (step 2), referenced on real captures before AND after it.
+  assert.equal(h.draws.length, 1);
+  assert.equal(h.draws[0].blocked.step.id, 'p02');
+  assert.equal(h.draws[0].neighbors.length, 2);
+  assert.match(h.draws[0].neighbors[0].shows, /before this screen/);
+  assert.match(h.draws[0].neighbors[1].shows, /after this screen/);
+  assertReferences(h, h.draws);
+  assert.deepEqual(done.progress.steps.map((s) => s.status), ['done', 'drawn', 'done']);
+  assert.ok(done.result.notices.includes('Captured in Academy: steps 1 and 3. Drawn, not captured: step 2.'), JSON.stringify(done.result.notices));
+  assert.ok(done.events.some((e) => e.message === 'Step 2 will be drawn. Continuing the capture in Academy from step 3.'));
+  // The draft: real captures and the drawn slide in plan order, every approved line on its slide.
+  const steps = specOf(h, done).scenes.filter((s) => s.type === 'step');
+  assert.deepEqual(steps.map((s) => s.source), ['capture', 'drawn', 'capture', 'capture', 'capture']);
+  assert.deepEqual(steps.map((s) => s.narration), ['Line for step 1.', 'Line for step 2.', '', 'Line for step 3.', '']);
+  assert.equal(h.py.requests.length, 1);
+  assert.equal(h.py.requests[0].recordingId, first.opts.continueRecording ?? second.opts.continueRecording);
+});
+
+test('a blocked state-changing step (typing a value): every remaining step is drawn, none captured; drawings stay consistent with earlier ones', async (t) => {
+  const takes = [{ captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01', reason: 'the Title field never appeared' }];
+  const h = await contHarness(t, takes);
+  const id = await runPlan(h, multiPlan([pstep(2, 'type', 'Title'), pstep(3, 'click', 'Save'), pstep(4, 'view', 'the saved item')]));
+  const done = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  assert.equal(h.seen.length, 1, 'no take continues after an unperformed state-changing step');
+  assert.deepEqual(h.draws.map((d) => d.blocked.step.id), ['p02', 'p03', 'p04']);
+  assert.equal(h.draws[0].drawnBefore, undefined);
+  assert.deepEqual(h.draws[1].drawnBefore.map((x) => x.step.id), ['p02']);
+  assert.deepEqual(h.draws[2].drawnBefore.map((x) => x.step.id), ['p02', 'p03']);
+  assert.match(h.draws[1].blocked.known, /NOT performed in Academy/);
+  assert.match(h.draws[2].blocked.reason, /comes after step 2 .*changes data/);
+  assertReferences(h, h.draws);
+  const msgs = done.events.map((e) => e.message);
+  for (const [i, n] of [[1, 2], [2, 3], [3, 4]]) {
+    assert.ok(msgs.includes(`Drawing screen ${i} of 3 from the app's code…`), msgs.join('\n'));
+    assert.ok(msgs.includes(`Screen ${n} could not be reached in Academy — drawing it from the app's code (${i} of 3).`));
+  }
+  assert.ok(msgs.includes('Step 2 changes data and was not performed in Academy, so steps 3 and 4 after it will be drawn too, not captured as if it had happened.'));
+  assert.deepEqual(done.progress.steps.map((s) => s.status), ['done', 'drawn', 'drawn', 'drawn']);
+  const steps = specOf(h, done).scenes.filter((s) => s.type === 'step');
+  assert.deepEqual(steps.map((s) => s.source), ['capture', 'drawn', 'drawn', 'drawn']);
+  assert.deepEqual(steps.map((s) => s.narration), ['Line for step 1.', 'Line for step 2.', 'Line for step 3.', 'Line for step 4.']);
+  assert.ok(steps.filter((s) => s.source === 'drawn').every((s) => s.drawn.label === 'Drawn, not captured'));
+});
+
+test('mixed: a view step drawn, real capture resumes, then a state-changing step is unreachable and the rest is drawn', async (t) => {
+  const takes = [
+    { captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01' },
+    { captures: [{ action: 'navigate' }, { action: 'click', planStepId: 'p03', target: { name: 'Filters' } }], blockedAt: 'p03', reason: 'the Send button stayed disabled' },
+  ];
+  const h = await contHarness(t, takes);
+  const id = await runPlan(h, multiPlan([pstep(2, 'click', 'Details'), pstep(3, 'click', 'Filters'), pstep(4, 'click', 'Send'), pstep(5, 'view', 'the sent campaign')]));
+  const done = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  assert.equal(h.seen.length, 2);
+  assert.deepEqual(h.draws.map((d) => d.blocked.step.id), ['p02', 'p04', 'p05']);
+  assert.match(h.draws[1].blocked.reason, /Send button stayed disabled/);
+  assertReferences(h, h.draws);
+  assert.deepEqual(done.progress.steps.map((s) => s.status), ['done', 'drawn', 'done', 'drawn', 'drawn']);
+  assert.ok(done.result.notices.includes('Captured in Academy: steps 1 and 3. Drawn, not captured: steps 2, 4 and 5.'), JSON.stringify(done.result.notices));
+  const steps = specOf(h, done).scenes.filter((s) => s.type === 'step');
+  assert.deepEqual(steps.map((s) => s.source), ['capture', 'drawn', 'capture', 'capture', 'drawn', 'drawn']);
+  for (let n = 1; n <= 5; n++) assert.equal(steps.filter((s) => s.narration === `Line for step ${n}.`).length, 1, `step ${n} keeps its line`);
+});
+
+test('more than 6 screens to draw: nothing is drawn, the chat asks; "draw them anyway" lifts the limit for that chat and resumes the kept run', async (t) => {
+  const takes = [{ captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01' }];
+  const h = await contHarness(t, takes);
+  const rest = [pstep(2, 'type', 'Title'), ...[3, 4, 5, 6, 7, 8].map((n) => pstep(n, 'click', `Option ${n}`))];
+  const id = await runPlan(h, multiPlan(rest));
+  const asked = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(asked.state, 'clarifying', JSON.stringify(asked.error));
+  assert.equal(h.draws.length, 0, 'nothing is drawn (or spent) before the person answers');
+  assert.equal(h.py.requests.length, 0);
+  assert.equal(h.slots.taken, 0, 'the recording browser was given back while waiting');
+  const last = asked.messages.at(-1);
+  assert.equal(last.kind, 'draw_limit');
+  assert.equal(last.text, "7 more screens can't be reached in Academy. Drawing them would make most of this video drawn — add detail, change the plan, or ask me to draw them anyway.");
+  assert.ok(h.chat.store.get(id).drawPending.run);
+  // The explicit go-ahead: the same approved run continues (no new plan, no new capture of what was captured).
+  const asksBefore = h.asks.length;
+  const go = await h.call('POST', '/motion/chat', { id, message: 'Please draw them anyway.', revision: asked.revision, requestId: rid() });
+  assert.equal(go.status, 202, JSON.stringify(go.body));
+  assert.equal(go.body.state, 'drawing');
+  const done = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  assert.equal(h.asks.length, asksBefore, 'no new plan was asked for');
+  assert.equal(h.seen.length, 1, 'nothing was captured again');
+  assert.equal(h.draws.length, 7);
+  assert.equal(h.chat.store.get(id).drawLimitLifted, true);
+  assert.equal(h.chat.store.get(id).drawPending, null);
+  const steps = specOf(h, done).scenes.filter((s) => s.type === 'step');
+  assert.equal(steps.filter((s) => s.source === 'drawn').length, 7);
+  for (let n = 1; n <= 8; n++) assert.equal(steps.filter((s) => s.narration === `Line for step ${n}.`).length, 1);
+  // The lift is this chat's only: another chat asks again at 7.
+  const h2 = await contHarness(t, [{ captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01' }]);
+  const id2 = await runPlan(h2, multiPlan(rest));
+  assert.equal((await h2.until(id2, h2.stateIs('ready', 'failed', 'clarifying'))).state, 'clarifying');
+});
+
+test('limit: unreachable view steps stop the takes once a 7th drawing would be needed; any other answer plans again', async (t) => {
+  const takes = [{ captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01' }, ...[3, 4, 5, 6, 7, 8].map(() => ({ captures: [{ action: 'navigate' }], blockedAt: null }))];
+  const h = await contHarness(t, takes);
+  const id = await runPlan(h, multiPlan([2, 3, 4, 5, 6, 7, 8, 9].map((n) => pstep(n, 'click', `Tab ${n}`))));
+  const asked = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(asked.state, 'clarifying', JSON.stringify(asked.error));
+  assert.equal(h.seen.length, 7, 'bounded: each take starts one step later, and the 7th unreachable screen stops the capture');
+  assert.deepEqual(h.seen.map((s) => s.opts.plan.steps[0].id), ['p01', 'p03', 'p04', 'p05', 'p06', 'p07', 'p08']);
+  assert.equal(h.draws.length, 0);
+  assert.equal(h.chat.store.get(id).drawPending.run.next, 8, 'step 9 is still to be tried');
+  // New detail instead of "draw them anyway": a new plan, the kept run is dropped, the limit is not lifted.
+  h.replies.push({ text: JSON.stringify({ kind: 'clarify', questions: ['Which tab should the video start on?'] }) });
+  const more = await h.call('POST', '/motion/chat', { id, message: 'Use the Details tab instead.', revision: asked.revision, requestId: rid() });
+  assert.equal(more.status, 202);
+  assert.equal(more.body.state, 'thinking');
+  const again = await h.until(id, h.stateIs('clarifying', 'failed'));
+  assert.equal(again.plan, null);
+  assert.equal(h.chat.store.get(id).drawPending, null);
+  assert.equal(h.chat.store.get(id).drawLimitLifted, false);
+});
+
+test('"draw them anyway" with steps still untried: the capture resumes in Academy first, then every needed screen is drawn', async (t) => {
+  const takes = [{ captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01' }, ...[3, 4, 5, 6, 7, 8].map(() => ({ captures: [{ action: 'navigate' }], blockedAt: null })),
+    { captures: [{ action: 'navigate' }, { action: 'click', planStepId: 'p09', target: { name: 'Tab 9' } }] }];
+  const h = await contHarness(t, takes);
+  const id = await runPlan(h, multiPlan([2, 3, 4, 5, 6, 7, 8, 9].map((n) => pstep(n, 'click', `Tab ${n}`))));
+  const asked = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(asked.state, 'clarifying');
+  const go = await h.call('POST', '/motion/chat', { id, message: 'OK, draw them anyway', revision: asked.revision, requestId: rid() });
+  assert.equal(go.body.state, 'capturing');
+  const done = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  assert.equal(h.seen.length, 8);
+  assert.equal(h.seen[7].opts.continueRecording, h.seen[1].opts.continueRecording, 'the same recording throughout');
+  assert.deepEqual(h.seen[7].opts.plan.steps.map((s) => s.id), ['p09']);
+  assert.equal(h.draws.length, 7);
+  assertReferences(h, h.draws);
+  const steps = specOf(h, done).scenes.filter((s) => s.type === 'step');
+  for (let n = 1; n <= 9; n++) assert.equal(steps.filter((s) => s.narration === `Line for step ${n}.`).length, 1, `step ${n}`);
+});
+
+test('more than 15 screens even after "draw them anyway": refused with a plain sentence, nothing drawn or built', async (t) => {
+  const h = await contHarness(t, [{ captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01' }]);
+  const id = await runPlan(h, multiPlan([pstep(2, 'type', 'Title'), ...Array.from({ length: 15 }, (_, i) => pstep(i + 3, 'click', `Option ${i + 3}`))]));
+  const asked = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(asked.state, 'clarifying');
+  await h.call('POST', '/motion/chat', { id, message: 'draw them anyway', revision: asked.revision, requestId: rid() });
+  const done = await h.until(id, h.stateIs('ready', 'failed'));
+  assert.equal(done.state, 'failed');
+  assert.equal(done.error.code, 'draw_limit');
+  assert.match(done.error.message, /16 screens could not be reached in Academy, more than Studio draws for one video \(15\)/);
+  assert.equal(h.draws.length, 0);
+  assert.equal(h.py.requests.length, 0);
+});
+
+test('cancel while the screens are drawn: the drawing stops and nothing is kept (no draft)', async (t) => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const h = await contHarness(t, [{ captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01' }], {
+    deps: { draw: async (input) => { if (input.blocked.step.id === 'p03') await Promise.race([gate, new Promise((r) => input.signal.addEventListener('abort', r, { once: true }))]); if (input.signal.aborted) throw Object.assign(new Error('No screen was drawn: it was cancelled.'), { code: 'cancelled' }); return fakeDraw([])(input); } },
+  });
+  const id = await runPlan(h, multiPlan([pstep(2, 'type', 'Title'), pstep(3, 'click', 'Save')]));
+  const mid = await h.until(id, (g) => g.state === 'drawing' && g.progress.phase === "Drawing screen 2 of 2 from the app's code…");
+  assert.equal(mid.progress.steps.find((s) => s.id === 'p02').status, 'drawn');
+  assert.equal(mid.progress.steps.find((s) => s.id === 'p03').status, 'drawing');
+  const c = await h.call('POST', `/motion/chat/${id}/cancel`, { revision: mid.revision, requestId: rid() });
+  assert.equal(c.body.state, 'cancelling');
+  const done = await h.until(id, h.stateIs('cancelled', 'failed', 'ready'));
+  release();
+  assert.equal(done.state, 'cancelled');
+  assert.equal(done.projectId, null);
+  assert.equal(h.py.requests.length, 0, 'nothing was built');
+  assert.ok(!fs.existsSync(path.join(h.root, 'out', '_motion', '_drafts')) || !fs.readdirSync(path.join(h.root, 'out', '_motion', '_drafts')).some((n) => /^d[0-9a-f]{12}$/.test(n)));
+});
+
+test('the capture of one video has a wall-clock budget across its takes', async (t) => {
+  let ms = 0, release;
+  const gate = new Promise((r) => { release = r; });
+  const takes = [{ captures: [{ action: 'navigate', planStepId: 'p01' }], blockedAt: 'p01', gate }, { captures: [] }];
+  const h = await contHarness(t, takes, { deps: { clock: () => ms } });
+  const id = await runPlan(h, multiPlan([pstep(2, 'click', 'Details'), pstep(3, 'click', 'Open preview')]));
+  await h.until(id, () => h.seen.length >= 1);
+  ms = 61 * 60 * 1000;
+  release();
+  const done = await h.until(id, h.stateIs('ready', 'failed', 'clarifying'));
+  assert.equal(done.state, 'failed');
+  assert.equal(done.error.code, 'capture_budget');
+  assert.equal(h.seen.length, 1, 'no further take started');
+  assert.equal(h.draws.length, 0);
 });

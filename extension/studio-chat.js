@@ -35,8 +35,10 @@
   const KEY = 'studioChat', SLIDES = 'studioSlideChats';
   const FIELDS = { target: 'highlight', zoom: 'zoom', dur: 'timing', captionTop: 'caption position', transition: 'transition', voiceDelay: 'voice delay', drawing: 'the drawing (still drawn, not captured)' };
   // drawn: a screen the capture could not reach, drawn from the app's code (labelled "Drawn, not captured" everywhere);
-  // not_recorded: an approved step after that screen, which was neither performed nor invented.
-  const STATUS = { pending: 'Waiting', captured: 'Captured', blocked: 'Blocked', drawn: 'Drawn, not captured', not_recorded: 'Not recorded', done: 'Done' };
+  // blocked: the capture could not reach it (it will be drawn); drawing: being drawn now. The capture continues after a
+  // blocked screen, so later steps are captured for real or drawn too. not_recorded is kept only for a step the person
+  // skipped; Studio itself no longer drops approved steps.
+  const STATUS = { pending: 'Waiting', captured: 'Captured', blocked: 'Blocked', drawing: 'Drawing…', drawn: 'Drawn, not captured', not_recorded: 'Not recorded', done: 'Done' };
 
   // ---------------------------------------------------------------- the bridge
   const local = () => (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) || null;
@@ -397,13 +399,20 @@
           if (live) box.append(el('p', 'cc-hint', qs.length > 1 ? 'Pick the choices or write your answers below, then send.' : 'Pick a choice, or write your answer below.'));
         } else {
           box.append(el('p', '', m.text));
+          // More screens than Studio draws by itself: the person decides (nothing has been drawn or spent yet).
+          if (m.kind === 'draw_limit' && c.state === 'clarifying' && i === msgs.length - 1) {
+            box.append(el('p', 'cc-hint', 'Each drawn screen takes Claude about 3 to 4 minutes and is labelled "Drawn, not captured". Nothing has been drawn yet.'));
+            const row = el('div', 'cc-choices');
+            row.append(button('Draw them anyway', 'cc-choice cc-draw-anyway', () => send('Draw them anyway.')));
+            box.append(row);
+          }
           if (m.kind === 'plan' && c.state === 'awaiting_approval' && i === msgs.length - 1) box.append(el('p', 'cc-hint', 'The plan and its settings are on the right.'));
         }
         items.push(box);
       });
       if (c.state === 'thinking') { const t = el('div', 'cc-thinking'); t.append(claudeMark(), el('span', 'cc-dots'), el('span', 'cc-think-text', 'Claude is thinking')); t.dataset.since = c.updatedAt || ''; items.push(t); }
       if (c.state === 'capturing' || c.state === 'drawing' || c.state === 'building' || c.state === 'cancelling') items.push(el('div', 'cc-msg cc-sys', c.state === 'cancelling' ? 'Stopping…' : c.state === 'building' ? 'Building the video. The progress is on the right.'
-        : c.state === 'drawing' ? 'A screen could not be reached in Academy, so Claude is drawing it from the app\'s code. It will be labelled "Drawn, not captured". The progress is on the right.' : 'Recording in Hadrius Academy. The progress is on the right.'));
+        : c.state === 'drawing' ? 'Some screens could not be reached in Academy, so Claude is drawing them from the app\'s code, one at a time. Each is labelled "Drawn, not captured". The progress is on the right.' : 'Recording in Hadrius Academy. The progress is on the right.'));
       if (['failed', 'interrupted', 'cancelled'].includes(c.state)) {
         const box = el('div', `cc-msg ${c.state === 'cancelled' ? 'cc-sys' : 'cc-err'}`);
         box.append(el('p', '', c.error?.message || (c.state === 'cancelled' ? 'Cancelled. Nothing was published.' : 'This stopped without saying why. Nothing was published.')));
@@ -555,7 +564,7 @@
     const card = el('section', 'cc-card cc-progress');
     card.setAttribute('aria-label', 'Progress');
     const head = el('div', 'cc-card-head');
-    const label = { capturing: 'Recording in Hadrius Academy', drawing: 'Drawing a screen from the app\'s code', building: 'Building the video', cancelling: 'Stopping', ready: 'Ready', failed: 'Stopped', interrupted: 'Interrupted', cancelled: 'Cancelled', awaiting_approval: 'Plan' }[c.state] || 'Working';
+    const label = { capturing: 'Recording in Hadrius Academy', drawing: 'Drawing a screen from the app\'s code', building: 'Building the video', cancelling: 'Stopping', ready: 'Ready', failed: 'Stopped', interrupted: 'Interrupted', cancelled: 'Cancelled', awaiting_approval: 'Plan', clarifying: 'Waiting for you' }[c.state] || 'Working';
     head.append(el('span', `cc-kicker cc-state-${c.state}`, label), el('h1', 'cc-title', c.plan?.title || 'Record with Claude'));
     card.append(head);
     if (ACTIVE.has(c.state)) {
@@ -605,7 +614,7 @@
     if (ACTIVE.has(c.state) && c.state !== 'thinking') {
       const x = button(c.state === 'cancelling' ? 'Stopping…' : 'Cancel', 'secondary', cancel); x.id = 'ccCancel';
       x.disabled = c.state === 'cancelling' || cs.acting; row.append(x);
-      row.append(el('span', 'cc-hint', c.state === 'building' ? 'Cancel stops the build. Characters already voiced stay charged.' : c.state === 'drawing' ? 'Cancel stops the drawing. Nothing is built or published.' : 'Cancel stops the capture. Nothing is published.'));
+      row.append(el('span', 'cc-hint', c.state === 'building' ? 'Cancel stops the build. Characters already voiced stay charged.' : c.state === 'drawing' ? 'Cancel stops the drawing. Nothing is built or published, and the screens drawn so far are not kept.' : 'Cancel stops the capture. Nothing is published.'));
     }
     if (c.state === 'ready' && c.result?.projectId) row.append(button('Open it in the Editor', 'primary', () => openVideo(c.result.projectId)));
     if (c.state === 'ready' && Number.isSafeInteger(c.result?.spent)) row.append(el('span', 'cc-hint', `${count(c.result.spent)} ElevenLabs characters were used.`));

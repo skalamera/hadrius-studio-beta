@@ -18,7 +18,39 @@ export const MOTION_EFFORT = 'high';
 export const ACADEMY = Object.freeze({ companyId: '1150', stagingBase: 'https://app.hadrius.com' });
 export const DRAWN_LABEL = 'Drawn, not captured';
 export const DRAW_UNAVAILABLE = 'This screen could not be captured, and drawing it is not available yet. Nothing was built.';
-export const drawingPhase = (n) => `Screen ${n} could not be reached in Academy — drawing it from the app's code`;
+// Drawing progress (owner decision 2026-12-02): each drawing is ~$1.5-2.5 and 3-4 minutes, so the chat says which one
+// of how many is being drawn. i/total count the screens drawn in this video; n is the approved step's number.
+export const drawingPhase = (i, total) => `Drawing screen ${i} of ${total} from the app's code…`;
+export const drawingEvent = (n, i, total) => `Screen ${n} could not be reached in Academy — drawing it from the app's code (${i} of ${total}).`;
+
+// ---------- drawn screens: how many, and which later steps may still be captured ----------
+// At most DRAW_LIMIT drawn screens per video. More stop BEFORE any drawing (nothing is spent) and ask the person in the
+// chat; an explicit "draw them anyway" in that chat lifts the limit to DRAW_LIMIT_LIFTED for that chat only.
+export const DRAW_LIMIT = 6;
+export const DRAW_LIMIT_LIFTED = 15;
+export const drawLimitMessage = (n) => `${n} more screens can't be reached in Academy. Drawing them would make most of this video drawn — add detail, change the plan, or ask me to draw them anyway.`;
+export const drawLimitHard = (n) => `Nothing was built: ${n} screens could not be reached in Academy, more than Studio draws for one video (${DRAW_LIMIT_LIFTED}). Add detail or change the plan so more of it can be captured.`;
+// The person's explicit go-ahead ("draw them anyway", "please draw it anyway"): the word "draw" and the word "anyway".
+export const DRAW_ANYWAY = /\bdraw(?:ing)?\b[^.?!\n]{0,40}\banyways?\b/i;
+export const isDrawAnyway = (text) => DRAW_ANYWAY.test(String(text || ''));
+
+// Does an approved step change data in Academy (so the screens after it show its RESULT)? Used when that step could not
+// be performed: then no later step is captured for real, because a real capture would show the app as if the action had
+// never been needed, or would act on data the unperformed step was meant to create (owner rule: after an unperformed
+// state-changing step, every remaining step is drawn; after an unreachable view/navigation-only step, real capture
+// resumes). Conservative on purpose: a false "yes" only means more drawing, a false "no" could misrepresent the app.
+//  - plan metadata wins when a step carries a boolean changesState;
+//  - type/select/check/upload enter data the later screens would show -> yes;
+//  - click/other -> yes when the label or instruction names a committing action (submit, send, save, create, delete ...);
+//  - navigate/view/hover -> no.
+export const COMMIT_WORDS = /\b(submit|send|save|create|add|delete|remove|publish|approve|reject|confirm|archive|unarchive|restore|upload|import|assign|unassign|invite|apply|complete|finish|sign|request|schedule|enable|disable|activate|deactivate|reopen|resolve|update|generate|run|launch|start|attest|acknowledge|certify|accept|decline|mark|move|merge|duplicate|share|export|post|transfer|link|unlink|revoke|grant|pay|reset|set|toggle|turn on|turn off)\b/i;
+export function changesState(step) {
+  if (!step || typeof step !== 'object') return false;
+  if (typeof step.changesState === 'boolean') return step.changesState;
+  if (['type', 'select', 'check', 'upload'].includes(step.action)) return true;
+  if (step.action === 'click' || step.action === 'other') return COMMIT_WORDS.test(`${step.label || ''} ${step.instruction || ''}`);
+  return false;
+}
 
 export class PolicyError extends Error {
   // extra: { scope: 'route' | 'steps', steps: [ungrounded step reports] } when the problem is only grounding.

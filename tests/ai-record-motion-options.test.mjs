@@ -3,7 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { scopedModelOptions, classifyStop, renderPlan } from '../tools/ai-record.mjs';
+import { scopedModelOptions, classifyStop, renderPlan, continuedRecordingDir } from '../tools/ai-record.mjs';
+import os from 'node:os';
+import path from 'node:path';
 
 const src = fs.readFileSync(new URL('../tools/ai-record.mjs', import.meta.url), 'utf8');
 
@@ -27,7 +29,7 @@ test('every model call reachable from a take goes through scopedModelOptions wit
   for (const c of calls) assert.match(c, /scopedModelOptions\(\{/, c.slice(0, 80));
   for (const site of ['planFromCodebase(item, { signal, modelOptions })', 'previous: guidance, modelOptions })', 'consultCodebase(item, guidance, q, { signal, modelOptions })',
     'DECISION_SYSTEM_PROMPT, model: decisionModel(), signal }, modelOptions))']) assert.ok(src.includes(site), site);
-  assert.match(src, /modelOptions = null, onCapture = null, onBlocked = null, lockPlan = false \} = \{\}\) \{/);
+  assert.match(src, /modelOptions = null, onCapture = null, onBlocked = null, lockPlan = false, continueRecording = null \} = \{\}\) \{/);
   assert.match(src, /plan\?\.reshoot \|\| lockPlan\) break;/, 'an approved plan is never re-planned behind the approval');
 });
 
@@ -61,4 +63,25 @@ test('renderPlan shows plan-step ids only for a plan that asks for them', () => 
   const plan = { summary: 'S', steps: [{ id: 'p01', instruction: 'Open it', label: 'Open', route: '/x' }] };
   assert.equal(renderPlan(plan), 'S\n1. Open it — "Open" → /x');
   assert.equal(renderPlan({ ...plan, planStepIds: true }), 'S\n1. [p01] Open it — "Open" → /x');
+});
+
+test('continueRecording: a resumed take writes into an existing, real recording folder only; without it nothing changes', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-record-cont-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const id = '0f3c2a1b-1234-4abc-8def-0123456789ab';
+  fs.mkdirSync(path.join(root, 'out', '_recordings', id), { recursive: true });
+  assert.equal(continuedRecordingDir(id, root), path.join(root, 'out', '_recordings', id));
+  assert.throws(() => continuedRecordingDir('../x', root), /no valid id/);
+  assert.throws(() => continuedRecordingDir('not-a-uuid', root), /no valid id/);
+  assert.throws(() => continuedRecordingDir('1f3c2a1b-1234-4abc-8def-0123456789ab', root), /does not exist/);
+  const linked = '2f3c2a1b-1234-4abc-8def-0123456789ab';
+  fs.symlinkSync(path.join(root, 'out', '_recordings', id), path.join(root, 'out', '_recordings', linked));
+  assert.throws(() => continuedRecordingDir(linked, root), /not a folder/);
+  // Checked before any browser is opened; absent, a take still makes its own fresh recording exactly as before.
+  const start = src.indexOf('export async function runAiRecord(');
+  const head = src.slice(start, src.indexOf('chromium.launchPersistentContext', start));
+  assert.match(head, /const continuedDir = continueRecording == null \? null : continuedRecordingDir\(continueRecording\);/);
+  assert.ok(src.includes("const recordingId = continuedDir ? continueRecording : crypto.randomUUID();"));
+  assert.ok(src.includes("const recordingDir = continuedDir || path.join(REPO_ROOT, 'out', '_recordings', recordingId);"));
+  assert.ok(src.includes("if (!steps.some((s) => s.action !== 'navigate') && !continuedDir) throw new Error('the model finished without performing any recordable action');"));
 });
