@@ -29,7 +29,7 @@ export function fakeVideo({ frames = 6, change = {} } = {}) {
   return Buffer.from(JSON.stringify(v));
 }
 
-export function makeMotionRepo({ language = 'en', narrationMismatch = false, duplicateMapping = false } = {}) {
+export function makeMotionRepo({ language = 'en', narrationMismatch = false, duplicateMapping = false, replayable = false, article = null } = {}) {
   const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'motion-m7-')));
   const prefix = `out/_motion/${NAME}/`;
   const projectDir = path.join(repo, prefix);
@@ -44,7 +44,7 @@ export function makeMotionRepo({ language = 'en', narrationMismatch = false, dup
   fs.mkdirSync(path.join(repo, 'node_modules'));
   const scene = (id, extra) => ({ id, type: 'step', dur: 3, narration: `Line ${id}.`, audioText: `Line ${id}.`, audio: `${prefix}assets/takes/${id}.mp3`, audioDur: 2,
     image: `${prefix}assets/slides/${id}.png`, overlays: [], ...extra });
-  const spec = { version: 2, engine: 'motion', language, output: 'video', module: 'Testing', name: NAME, fps: 30, width: 1920, height: 1080,
+  const spec = { version: 2, engine: 'motion', language, output: article ? 'video+article' : 'video', module: 'Testing', name: NAME, fps: 30, width: 1920, height: 1080,
     voice: 'Elena', music: 'assets/music_upbeat.wav', bumpers: { pre: [`${prefix}assets/cards/logo.mp4`], post: [] },
     scenes: [{ id: 'title', type: 'title', title: 'Demo', dur: 2 },
       scene('s01', { source: 'capture', stepId: 'step_a' }), scene('s02', { source: 'capture', stepId: 'step_b' }),
@@ -55,6 +55,17 @@ export function makeMotionRepo({ language = 'en', narrationMismatch = false, dup
     { index: 0, action: 'click', motionSceneId: 's02', motionCapture: 'assets/captures/step_b.png', media: { pre: 'step_b.png' }, capture: true },
     { index: 1, action: 'navigate', motionSceneId: duplicateMapping ? 's02' : 's01', motionCapture: 'assets/captures/step_a.png', media: { pre: 'step_a.png' }, capture: true },
     { index: 2, action: 'view', motionSceneId: 's03', capture: false }] };
+  if (replayable) {
+    // Phase C: an M6-publishable, replayable script (slide order = script order, stepId = capture name, start page,
+    // recording id, addresses and recording times, a drawn marker) so detection preflight and M6 publishing both pass.
+    spec.scenes[1].stepId = 'step_a.png'; spec.scenes[2].stepId = 'step_b.png';
+    script.recording = { id: 'rec-demo' }; script.environment = { startUrl: 'https://app.hadrius.com/rules?company_id=1150' };
+    script.steps = [
+      { index: 0, action: 'navigate', motionSceneId: 's01', motionCapture: 'assets/captures/step_a.png', media: { pre: 'step_a.png' }, capture: true, url: 'https://app.hadrius.com/rules?company_id=1150', ts: 1, narration: 'Line s01.' },
+      { index: 1, action: 'click', motionSceneId: 's02', motionCapture: 'assets/captures/step_b.png', media: { pre: 'step_b.png' }, capture: true, url: 'https://app.hadrius.com/rules?company_id=1150', ts: 2, narration: 'Line s02.',
+        target: { name: 'Add rule', role: 'button', hint: { bbox: { x: 10, y: 20, w: 100, h: 30 }, viewport: { w: 1600, h: 900 } } } },
+      { index: 2, action: 'view', motionSceneId: 's03', capture: false, drawn: true, url: 'https://app.hadrius.com/reports?company_id=1150', narration: 'Line s03.' }];
+  }
   const files = {
     'spec.json': json(spec), 'script.json': json(script), 'review.json': json({ schema: 1, revision: 3, nextScene: 4, history: [], operations: {} }),
     'assets/slides/s01.png': 'png-s01', 'assets/slides/s02.png': 'png-s02', 'assets/slides/s03.png': 'png-s03',
@@ -70,8 +81,8 @@ export function makeMotionRepo({ language = 'en', narrationMismatch = false, dup
   put(path.join(projectDir, `${NAME}.motion.mp4`), mp4);
   const specText = files['spec.json'];
   const shared = { name: NAME, title: 'Demo', steps: script.steps, engine: 'motion', driveVideoId: 'drive-file-0123456789',
-    motionPublish: { publishId: PUBLISH_ID, specVersion: sha(specText).slice(0, 16) } };
-  const baseline = { schema: 1, engine: 'motion', name: NAME, status: 'live', publishId: PUBLISH_ID, language, output: 'video',
+    motionPublish: { publishId: PUBLISH_ID, specVersion: sha(specText).slice(0, 16) }, ...(article ? { pylonArticleId: article } : {}) };
+  const baseline = { schema: 1, engine: 'motion', name: NAME, status: 'live', publishId: PUBLISH_ID, language, output: article ? 'video+article' : 'video',
     spec: { version: sha(specText).slice(0, 16), sha256: sha(specText), schema: 2 },
     script: { fingerprint: sharedFingerprint(shared), steps: 3, drawnSteps: [3] },
     renderer: { files: [...MOTION_RENDER_IDENTITY_FILES], sha256: rendererIdentity(snap) },

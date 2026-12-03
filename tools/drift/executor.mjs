@@ -325,6 +325,10 @@ export async function executeJob(job, deps) {
       // deps.unsafeSkipPreviewBindingForTests exists only so the unit tests can still exercise the legacy render
       // machinery; the bridge never sets it.
       const preview = deps.unsafeSkipPreviewBindingForTests === true ? null : requirePreviewBinding(current); if (preview) journal.set('previewSha256', preview.sha256);
+      // M7: a Motion job (only ever produced with KBS_DRIFT_MOTION=1) is published through M6's journaled publisher,
+      // never through the classic resolve/rebaseline/render/publish chain below, and never falls back to it.
+      const engine = current.details?.execution?.engine;
+      if (engine !== undefined && engine !== null) return await executeMotionBranch({ job, current, journal, deps, preview });
       const inputs = resolveInputs(current, { repo: deps.repo || REPO });
       const targets = await deps.getTargets(inputs.name);
       if (!targets?.driveFileId) fail('missing_drive_file_id', 'the script has no driveVideoId; drift updates never create a new Drive file');
@@ -421,6 +425,36 @@ export async function executeJob(job, deps) {
   } finally { lock.release(); }
 }
 
+async function executeMotionBranch({ job, current, journal, deps, preview }) {
+  const engine = current.details.execution.engine;
+  const M = await import('./motion-execute.mjs');
+  try {
+    if (engine !== 'motion') fail('motion_unknown_engine', `details.execution.engine=${String(engine)}`);
+    if (!preview) fail('motion_preview_unbound', 'a Motion update is executed only with its previewed certified video');
+    if (!deps.motion) fail('motion_drift_disabled', 'Motion drift updates are turned off on this Mac (KBS_DRIFT_MOTION); nothing was published.');
+    await note(deps, current, `⚙️ Motion update started on ${os.hostname()}: re-checking the approved video and release, then publishing exactly those bytes (no re-render).`);
+    const out = await M.executeCertifiedMotion({ job: current, journal, deps });
+    const undo = deps.undoUrl ? deps.undoUrl(current) : null;
+    const links = Object.fromEntries(Object.entries({ drive: out.links.drive, pylon: out.links.pylon, undo }).filter(([, v]) => typeof v === 'string' && /^https:\/\//.test(v)));
+    await note(deps, current, `🚀 Published the approved Motion update (same Drive file, previous revision kept; shared script and project updated; previous versions saved).${undo ? `\n<${undo}|↩️ Undo update> (opens Studio → Updates → Undo)` : ''}`);
+    await note(deps, current, out.promotion?.status === 'promoted'
+      ? '📌 This published version is now the Motion baseline for future drift checks.'
+      : `⚠️ Published fine, but it could not be made the new drift baseline (\`${out.promotion?.reason || 'error'}\`). The next automatic update for this video is held until that is fixed.`);
+    journal.set('finished', { status: 'published', at: new Date().toISOString(), links, engine: 'motion' });
+    try { await deps.jobs.progress({ id: job.id, status: 'published', note: 'Published by the drift executor (Motion)', links, by: deps.whoami }); }
+    catch (e) { deps.log(`[drift-exec] published ${job.id} but could not record it on the service (retried next poll): ${e?.message || e}`); }
+    return { status: 'published', links, journal: journal.file, engine: 'motion', promotion: out.promotion };
+  } catch (e) {
+    const reason = e?.code || 'motion_publish_failed';
+    const text = e instanceof ExecError ? `${reason}${e.detail ? ` — ${e.detail}` : ''}` : M.motionFailureText(e);
+    journal.set('finished', { status: 'failed', reason, stage: 'motion', message: String(e?.message || e).slice(0, 1000), at: new Date().toISOString(), engine: 'motion' });
+    await note(deps, current, `⚠️ Motion update not published: ${text}`);
+    try { await deps.jobs.progress({ id: job.id, status: 'failed', note: `motion: ${reason}`.slice(0, 2000), by: deps.whoami }); }
+    catch (pe) { deps.log(`[drift-exec] could not mark ${job.id} failed: ${pe?.message || pe}`); }
+    return { status: 'failed', reason, stage: 'motion', journal: journal.file, engine: 'motion' };
+  }
+}
+
 /** One poll: approved auto_update jobs (oldest first) plus our own interrupted in_progress jobs. */
 export async function pollOnce(deps) {
   const { jobs = [] } = await deps.jobs.list({ status: ['approved', 'in_progress'], kind: 'auto_update', limit: 50 });
@@ -457,6 +491,13 @@ export async function rollbackJob(jobId, deps) {
   if (!lock) fail('busy', 'an update is running; try again when it finishes');
   try {
     const journal = openJournal(st.journal);
+    if (journal.get('engine') === 'motion') {
+      // Dispatch by the journal's engine (never by a caller payload): M6 undo restores Drive/Pylon/library/project/baseline.
+      const res = await (await import('./motion-execute.mjs')).rollbackCertifiedMotion({ journal, deps, reason: `manual by ${deps.whoami}` });
+      let job = null; try { job = (await deps.jobs.get(jobId)).job; } catch { /* note best-effort */ }
+      if (job) await note(deps, job, res.ok ? `↩️ Motion update rolled back by ${deps.whoami}: previous video on Drive (same file), Pylon article, shared script, project and drift baseline restored.` : `⚠️ Rollback by ${deps.whoami} was incomplete: ${JSON.stringify(res.steps)}`);
+      return res;
+    }
     const res = await rollbackPublish(journal, { ...deps.publishDeps, log: deps.log }, { reason: `manual by ${deps.whoami}` });
     // The published version was promoted to the baseline: put the previous baseline's files back too.
     if (res.ok && deps.revertPromotion !== false) {

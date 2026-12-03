@@ -153,7 +153,13 @@ export async function runRepairAutomation({jobs,summary,outDir,selection=null,re
   const report={schema:1,policy:AUTOMATION_VERSION,inputKey,executionVersion,sourceSelectionInputHash:selection.inputHash,startedAt:new Date().toISOString(),finishedAt:null,posts:0,uploads:0,
     publication:'disabled_separate_authorization',selectedPairs:pairs(selection),names:summary.names,rows:[],counts:{},humanQueue:[],review:null};
   const save=()=>{report.counts=report.rows.reduce((a,r)=>(a[r.status]=(a[r.status]??0)+1,a),{});report.humanQueue=report.rows.filter(r=>r.status==='human_required');write(reportPath,report);write(join(slot,'latest.json'),report);write(join(slot,'human-queue.json'),report.humanQueue);};
+  // Motion drift (M7 phase C): only when KBS_DRIFT_MOTION=1 and KBS_STUDIO_V2=1 (motion-setting.mjs). Off: null, and
+  // nothing below differs from the classic automation.
+  let motion=null;
   try{
+    motion=(settings.motionDrift??(await import('./motion-setting.mjs')).motionDriftEnabled({repo}))===true
+      ?(await import('./motion-automation.mjs')).createMotionAdapter({repo,stateRoot,inputKey,selection,sharedScript:deps.sharedScript??(name=>settings.sharedScripts?.[name]??null),deps:deps.motion??{},log}):null;
+    if(motion)report.motion={enabled:true,setting:'KBS_DRIFT_MOTION'};
     save();let preparation=null,reviewRows=[],stageError=null;
     if(selection.review.flagged.length){
       try{
@@ -186,9 +192,21 @@ export async function runRepairAutomation({jobs,summary,outDir,selection=null,re
       // Identity migration is deterministic and local; original step contents stay bound to their reviews.
       const job={...rawJob,renderer:{...rawJob.renderer,automaticNarration:settings.allowNarration!==false},...(script?{script,identifiedScript:rawJob.candidateInputs?.identifiedScript?read(rawJob.candidateInputs.identifiedScript):identifiedCopy(script)}:{})};
       const chosenAfter=video?{...chosen,repair:video.repair}:chosen;
+      let motionCtx=null;
+      if(motion){
+        const pre=await motion.preflight({name,script});
+        if(pre.hold){report.rows.push({name,...pre.hold,selectedSlides:chosen?.slides?.map(s=>s.index)??[]});save();log(`[auto-repair] ${name}: ${pre.hold.status} (${pre.hold.reason})`);continue;}
+        if(pre.engine==='motion')motionCtx=pre;
+      }
       let route=await deps.route({job,selection:chosenAfter,reviewRows:reviewRows.filter(r=>r.name===name),baselineError:stageError});
       const row={name,...route,selectedSlides:chosen?.slides?.map(s=>s.index)??[]};report.rows.push(row);save();
+      if(motionCtx)row.engine='motion';
       if(row.status!=='automatic_repair')continue;
+      if(motionCtx){
+        // Engine adapter BEFORE the classic baseline registry/cache: a Motion video never reaches them.
+        Object.assign(row,await motion.repair({name,ctx:motionCtx,job:rawJob,video,preparationDir:report.preparationDir,reviewRows:reviewRows.filter(r=>r.name===name)}));
+        save();log(`[auto-repair] ${name}: ${row.status}${row.reason?' ('+row.reason+')':''}`);continue;
+      }
       if(!video?.candidatePath||video.candidateError){row.status='setup_required';row.reason=video?.candidateError??'automatic_candidate_missing';save();continue;}
       try{
         const baseline=await deps.baseline({name,repo,stateRoot:settings.baselineRoot??join(repo,'out/drift-baselines'),runRoot:outDir,log});

@@ -79,6 +79,7 @@ export function buildDriftMessage(job, { channel = DRIFT_CHANNEL, studioUrl = nu
   if (manual && d.rerecordReason?.length) blocks.push(section(`*Why it can't be updated automatically*\n${d.rerecordReason.slice(0, 8).map((r) => `• ${esc(r)}`).join('\n')}\nA person needs to re-record this video. Nothing will change until someone does.`, 'drift_rerecord'));
 
   const preview = !manual && d.preview?.sha256 ? d.preview : null;
+  if (preview && d.motion?.releaseSha256) blocks.push(section(`*Motion release* \`${esc(String(d.motion.releaseSha256).slice(0, 12))}\` (Approve publishes exactly this video and this release)\n• ${esc(d.motion.article || 'No article text changes.')}${d.motion.coverage ? `\n• Checked: ${esc(d.motion.coverage)}` : ''}\n• Everything outside the changed slides is frame-for-frame identical to the published video; the sound is identical.`, 'drift_motion_release'));
   if (preview) blocks.push(section(`*▶️ Watch before approving:* the complete updated video is the first reply in the thread 🧵. *Approve publishes exactly that file* (sha256 \`${esc(String(preview.sha256).slice(0, 12))}\`), already rendered and automatically checked: unchanged steps, narration and audio verified identical to the current video.`, 'drift_preview'));
   blocks.push({ type: 'divider' });
   blocks.push(section(manual ? `*Steps with evidence (${changes.length})*` : `*Exactly what will change (${changes.length} step${changes.length === 1 ? '' : 's'})*`, 'drift_changes_head'));

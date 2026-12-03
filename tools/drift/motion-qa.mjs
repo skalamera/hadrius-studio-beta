@@ -13,12 +13,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { hold, MotionHold, canon, sha256, SHA256, MOTION_WORKERS, validateMotionCertificate, assertNoCallerScope } from './motion-contracts.mjs';
+import { hold, MotionHold, canon, sha256, SHA256, MOTION_WORKERS, validateMotionCertificate, validateMotionRelease, assertNoCallerScope } from './motion-contracts.mjs';
 import { resolvePublishedSnapshot } from './motion-inputs.mjs';
 import { loadEvidence, compareEvidence, statTree, diffTrees } from './motion-probe.mjs';
 import { validateMotionPatch, assertOnlyApprovedSpecChanges } from './motion-patch.mjs';
 import { deriveMotionScope, encoderGuardProfile, runsToFrames, frameRuns } from './motion-scope.mjs';
-import { rendererIdentity } from '../motion-publish.mjs';
+import { rendererIdentity, assetHashes } from '../motion-publish.mjs';
+import { specVersion } from '../motion-spec.mjs';
 
 const check = (ok, code, detail) => { if (!ok) hold(code, detail); };
 const hashFile = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
@@ -69,7 +70,7 @@ function keyframesOf(ev, what) {
  * deps: {decode(mp4, dir), trace({previewPath, spec, root}), preview({root, specPath}) -> previewPath, duration(file) -> seconds,
  *        environment()}. All local; tests inject fakes.
  */
-export async function certifyMotionResult({ repo, name, out }, deps) {
+export async function certifyMotionResult({ repo, name, out, release = null }, deps) {
   const repairPath = path.join(out, 'repair.json');
   const repairBytes = fs.readFileSync(repairPath);
   const repair = JSON.parse(repairBytes.toString('utf8'));
@@ -169,18 +170,35 @@ export async function certifyMotionResult({ repo, name, out }, deps) {
     fonts: snap.fonts.map((f) => [f.path, f.sha256]), environment: env };
   const profileBytes = JSON.stringify(profile, null, 1) + '\n';
   fs.writeFileSync(path.join(cdir, 'profile.json'), profileBytes); keep(path.join(cdir, 'profile.json'));
-  // Pre-release binding (P8 replaces it with release.json bytes): everything this certificate is about, by hash.
-  const binding = { schema: 1, kind: 'motion-repair-binding', name, baselineSha256: snap.baselineSha256, publishId: snap.baseline.publishId, specSha256: snap.baseline.spec.sha256,
-    candidateSha256: repair.candidate.sha256, candidateSpecSha256: hashFile(candSpecPath), candidateScriptSha256: hashFile(candScriptPath), repairSha256: sha256(repairBytes),
-    changes: repair.changes.map((c) => ({ sceneId: c.sceneId, rawSha256: c.raw.sha256 })), profileSha256: sha256(profileBytes), scopePolicyHash: scope.policyHash, narration: { mode: 'visual-only' } };
-  const bindingBytes = JSON.stringify(binding, null, 1) + '\n';
-  fs.writeFileSync(path.join(cdir, 'repair-binding.json'), bindingBytes); keep(path.join(cdir, 'repair-binding.json'));
+  const certInputHash = sha256(canon(snap.assets.map((a) => [a.path, a.sha256])));
+  let bindingBytes;
+  if (release) {
+    // P8: the real release (plan 3.3). Approval binds these exact BYTES: candidate video, spec, script, every asset,
+    // profile, Drive/Pylon base state and the exact article patch. Visual-only (narration repair is deferred).
+    const candText = fs.readFileSync(candSpecPath, 'utf8');
+    const rel = { schema: 1, engine: 'motion', name, language: candSpec.language, output: release.pylon ? 'video+article' : 'video', module: candSpec.module || 'Other',
+      baselineSha256: snap.baselineSha256, inputHash: certInputHash, selectionInputHash: release.selectionInputHash, preparationHash: release.preparationHash,
+      sharedFingerprint: release.sharedFingerprint, localScriptSha256: release.localScriptSha256 ?? sha256(snap.scriptBytes), proposedScriptSha256: hashFile(candScriptPath),
+      spec: { sha256: sha256(candText), version: specVersion(candText) },
+      assets: assetHashes(candRoot, candSpec, candScript, candProject).map((a) => ({ path: a.path, sha256: a.sha256, bytes: a.bytes, role: a.role, ...(a.scene ? { scene: a.scene } : {}), ...(a.shared ? { shared: true } : {}) })),
+      profileSha256: sha256(profileBytes), candidateSha256: repair.candidate.sha256, drive: release.drive, pylon: release.pylon ?? null, narration: { mode: 'visual-only' } };
+    validateMotionRelease(rel);
+    bindingBytes = JSON.stringify(rel, null, 1) + '\n';
+    fs.writeFileSync(path.join(cdir, 'release.json'), bindingBytes, { flag: 'wx' }); keep(path.join(cdir, 'release.json'));
+  } else {
+    // Dry-run tool only (no release context): a pre-release binding of everything this certificate is about.
+    const binding = { schema: 1, kind: 'motion-repair-binding', name, baselineSha256: snap.baselineSha256, publishId: snap.baseline.publishId, specSha256: snap.baseline.spec.sha256,
+      candidateSha256: repair.candidate.sha256, candidateSpecSha256: hashFile(candSpecPath), candidateScriptSha256: hashFile(candScriptPath), repairSha256: sha256(repairBytes),
+      changes: repair.changes.map((c) => ({ sceneId: c.sceneId, rawSha256: c.raw.sha256 })), profileSha256: sha256(profileBytes), scopePolicyHash: scope.policyHash, narration: { mode: 'visual-only' } };
+    bindingBytes = JSON.stringify(binding, null, 1) + '\n';
+    fs.writeFileSync(path.join(cdir, 'repair-binding.json'), bindingBytes); keep(path.join(cdir, 'repair-binding.json'));
+  }
   const after = statTree(snap.projectDir);
   const cert = {
     schema: 1, kind: 'motion-drift-certificate', engine: 'motion', ok: true, dry_run: false, noop: false, source_unchanged: diffTrees(repair.sourceBefore, after).length === 0,
     candidate, candidate_sha256: repair.candidate.sha256, candidate_script: candScriptPath, baseline_sha256: snap.baselineSha256,
     release_sha256: sha256(bindingBytes), profile_sha256: sha256(profileBytes),
-    inputs: { inputHash: sha256(canon(snap.assets.map((a) => [a.path, a.sha256]))), files: snap.assets.map((a) => ({ path: a.path, sha256: a.sha256, bytes: a.bytes, role: a.role })) },
+    inputs: { inputHash: certInputHash, files: snap.assets.map((a) => ({ path: a.path, sha256: a.sha256, bytes: a.bytes, role: a.role })) },
     scope: { frames: scope.frames, dirty: scope.dirty, protected: scope.protected, policyHash: scope.policyHash, body: scope.body, policy: scope.policy },
     control: { policy: 'exact', workers: repair.workers, framesCompared: pub.frames.length, framesEqual: pub.frames.length - controlCmp.video.differingFrames,
       timestampsEqual: controlCmp.video.ptsEqual, audioEqual: controlCmp.audio.pcmEqual && controlCmp.audio.packetPayloadEqual && controlCmp.audio.packetTimingEqual && controlCmp.audio.primingEqual,

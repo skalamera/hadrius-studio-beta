@@ -7,6 +7,7 @@ import { buildJobDetails, fingerprintOf, plainReason } from './jobs.mjs';
 import { confirmsProductionUiCodeChange } from './release-evidence.mjs';
 import { selectWeeklyJobs, selectedJob, SELECTION_POLICY } from './ui-selection.mjs';
 import {semanticRepairCheck} from './semantic-repair-proof.mjs';
+import { bindMotionPayload } from './motion-approval.mjs';
 
 /** Step reason codes that mean "the automation account could not see / load the recorded data", not UI drift. */
 export const ACCOUNT_CODES = Object.freeze(['record_not_visible', 'page_not_loaded', 'data_missing', 'page_error']);
@@ -238,7 +239,12 @@ export function prepareSubmissions({ summary, runDir, names = null, io, prsByNam
         row.verdict=prepJob.verdict??row.verdict;row.assessment=prepAssessment;
         row.automation={status:'automatically_repaired',reason:automatic.reason??null,candidate:automatic.result.candidate,
           sha256:automatic.result.sha256,verification:automatic.result.verification,automaticQa:automatic.result.automaticQa??null,
-          baselineDir:automatic.qa?.baselineDir??null};
+          baselineDir:automatic.qa?.baselineDir??null,...(automatic.engine==='motion'?{engine:'motion',result:automatic.result,coverage:automatic.coverage??null}:{})};
+      }else if(automatic?.engine==='motion'&&automatic.status!=='human_required'){
+        // A held Motion repair (M7): an operational hold, never a re-record post. Its plain-English reason is reported.
+        row.decision='skip';row.reason=automatic.reason??automatic.status;
+        row.automation={status:automatic.status,reason:automatic.reason??null,engine:'motion',message:automatic.message??null,coverage:automatic.coverage??null};
+        out.push(row);continue;
       }else if(automatic?.status==='evidence_pending'&&confirmedChangeNeedsPerson(automatic)){
         // A release-confirmed UI change the automatic repair positively could not handle (content blockers such as a
         // changed click target, a large redesign or narration naming a renamed label), on a healthy capture: a person
@@ -292,6 +298,7 @@ export function prepareSubmissions({ summary, runDir, names = null, io, prsByNam
           if (!ar?.candidate || !/^[0-9a-f]{64}$/.test(String(ar.sha256 || ''))) { row.decision = 'skip'; row.reason = 'no_certified_preview'; row.kind = row.payload.kind; out.push(row); continue; }
           row.payload.details.preview = { path: ar.candidate, sha256: ar.sha256, verification: ar.verification ?? null };
         }
+        if (row.automation?.engine === 'motion' && row.payload.kind === 'auto_update') bindMotionPayload(row.payload, row.automation, v.name);
         row.kind = row.payload.kind;
       } catch (e) { row.decision = 'skip'; row.reason = `payload_error:${String(e?.message || e).slice(0, 200)}`; }
     }

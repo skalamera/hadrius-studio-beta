@@ -79,6 +79,84 @@ An intentionally malformed candidate with screenshot bindings removed was reject
 bound same-picture candidate correctly supports narration/caption changes without replacing its source
 screenshot bytes. Do not weaken screenshot binding in response to that negative test.
 
+## Motion videos (M7): repair, approval, publish, promotion — OFF by default
+
+Motion videos (published from Studio with M6; `engine:"motion"`) have their own repair path. It is **dark
+by default** and runs only when BOTH settings are `1` (process env first, else the repo `.env`):
+
+```sh
+KBS_DRIFT_MOTION=1   # this feature (tools/drift/motion-setting.mjs)
+KBS_STUDIO_V2=1      # Motion Studio itself
+```
+
+With either unset, weekly automation, submission, the preview route and the executor are exactly the
+classic path (`automation.mjs` imports only the dependency-free setting reader and never loads the Motion
+modules; a Motion job reaching the executor is refused as `motion_drift_disabled`, never routed to the
+classic publisher). Never set `KBS_DRIFT_MOTION` without the owner's go-ahead for a pilot.
+
+What happens with the setting on:
+
+1. **Engine dispatch** (`motion-automation.mjs`, before the classic baseline registry/cache): the published
+   engine comes from the fresh shared library script (`settings.sharedScripts` / `deps.sharedScript`), never a
+   stale local `scripts/` copy. A video with no Motion evidence on this Mac and no shared record stays classic.
+   A Motion video with no fresh shared record holds (`motion_library_unavailable`).
+2. **Replay/structure preflight** against the video's own published baseline (M6 `baseline.json` + the
+   immutable `publish/<publishId>/inputs/` snapshot). The replayed local script may be the project form or the
+   shared-library form of the same script; anything else holds. Holds happen before routing and are never
+   `no_change` or human work.
+3. Detection, independent review, whole-batch selection and preparation are **unchanged**. For a video routed
+   to `automatic_repair`, the prepared selection becomes recapture changes joined by `motionSceneId`.
+4. **Exact policy, 4 workers** (owner decisions): the unchanged control render must decode-equal the published
+   MP4 (every frame, native PTS, audio packets, PCM) before the candidate is rendered; a renderer changed on this
+   Mac is requalified by that same control. The candidate replaces only the approved slides' fitted image/box
+   (M2 geometry); scope is derived from the player trace, never supplied by a caller.
+5. **Independent certificate** (`motion-qa.mjs`) re-decodes everything, checks every protected frame and the full
+   soundtrack, and writes `certify/release.json` — the exact bytes Approve binds (candidate SHA, spec/script,
+   every asset, profile, Drive file + base revision + md5, Pylon article base body + the one-video-src patch).
+6. **Retention**: `.drift-cache/automation/results/<inputKey>/<name>/motion-<key>/` holds `candidate.mp4`,
+   `verification.json`, `automatic-qa.json`, `certify/release.json`, `repair.json`, decoded evidence, both render
+   roots and `result.json` (file hashes). Resume reuses a result only if every byte, the certificate, the release
+   and the QA source version still match; otherwise it renders and certifies again. Nothing is in scratch.
+7. **Submit** (`weekly-submit.mjs` → `motion-approval.bindMotionPayload`): a strict `auto_update` job with
+   `details.execution.engine:"motion"`, `details.preview {path, sha256, verification, releaseSha256}` and a
+   fingerprint bound to the release, so new bytes or a new release never inherit an old approval. The Slack
+   text shows the release hash, “no article text changes”, and partial coverage (`N captured slides checked; M
+   drawn, not checked`). The pre-post live check (`live-check.mjs` → `motionPreviewBaseIsLive`) requires the
+   bound M6 baseline to be active and Drive to hold exactly the base md5 at the base revision.
+8. **Preview**: `/drift/jobs/:id/preview` serves a Motion job only through `resolveMotionPreviewFile` (MP4
+   container signature, regular file, no link, under `.drift-cache`, bytes = previewed SHA, release still bound).
+   Classic jobs keep the old resolver (whose PNG-only check still blocks classic MP4 previews; unchanged).
+9. **Execute** (human Approve required; `executor.mjs` engine branch → `motion-execute.mjs`): re-verify every
+   approved byte (no re-render, no TTS, no model), refuse if anything changed since certification (baseline,
+   project spec, shared script, Drive revision/md5, article bytes), stage the candidate under
+   `out/_motion/<name>/publish/<publishId>/candidate/`, take the M1 project reservation and publish through M6
+   `publishCertified` (journaled: Drive same file + previous revision kept forever, Pylon video src only, library,
+   bundle), check the readbacks, then `promoteCertified` — the **single promotion point** — installs the project
+   revision (M3), freezes `publish/<publishId>/inputs/` and activates `baseline.json`/`drive-live.json`. That
+   promoted state is what the next weekly run resolves. If promotion fails, the update stays published, the
+   prior baseline stays active, and the next repair of the video holds (`motion_baseline_stale`).
+10. **Undo** (`/drift/jobs/:id/rollback`, dispatched by the journal's engine): M6 `undoCertified` restores the
+   previous Drive revision (same file id), Pylon body, shared script, project revision and baseline/live files,
+   reporting per-destination conflicts instead of overwriting later edits. Only the Mac holding the journal can Undo.
+
+**Holds** (plain English in the report/Slack text; `motion-holds.mjs`). Examples:
+`motion_replay_prerequisite_unverified` (a copied/moved slide now plays after a later-recorded step — e.g. the
+real *Add a new employee in the People directory* video, slides s10/s11), `motion_structure_mismatch`,
+`motion_narration_repair_unsupported`, `motion_target_move_unsupported`, `motion_drawn_change_unproved`,
+`motion_control_not_baseline`, `motion_library_unavailable`, `motion_article_state_unavailable`,
+`motion_baseline_stale`, `motion_release_stale`, `motion_project_edited`. Holds stay out of the human queue.
+
+**Not supported (held):** narration repair (P9 deferred by the owner), Spanish videos
+(`motion_localized_baseline_mapping_required`), structural changes (added/removed/reordered slides),
+moving a highlight, and drawn slides — they are reported `drawn, not checked` and never repaired. A drawn
+slide on the same page as a changed slide makes the existing selection policy route the video to a person.
+Article videos also need the bridge to supply the Pylon article state (`deps.motion.articleState`); the
+scrubbed weekly child has none, so they hold `motion_article_state_unavailable` until that is wired.
+
+Tests (synthetic only): `tests/drift/motion-automation.test.mjs`, `motion-publish-drift.test.mjs`,
+`motion-e2e.test.mjs` (detection → repair → certificate → approval → publish → promotion → next run sees
+no change → Undo).
+
 ## Local visual candidate foundation
 
 This directory does **not** start the bridge, read `.env`, call providers, browse Academy, render, save shared scripts, or publish. Imports have no side effects.

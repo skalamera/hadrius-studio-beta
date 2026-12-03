@@ -40,6 +40,10 @@ export const MOTION_HOLD_CODES = Object.freeze([
   'motion_frame_coverage_missing', 'motion_frame_or_timing_evidence_invalid', 'motion_duplicate_frame_evidence',
   'motion_protected_frame_changed', 'motion_soundtrack_changed_or_unproved', 'motion_floor_unapproved', 'motion_candidate_not_adopted',
   'motion_workers_unpinned',
+  // weekly wiring / approval / publish / promotion (P7-P11, phase C)
+  'motion_narration_repair_unsupported', 'motion_target_move_unsupported', 'motion_capture_missing', 'motion_article_state_unavailable',
+  'motion_release_invalid', 'motion_release_stale', 'motion_project_edited', 'motion_preview_unbound', 'motion_drift_disabled',
+  'motion_publish_failed', 'motion_promotion_failed', 'motion_result_invalid',
 ]);
 /** Owner decision 2026-12-03: every probe/control/candidate render uses exactly this many workers (2 workers differed). */
 export const MOTION_WORKERS = 4;

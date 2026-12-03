@@ -141,6 +141,30 @@ const readBody = (req) => new Promise((resolve, reject) => {
   req.on('error', reject);
 });
 
+/** The exact article binding a certified (drift) publish may perform: ONE video src replaced, no text change. */
+export function certifiedArticleBinding(article, driveFileId) {
+  const state = articleState(article), plan = planVideoReplacement(state.body, { driveFileId });
+  const template = swapArticleTemplate({ article, state, plan }, null);
+  return { bodySha256: sha(state.body), published: !!state.published, pendingReview: !!state.pendingReview, pendingDraft: !!state.pendingDraft, patchSha256: sha(template.bodyHtml), mode: plan.mode };
+}
+
+/** publish/<publishId>/inputs/: the installed spec/script bytes, every asset and the renderer files, verified. */
+function writeInputsSnapshot({ name, jdir, installed, assets, inputsRoot, renderer }) {
+  const inputs = path.join(jdir, 'inputs'), prefix = `out/_motion/${name}/`;
+  fs.rmSync(inputs, { recursive: true, force: true });
+  const put = (logical, src) => { const dest = path.join(inputs, logical); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL); syncFile(dest); return dest; };
+  put(`${prefix}spec.json`, path.join(installed.dir, 'spec.json'));
+  put(`${prefix}script.json`, path.join(installed.dir, 'script.json'));
+  for (const a of assets) {
+    const dest = put(a.path, a.shared ? path.join(inputsRoot, a.path) : path.join(installed.dir, a.path.slice(prefix.length)));
+    if (sha256File(dest) !== a.sha256) throw new Error(`The published file ${a.path} changed while the drift baseline was being frozen.`);
+  }
+  for (const f of MOTION_RENDER_IDENTITY_FILES) put(f, path.join(inputsRoot, f));
+  if (rendererIdentity(inputs) !== renderer) throw new Error('The renderer files of the certified update are not the ones it was rendered with.');
+  const spec = JSON.parse(fs.readFileSync(path.join(inputs, prefix, 'spec.json'), 'utf8')), script = JSON.parse(fs.readFileSync(path.join(inputs, prefix, 'script.json'), 'utf8'));
+  if (canon(assetHashes(inputs, spec, script, path.join(inputs, prefix)).map((a) => [a.path, a.sha256])) !== canon(assets.map((a) => [a.path, a.sha256]))) throw new Error('The frozen drift baseline does not reference exactly the published files.');
+}
+
 export function createMotionPublisher(deps) {
   const { REPO_ROOT, studio, store } = deps;
   if (!REPO_ROOT || !studio || !store) throw new Error('createMotionPublisher needs REPO_ROOT, the bridge motion studio and a bundle store');
@@ -778,7 +802,7 @@ export function createMotionPublisher(deps) {
     walk('');
     return map;
   }
-  async function publishCertified({ name, jobId = null, publishId, reservation, control = {}, expected = {} } = {}) {
+  async function publishCertified({ name, jobId = null, publishId, reservation, control = {}, expected = {}, release = null, inputsRoot = null } = {}) {
     assertMotionName(name);
     if (!studio.holds?.(reservation) || reservation.id !== name) throw new Error('A certified publish needs the live reservation for this video. Nothing was published.');
     if (!reviewService) throw new Error('A certified publish needs the review service. Nothing was published.');
@@ -795,7 +819,9 @@ export function createMotionPublisher(deps) {
     if (expected.revision !== undefined && (expected.revision !== p.revision || expected.version !== p.version)) throw new Error('The project changed after the candidate was made. Nothing was published.');
     const built = libraryScriptFor(cSpec, cScript);
     if (!built.ok) throw new Error(`${built.problems.join(' ')} Nothing was published.`);
-    const assets = assetHashes(REPO_ROOT, cSpec, cScript, cdir);
+    // M7 drift: the candidate was rendered from a frozen repo-shaped root (renderer files + shared music); bind those.
+    if (inputsRoot !== null && (typeof inputsRoot !== 'string' || !path.isAbsolute(inputsRoot) || !fs.existsSync(inputsRoot))) throw new Error('The certified inputs are missing. Nothing was published.');
+    const assets = assetHashes(inputsRoot || REPO_ROOT, cSpec, cScript, cdir);
     const lang = cSpec.language === 'es' ? 'es' : 'en';
     if (lang !== 'en') throw new Error('A certified publish of a Spanish video is not supported. Nothing was published.');
     const shared = await library.get(name);
@@ -811,17 +837,26 @@ export function createMotionPublisher(deps) {
       if (!article || state.pendingDraft || state.pendingReview) throw new Error('The Pylon article is missing or has pending edits. Nothing was published.');
       swap = { article, state, plan: planVideoReplacement(state.body, { driveFileId: live.id }) };
     }
+    // M7 release binding: refuse if anything changed since certification (Drive revision, shared script, article bytes).
+    if (expected.driveRevisionId && live.headRevisionId !== expected.driveRevisionId) throw new Error('The video on Google Drive has a newer revision than the one the update was certified on. Nothing was published.');
+    if (expected.sharedFingerprint && sharedFingerprint(shared?.script) !== expected.sharedFingerprint) throw new Error('The shared script changed after the update was certified. Nothing was published.');
+    if (expected.article !== undefined) {
+      const bound = swap ? certifiedArticleBinding(swap.article, live.id) : null;
+      if (!!bound !== !!expected.article || (bound && (bound.bodySha256 !== expected.article.baseBodySha256 || bound.published !== expected.article.published || bound.patchSha256 !== expected.article.patchSha256 || String(swap.article.id) !== String(expected.article.articleId)))) throw new Error('The Pylon article is not the one the update was certified for. Nothing was published.');
+    }
+    if (expected.assets && canon(assets.map((a) => [a.path, a.sha256])) !== canon(expected.assets.map((a) => [a.path, a.sha256]))) throw new Error('The candidate files are not the certified ones. Nothing was published.');
     const head = await store.head(name);
     const bytes = fs.readFileSync(mp4), review = { sha256: mp4Sha, md5: crypto.createHash('md5').update(bytes).digest('hex'), bytes: bytes.length, duration: json(path.join(cdir, 'render.json'))?.duration ?? null };
     const journal = openMotionJournal(path.join(jdir, 'journal.json'), { now });
     const registerOperationId = journal.get('registerOperationId') || journal.set('registerOperationId', uuid());
-    for (const [k, v] of Object.entries({ schema: 1, kind: 'certified', publishId, jobId, name, owner: whoami, startedAt: now(), control: { sha256: mp4Sha, specVersion: specVersion(cText) } })) if (!journal.get(k)) journal.set(k, v);
+    for (const [k, v] of Object.entries({ schema: 1, kind: 'certified', publishId, jobId, name, owner: whoami, startedAt: now(), control: { sha256: mp4Sha, specVersion: specVersion(cText) },
+      ...(release ? { release } : {}), ...(inputsRoot ? { inputsRoot } : {}) })) if (!journal.get(k)) journal.set(k, v);
     const reg = reviewService.registerPublishedCandidate(name, { revision: p.revision, version: p.version, operationId: registerOperationId, publishId, reservation });
     journal.set('artifactId', reg.artifactId);
     const c = { name, baseName: name, english: true, lang, dir: p.dir, jdir, journal, job: null, publishId, jobId, frozen: path.join(jdir, `${name}.mp4`), stageDir: path.join(jdir, 'bundle-stage'),
       review, live, livePermissions, driveTitle: formatTitle(name), module: (await resolveModule(name, built.script)) || 'Other', title: built.script.title, swap, wantsArticle, plan: { output: wantsArticle ? 'video+article' : 'video', article: swap ? 'swap' : 'none' },
       template: swap ? swapArticleTemplate(swap, mp4Sha) : null, shared, script: built.script, projectScript: cScript, head, specVersion: specVersion(cText), specSha256: sha(cText),
-      assets, renderer: rendererIdentity(REPO_ROOT), reviewSha256: null, articleSha256: null, prevBaseline: p.baseline, prevOrigin: p.origin, publishedAt: now() };
+      assets, renderer: rendererIdentity(inputsRoot || REPO_ROOT), reviewSha256: null, articleSha256: null, prevBaseline: p.baseline, prevOrigin: p.origin, publishedAt: now() };
     try {
       // The candidate bundle carries M3's prepared edit state (next revision + its history), never the live review.json.
       freezeCommon(c, { mp4Source: mp4, inputs: () => {
@@ -886,6 +921,8 @@ export function createMotionPublisher(deps) {
         head: await store.head(name) };
       c.live = journal.get('drive')?.prevMd5 ? { md5Checksum: journal.get('drive').prevMd5, headRevisionId: journal.get('drive').prevRevisionId } : null;
       for (const r of bundlePaths(installed.dir)) { if (['baseline.json', LIVE_RECORD].includes(r)) continue; const dest = path.join(c.stageDir, r); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.copyFileSync(path.join(installed.dir, r), dest); }
+      // M7 drift: the immutable publish snapshot the NEXT drift run resolves (publish/<publishId>/inputs/, repo-shaped).
+      if (journal.get('inputsRoot')) writeInputsSnapshot({ name, jdir, installed, assets: cert.assets, inputsRoot: journal.get('inputsRoot'), renderer: cert.renderer });
       stageBaseline(c, { certified: true });
       journal.set('baselineSha256', sha(JSON.stringify(c.baseline, null, 2) + '\n'));
       journal.set('liveSha256', sha(JSON.stringify(c.live_record, null, 2) + '\n'));

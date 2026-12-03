@@ -40,8 +40,8 @@ export function fakeMp4(root, spec, { leakBodyFrames = [], pcm = 'pcm', keyShift
 }
 
 /** Rewrite the fixture's published MP4 (and its baseline/live records) to what the fake renderer makes. */
-export function makeRepairRepo() {
-  const fx = makeMotionRepo();
+export function makeRepairRepo(opts = {}) {
+  const fx = makeMotionRepo(opts);
   const snapRoot = fx.snap;
   const bytes = fakeMp4(snapRoot, fx.spec);
   fs.writeFileSync(fx.mp4Path, bytes);

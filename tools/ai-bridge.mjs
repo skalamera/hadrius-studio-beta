@@ -1165,8 +1165,13 @@ function driftExecDeps() {
     },
     slackThreadReply: slack ? (job, text) => slack.call('chat.postMessage', { channel: job.slack_channel, thread_ts: job.slack_ts, text, unfurl_links: false, unfurl_media: false }) : null,
     undoUrl: (job) => `${serviceUrlFrom(LIBRARY_URL).replace(/\/api\/studio-drift$/, '')}/api/studio-open?job=${job.id}`,
+    // M7 Motion drift (tools/drift/motion-execute.mjs): wired ONLY with KBS_DRIFT_MOTION=1 and KBS_STUDIO_V2=1. Off, a
+    // Motion job is refused (motion_drift_disabled) and never routed to the classic publisher.
+    ...(motionDriftOn() ? { motion: { repo: REPO_ROOT, publisher: motionPublish, studio: motionStudio, readShared: driftLibraryGet, projectState: (n) => motionReview.snapshot(n),
+      drive: createDriftDriveClient({ fetchAuthorized: googleDriveAuthorizedFetch }), pylon: { getArticle: (id) => pylonGetArticle(id) }, log: (m) => console.log(m) } } : {}),
   };
 }
+const motionDriftOn = () => repoEnv('KBS_DRIFT_MOTION') === '1' && repoEnv('KBS_STUDIO_V2') === '1';
 let driftExecRunning = false;
 async function runDriftJobPollOnce() {
   if (driftExecRunning) return { running: true, results: [] };
@@ -2561,7 +2566,12 @@ const server = http.createServer(async (req, res) => {
     try {
       const { job } = await driftJobs.get(driftPreviewMatch[1]);
       const p = job?.details?.preview;
-      const file = p?.path ? driftEvidenceFile(p.path) : null;
+      // A Motion job (M7) is served only through the strict MP4 resolver (bound video + release), only when Motion drift
+      // is on; classic jobs keep the existing path unchanged.
+      const motionJob = job?.details?.execution?.engine === 'motion';
+      const file = motionJob
+        ? (motionDriftOn() ? (await import('./drift/motion-approval.mjs')).resolveMotionPreviewFile(job, { roots: [path.join(REPO_ROOT, '.drift-cache')] })?.file ?? null : null)
+        : (p?.path ? driftEvidenceFile(p.path) : null);
       if (!file || !/\.mp4$/i.test(file)) return sendJson(res, 404, { ok: false, error: 'preview not on this machine' });
       const st = fs.statSync(file);
       const key = `${file}:${st.size}:${st.mtimeMs}`;
