@@ -64,7 +64,7 @@ body.sv main{padding:0}
 .sv-top{grid-area:top;display:flex;align-items:center;gap:10px;padding:8px 16px;background:#fff;border-bottom:1px solid var(--line);min-width:0}
 .sv-top > button{flex-shrink:0}
 .sv-top-review{flex:1;min-width:0;display:flex}
-#edPublish{flex-shrink:0}
+#edPublish,#edPubDetails{flex-shrink:0}
 .sv-chat-slot{grid-area:chat;padding:16px;gap:6px}
 .sv-chat-slot p{margin:0;line-height:1.45}
 .sv-chat-title{font-weight:700;color:var(--ink)}

@@ -326,6 +326,7 @@
     clearTimeout(pb.timer); clearInterval(pb.tick);
     try { $('#pbVideo').pause(); } catch { /* none */ }
     $('#pbSheet').hidden = true;
+    window.dispatchEvent(new Event('studio-publish-changed'));
     $('#edPublish')?.focus();
   }
 
@@ -426,5 +427,6 @@
     if (ed.busy) { toast?.('A render or a voicing is running. Publish it when that has finished.'); return; }
     open(ed.id);
   });
+  $('#edPubDetails')?.addEventListener('click', () => { const ed = window.studioEdit; if (ed?.id) open(ed.id); });
   window.studioPublish = { open, close, get state() { return pb.s; }, articleBlocks };
 })();

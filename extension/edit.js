@@ -163,8 +163,20 @@
     if (seen.outcome === 'converted' && typeof toast === 'function') toast('Converted. The published video has not changed.');
     clearInterval(ed.tick); ed.tick = setInterval(paintRender, 1000);
     paintRender();
+    refreshPublished(gen);
     await refreshVoice(gen);
   }
+  // Whether the current render is the published file (GET publish?light=1 reads only). Asked on open, after a render and
+  // when the Publish sheet closes; on the side panel (no Publish button) it is not asked.
+  async function refreshPublished(gen = ed.gen) {
+    if (!ed.id || !$('#edPublish')) return;
+    let l = null;
+    try { l = await ask(url(ed.id, '/publish?light=1')); } catch { l = null; }
+    if (!current(gen)) return;
+    ed.published = l?.published || null;
+    paintRender();
+  }
+  window.addEventListener('studio-publish-changed', () => { refreshPublished(); });
   // The narration notice and the quiet way in (GET revoice-all prices every voice; the lock decides which one shows).
   async function refreshVoice(gen = ed.gen) {
     if (!ed.id) return;
@@ -187,7 +199,7 @@
     clearTimeout(ed.voicePoll); ed.voicePoll = null;
     clearTimeout(ed.renderPoll); ed.renderPoll = null;
     try { ed.review?.dispose(); } catch { /* gone either way */ }
-    ed.review = null; ed.id = null; ed.voice = null; ed.rendering = false; ed.voicing = false;
+    ed.review = null; ed.id = null; ed.voice = null; ed.rendering = false; ed.voicing = false; ed.published = null;
     $('#edVoice').hidden = true;
     if ($('#pbSheet') && !$('#pbSheet').hidden) window.studioPublish?.close?.();
     const v = $('#edVideo'); try { v.pause(); } catch { /* none */ } v.removeAttribute('src'); v.hidden = true;
@@ -208,13 +220,23 @@
     const r = st.render, fresh = !!r && !r.stale, busy = !!st.review?.busy, uncertain = (st.review?.uncertain || []).length > 0;
     const pending = (st.review?.pending || []).length;
     const chip = $('#edChip');
-    chip.textContent = ed.rendering ? 'Rendering' : ed.voicing ? 'Voicing' : fresh ? 'Rendered' : r ? 'Changed since the render' : 'Not rendered yet';
-    chip.className = `ed-chip${fresh && !ed.rendering ? ' ok' : !fresh && r ? ' warn' : ''}`;
+    // Published = the current render is the exact file that is live (bridge: published.current, by SHA-256).
+    const live = fresh && !ed.rendering && !ed.voicing && ed.published?.current ? ed.published : null;
+    chip.textContent = ed.rendering ? 'Rendering' : ed.voicing ? 'Voicing' : live ? 'Published' : fresh ? 'Rendered' : r ? 'Changed since the render' : 'Not rendered yet';
+    chip.className = `ed-chip${live ? ' ok pub' : fresh && !ed.rendering ? ' ok' : !fresh && r ? ' warn' : ''}`;
+    chip.title = live ? `This exact video is published${live.publishedAt ? ` (${new Date(live.publishedAt).toLocaleString()}${live.by ? ` by ${live.by}` : ''})` : ''}.`
+      : ed.published && fresh ? 'An older version of this video is published. Publish this version to replace it.' : '';
     const btn = $('#edRender');
     btn.disabled = ed.rendering || ed.voicing || busy || uncertain || fresh;
     btn.textContent = ed.rendering ? 'Rendering…' : fresh ? 'This version is rendered' : 'Render this version';
     const pub = $('#edPublish');                                   // Studio page only
-    if (pub) { pub.disabled = !ed.id || ed.rendering || ed.voicing || busy; pub.title = pub.disabled ? 'Publish when the render or voicing has finished' : 'Review this exact video and what publishing changes, then publish it'; }
+    if (pub) {
+      pub.disabled = !ed.id || ed.rendering || ed.voicing || busy || !!live;
+      pub.textContent = live ? 'This version is published' : 'Publish…';
+      pub.title = live ? 'This exact video is already published. Edit it to publish a new version.' : pub.disabled ? 'Publish when the render or voicing has finished' : 'Review this exact video and what publishing changes, then publish it';
+    }
+    const det = $('#edPubDetails');                               // the published links and Unpublish stay reachable
+    if (det) det.hidden = !live;
     const video = $('#edVideo');
     if (fresh && !ed.rendering) {
       const src = `${BRIDGE}${url(ed.id, '/video.mp4')}?v=${enc(r.specVersion || st.version)}`;
@@ -254,6 +276,7 @@
     ed.rendering = false; clearTimeout(ed.renderPoll); ed.renderPoll = null;
     $('#edProgress').hidden = true;
     paintRender();
+    refreshPublished(gen);
     if (!ok) $('#edSaveText').textContent = 'This version was not rendered. The review above says why.';
   }
 

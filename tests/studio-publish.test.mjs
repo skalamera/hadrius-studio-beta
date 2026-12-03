@@ -330,6 +330,14 @@ test('Publish sheet: refusals, Claude drafts the article (text only), confirmati
   assert.equal(await studio.locator('#pbGo').isVisible(), false);
   assert.equal(await studio.locator('#pbUnpublish').isVisible(), true);
   await shots(studio, 'published');
+  // closing the sheet: the Editor says Published, the Publish button is inactive, and Details reopens the sheet
+  await studio.click('#pbClose');
+  await until(studio, () => document.querySelector('#edChip').textContent === 'Published');
+  assert.deepEqual(await studio.$eval('#edPublish', (b) => [b.textContent, b.disabled]), ['This version is published', true]);
+  assert.equal(await studio.locator('#edPubDetails').isVisible(), true);
+  await studio.screenshot({ path: path.join(process.env.HOME, '.hermes/cache/scratch/publish-editor-published.png') });
+  await studio.click('#edPubDetails');
+  await until(studio, () => !document.querySelector('#pbSheet').hidden && document.querySelector('#pbTitle').textContent === 'This version is published');
   // Unpublish: a confirmation naming what is undone, then the per-destination outcome
   await studio.click('#pbUnpublish');
   await until(studio, () => !document.querySelector('#pbAsk').hidden);

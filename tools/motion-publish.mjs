@@ -628,9 +628,19 @@ export function createMotionPublisher(deps) {
     }
   }
 
+  // The light status also says whether the current render on this Mac is the exact published file (the Editor's Published
+  // chip). Hashing reads the MP4 once per size+mtime; a stale render (edited since) is never "current".
+  const shaCache = new Map();
+  function renderedSha(p) {
+    if (!p?.baseline || !p.render || p.render.specVersion !== p.version) return null;
+    let st; try { st = fs.statSync(p.mp4); } catch { return null; }
+    const key = `${st.size}:${st.mtimeMs}`, hit = shaCache.get(p.mp4);
+    if (hit?.key === key) return hit.sha;
+    try { const s = sha(fs.readFileSync(p.mp4)); shaCache.set(p.mp4, { key, sha: s }); return s; } catch { return null; }
+  }
   async function status(name, { light = false } = {}) {
     const p = project(name);
-    if (light) return { ok: true, enabled: true, revision: p?.revision ?? null, job: publicJob(name), published: published(p, null), interrupted: readInterrupted(name) };
+    if (light) { const s = renderedSha(p); return { ok: true, enabled: true, revision: p?.revision ?? null, job: publicJob(name), published: published(p, s ? { sha256: s } : null), interrupted: readInterrupted(name) }; }
     const f = await preflight(name);
     const manifest = f.reviewManifest;
     return { ok: true, enabled: true, id: name, revision: f.p.revision, version: f.p.version, ready: !f.refusals.length && !!f.review && !!manifest, refusals: f.refusals,
