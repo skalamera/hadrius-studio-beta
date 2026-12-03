@@ -603,6 +603,7 @@ function renderPylonArticles() {
   const prevScrollTop = scrollTarget ? scrollTarget.scrollTop : 0;
 
   listEl.innerHTML = '';
+  window.studioRenderRecent?.(q);   // the Studio page's Library only: Recent videos above the modules (studio-mode.js)
 
   const uniqueCollections = new Map();
   if (pylon?.modules) {
@@ -703,6 +704,7 @@ function renderPylonArticles() {
     if (!visibleArticles.length) {
       moduleBody.innerHTML = `<div class="item muted">${motionMap ? 'No videos in this module yet.' : 'No articles in this collection yet.'}</div>`;
     } else {
+      moduleBody.insertAdjacentHTML('beforeend', window.studioTimeHead?.() || '');   // Created / Updated (Studio Library only)
       for (const article of visibleArticles) {
         const item = document.createElement('div');
         item.className = 'pylon-article-item';
@@ -726,6 +728,7 @@ function renderPylonArticles() {
           ${kindHtml}
           <span class="badge draft" title="This video has no Pylon article yet">No article</span>
           ${editBtnHtml}
+          ${window.studioTimeCols?.(article, isMotion) || ''}
         ` : `
           <a href="#" class="pylon-article-title"><img class="pylon-article-badge" src="icons/status/pylon-connected.svg" alt="Pylon">${esc(cleanTitle)}</a>
           ${kindHtml}
@@ -733,6 +736,7 @@ function renderPylonArticles() {
           ${driftBadgeHtml(article.linkedScript)}
           ${driveLinkHtml}
           ${loadBtnHtml}${editBtnHtml}
+          ${window.studioTimeCols?.(article, isMotion) || ''}
         `;
         item.querySelector('.pylon-article-title').onclick = (e) => {
           e.preventDefault();

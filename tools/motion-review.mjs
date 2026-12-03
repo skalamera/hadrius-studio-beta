@@ -159,7 +159,9 @@ export function commitProject(dir, before, spec, script, { history = true, meta 
 
 // review.json alone (receipts, the advanced allocator): never a revision change.
 const writeMeta = (dir, meta) => put(path.join(dir, 'review.json'), meta);
-function withReceipt(meta, operationId, receipt) {
+// Every receipt written by a review created with deps.whoami also names who did it (`by`, this Mac's user, the same name
+// the publisher records); createMotionReview shadows withReceipt with that stamp. Older receipts have no `by`.
+function addReceipt(meta, operationId, receipt) {
   const m = structuredClone(meta);
   m.operations = { ...m.operations, [operationId]: receipt };
   const keys = Object.keys(m.operations);
@@ -276,6 +278,8 @@ export function createMotionReview(deps) {
   const nameExists = deps.nameExists || (() => false);
   const safeName = deps.safeName || safeFolderName;
   const now = deps.now || (() => new Date().toISOString());
+  const author = typeof deps.whoami === 'function' ? deps.whoami : () => deps.whoami || null;
+  const withReceipt = (meta, operationId, rec) => { const by = author(); return addReceipt(meta, operationId, by ? { ...rec, by } : rec); };
   const newId = deps.uuid || (() => crypto.randomUUID());
   const abs = (p) => (path.isAbsolute(p) ? p : path.resolve(REPO_ROOT, p));
   const relRepo = (p) => path.relative(REPO_ROOT, p).split(path.sep).join('/');

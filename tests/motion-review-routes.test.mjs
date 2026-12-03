@@ -98,7 +98,7 @@ async function app(t, over = {}) {
   const review = createMotionReview({ studio, REPO_ROOT: root, enabled: over.enabled || (() => true), voiceLine: fakeVoice(state),
     duration: async () => { if (state.durationFails) throw new Error('no duration'); return 2.5; },
     verifyRender: async (f) => { verified.push(f); return { ok: true, duration: 9 }; },
-    imageSize: () => ({ width: 1600, height: 900 }), nameExists: over.nameExists || (() => false) });
+    imageSize: () => ({ width: 1600, height: 900 }), nameExists: over.nameExists || (() => false), ...(over.whoami ? { whoami: over.whoami } : {}) });
   const server = http.createServer(async (req, res) => { const u = new URL(req.url, 'http://x'); if (await review.handle(req, res, u)) return; studio.handle(req, res, u); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(async () => { await new Promise((r) => server.close(r)); fs.rmSync(root, { recursive: true, force: true }); });
@@ -124,6 +124,18 @@ test('GET adds script, costs, revision, history and review state to the M1 shape
   assert.deepEqual(g.history, { canUndo: false, count: 0 });
   assert.deepEqual(g.review, { busy: null, error: null, pending: [], uncertain: [], drawn: [] });
   assert.equal(g.save, null);
+});
+
+test('receipts name who made the change when the review knows this Mac\'s user (whoami); without it they stay as before', async (t) => {
+  const a = await app(t, { whoami: 'tester' });
+  const r = await a.edit((s) => { s.scenes[1].narration = 'One, by tester.'; });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const ops = Object.values(JSON.parse(fs.readFileSync(path.join(a.dir, 'review.json'), 'utf8')).operations);
+  assert.equal(ops.length, 1); assert.equal(ops[0].kind, 'edit'); assert.equal(ops[0].by, 'tester'); assert.equal(typeof ops[0].at, 'string');
+  const b = await app(t);
+  assert.equal((await b.edit((s) => { s.scenes[1].narration = 'One, anonymous.'; })).status, 200);
+  const old = Object.values(JSON.parse(fs.readFileSync(path.join(b.dir, 'review.json'), 'utf8')).operations);
+  assert.equal(old.length, 1); assert.equal('by' in old[0], false);
 });
 
 test('spec edit saves the paired script, history and a new revision; stale tokens and forged fields change nothing', async (t) => {

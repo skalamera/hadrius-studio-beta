@@ -138,6 +138,8 @@ window.studioDraftReady = (id, recId) => {
     openDraft(id).catch((e) => toast(`The draft could not be opened: ${e.message}`));
   }, 0);
 };
+// The Library's Recent videos: a draft opens in the Editor exactly as when its build finishes (no New video frame is touched).
+window.studioOpenDraft = (id) => { openDraft(id).catch((e) => toast(`The draft could not be opened: ${e.message}`)); };
 window.studioOpenVideo = (name, title) => {
   if (!window.studioEdit?.enabled) { toast('The Editor is still starting. Try again in a moment.'); return; }
   window.studioEdit.open(name, title);

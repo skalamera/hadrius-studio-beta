@@ -22,6 +22,7 @@ import { createDeckStudio } from './deck-studio.mjs';
 import { createMotionStudio, freshElevenLabsCredits } from './motion-studio.mjs';
 import { createMotionReview, pngSize } from './motion-review.mjs';
 import { createMotionOpen } from './motion-open.mjs';
+import { createMotionRecent } from './motion-recent.mjs';
 import { createMotionChat } from './motion-chat.mjs';
 import { createMotionPublisher, originRecord } from './motion-publish.mjs';
 import { createMotionBundleAdapter } from './motion-bundle.mjs';
@@ -417,6 +418,7 @@ async function libraryGetByName(name) {
 async function buildArticleScriptIndex(articles = []) {
   const index = new Map();
   const titleIndex = new Map();
+  const libraryUpdated = new Map();   // shared library updated_at by script name (already in the list answer)
   const scriptsDir = path.join(REPO_ROOT, 'scripts');
   if (fs.existsSync(scriptsDir)) {
     for (const f of fs.readdirSync(scriptsDir)) {
@@ -441,6 +443,7 @@ async function buildArticleScriptIndex(articles = []) {
         const sName = item.name;
         if (!sName || isInternalRecord(sName)) continue;
         const entry = { scriptName: sName, driveVideoUrl: item.driveVideoUrl || null };
+        if (item.updated_at) libraryUpdated.set(sName, { at: item.updated_at, by: item.updated_by || null });
         if (item.title) {
           const slug = candSlug(item.title);
           if (!titleIndex.has(slug)) titleIndex.set(slug, entry);
@@ -461,6 +464,10 @@ async function buildArticleScriptIndex(articles = []) {
         index.set(artId, match);
       }
     }
+  }
+  for (const entry of new Set([...index.values(), ...titleIndex.values()])) {
+    const lib = libraryUpdated.get(entry.scriptName);
+    entry.libraryUpdatedAt = lib?.at || null; entry.libraryUpdatedBy = lib?.by || null;
   }
 
   return index;
@@ -2271,7 +2278,7 @@ const motionStudio = createMotionStudio({
 // same studio gate (main plan §10.2). Mounted before motionStudio.handle; anything it does not own falls through to M1.
 // Save is local only: a draft name already used by a local script (scripts/<name>.script.json) is refused, never overwritten.
 const motionReview = createMotionReview({
-  studio: motionStudio, REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1',
+  studio: motionStudio, REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI,   // receipts name who (Library Updated by)
   nameExists: (name) => fs.existsSync(path.join(REPO_ROOT, 'scripts', `${name}.script.json`)),
 });
 // M4 Edit tab (tools/motion-open.mjs): GET/POST /motion/open and GET/POST /motion/:id/revoice-all, sharing the one studio
@@ -2303,6 +2310,9 @@ const motionOpen = createMotionOpen({
   getScript: motionSavedScript, voices: motionVoiceList, defaultVoice: DEFAULT_NARRATION_VOICE, fetchRecording: fetchRecordingFromDrive,
   bundle: createMotionBundleAdapter({ store: motionBundleStore, configured: googleDriveConfigured }), originOf: (shared) => originRecord(shared),
 });
+// Library (tools/motion-recent.mjs): GET /motion/recent (Recently recorded) and GET /motion/times (Created / Updated
+// columns). Reads only: stat() and small JSON files under out/_motion, out/_recordings and scripts/; nothing is written.
+const motionRecent = createMotionRecent({ REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI });
 // M5 chat (tools/motion-chat.mjs): describe -> clarify -> grounded plan -> approve -> Hadrius Academy capture -> M2 build
 // -> M3 review, and the per-slide visual chat. Every Claude call is the Claude CLI pinned to claude-opus-5-5 at high
 // effort (owner decision, main plan 10.1 item 8): runClaude strict, no Codex/Agy fallback; the controller also refuses any
@@ -2411,6 +2421,7 @@ const server = http.createServer(async (req, res) => {
   if (u.pathname === '/connectors' || u.pathname.startsWith('/connectors/')) return connectors.handle(req, res, u);
   if (u.pathname === '/decks' || u.pathname.startsWith('/decks/')) return deckStudio.handle(req, res, u);
   if (u.pathname === '/motion' || u.pathname.startsWith('/motion/')) {
+    if (motionRecent.owns(u)) return motionRecent.handle(req, res, u);      // GET /motion/recent, /motion/times (Library, reads only)
     if (motionChat.owns(u)) return motionChat.handle(req, res, u);          // /motion/chat/** and /motion/:id/slides/:sceneId/chat (M5)
     if (motionOpen.owns(u)) return motionOpen.handle(req, res, u);          // /motion/open and /motion/:id/revoice-all (M4)
     if (await motionOpen.guard(req, res, u)) return undefined;              // whole-video voicing hold, narration lock
@@ -3657,6 +3668,7 @@ const server = http.createServer(async (req, res) => {
             return {
               id: article.id, title: article.title, url: pylonArticleUrl(article), isPublished: !!article.is_published,
               visibility: article.visibility_config?.visibility || 'internal_only', updatedAt: article.last_edited_at || article.created_at,
+              createdAt: article.created_at || null, editedAt: article.last_edited_at || null, libraryUpdatedAt: linked?.libraryUpdatedAt || null, libraryUpdatedBy: linked?.libraryUpdatedBy || null,
               linkedScript: linked?.scriptName || null,
               driveVideoUrl: linked?.driveVideoUrl || null
             };

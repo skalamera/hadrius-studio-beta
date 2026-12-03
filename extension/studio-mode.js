@@ -105,14 +105,18 @@
     sp.openVideo = (name, title) => { const p = parentStudio(); if (typeof p?.studioOpenVideo !== 'function') return false; p.studioOpenVideo(name, title); return true; };
     // One list of videos: the Recorded tab's articles plus the Motion projects on this Mac, each badged Classic or
     // Motion (renderPylonArticles reads window.studioLibraryMotion). GET /motion/open only reads.
+    sp.openDraft = (id) => { const p = parentStudio(); if (typeof p?.studioOpenDraft !== 'function') return false; p.studioOpenDraft(id); return true; };
+    // Recent videos (GET /motion/recent) and the Created / Updated columns (GET /motion/times): both only read. A bridge
+    // without them (or with Motion off) leaves the section and the columns out rather than showing anything wrong.
+    const getJson = async (p) => { try { const r = await fetch(`${BRIDGE}${p}`); return r.ok ? await r.json() : null; } catch (_) { return null; } };
     window.studioLibraryRefresh = async () => {
-      try {
-        const r = await fetch(`${BRIDGE}/motion/open`);
-        const d = r.ok ? await r.json() : null;
-        if (d?.enabled !== true) return;
-        window.studioLibraryMotion = new Map((d.items || []).map((it) => [String(it.id).toLowerCase(), it]));
-        renderPylonArticles();
-      } catch (_) { /* the bridge is down: the articles still show, all as Classic */ }
+      const [open, recent, times] = await Promise.all([getJson('/motion/open'), getJson('/motion/recent?limit=5'), getJson('/motion/times')]);
+      if (open?.enabled !== true) return;                     // the bridge is down or Motion is off: the articles show as Classic
+      window.studioLibraryMotion = new Map((open.items || []).map((it) => [String(it.id).toLowerCase(), it]));
+      window.studioLibraryRecent = recent?.enabled === true && Array.isArray(recent.items) ? recent.items : null;
+      window.studioLibraryTimes = times?.enabled === true && times.items && typeof times.items === 'object'
+        ? new Map(Object.entries(times.items).map(([k, v]) => [k.toLowerCase(), v])) : null;
+      renderPylonArticles();
     };
     window.studioLibraryRefresh();
   }
@@ -168,4 +172,110 @@
       openDriftUpdates();
     } else if (embed === 'newvideo') sp.newVideo().catch((e) => status(`The recording could not be read: ${e?.message || e}`));
   });
+})();
+
+// ---------------------------------------------------------------- Library: Recent videos + Created / Updated columns
+// Only in the Studio page's Library (studio-mode.js sets studioLibraryRecent / studioLibraryTimes from GET /motion/recent
+// and GET /motion/times); the side panel's Recorded tab never has them, so nothing here runs there.
+(() => {
+  const DAY = 864e5;
+  const t = (v) => { const n = Date.parse(v || ''); return Number.isFinite(n) ? n : null; };
+  const full = (n) => new Date(n).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  // '5 minutes ago' / '2 hours ago' today, 'Yesterday', otherwise 'Dec 2, 2026'; null -> '—'
+  function when(v, now = Date.now()) {
+    const n = t(v);
+    if (n == null) return { text: '—', title: 'Not known' };
+    const d = new Date(n), today = new Date(now); today.setHours(0, 0, 0, 0);
+    let text;
+    if (n >= today.getTime()) {
+      const min = Math.max(0, Math.round((now - n) / 6e4));
+      text = min < 1 ? 'Just now' : min < 60 ? `${min} minute${min === 1 ? '' : 's'} ago` : `${Math.floor(min / 60)} hour${Math.floor(min / 60) === 1 ? '' : 's'} ago`;
+    } else if (n >= today.getTime() - DAY) text = 'Yesterday';
+    else text = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    return { text, title: full(n) };
+  }
+  // A person as the files name them (a Mac / library user name); the short form drops an email domain.
+  const who = (name) => (typeof name === 'string' && name.trim() ? { short: name.trim().split('@')[0], full: name.trim() } : null);
+  const whoTitle = (p, thisMac) => (p ? `${p.full}${thisMac ? " (this Mac's user)" : ''}` : '');
+  // Created / Updated for one Library row. Motion: the project's own times (GET /motion/times). Classic: Created = the
+  // earliest of the local script's first recording/creation and the Pylon article's created_at; Updated = the latest of
+  // the local script's last save, the shared library's updated_at (by its updated_by) and the article's last edit.
+  function rowTimes(article, isMotion) {
+    const T = window.studioLibraryTimes;
+    const mine = article?.linkedScript && T ? T.get(String(article.linkedScript).toLowerCase()) || null : null;
+    if (isMotion || article?.motionOnly) return { createdAt: mine?.createdAt || null, createdBy: mine?.createdBy || null, createdThisMac: !!mine?.recordedByThisMac && mine?.createdBy === mine?.recordedBy,
+      updatedAt: mine?.updatedAt || null, updatedBy: mine?.updatedBy || null };
+    const created = [[t(mine?.createdAt), mine?.createdBy, !!mine?.recordedByThisMac], [t(article?.createdAt), null, false]].filter(([n]) => n != null).sort((a, b) => a[0] - b[0])[0];
+    const updated = [[t(mine?.updatedAt), null], [t(article?.libraryUpdatedAt), article?.libraryUpdatedBy || null], [t(article?.editedAt), null]].filter(([n]) => n != null).sort((a, b) => b[0] - a[0])[0];
+    return { createdAt: created ? new Date(created[0]).toISOString() : null, createdBy: created?.[1] || null, createdThisMac: !!created?.[2],
+      updatedAt: updated ? new Date(updated[0]).toISOString() : null, updatedBy: updated?.[1] || null };
+  }
+  function cell(cls, label, at, by, thisMac) {
+    const w = when(at), p = who(by);
+    const title = at ? `${label} ${w.title}${p ? ` by ${whoTitle(p, thisMac)}` : ''}` : `${label}: not known`;
+    return `<span class="lib-time ${cls}" title="${esc(title)}"><span class="lib-when">${esc(w.text)}</span>${p ? `<span class="lib-by">${esc(p.short)}</span>` : ''}</span>`;
+  }
+  window.studioTimeCols = (article, isMotion) => {
+    if (!(window.studioLibraryTimes instanceof Map)) return '';
+    const r = rowTimes(article, isMotion);
+    return cell('created', 'Created', r.createdAt, r.createdBy, r.createdThisMac) + cell('updated', 'Updated', r.updatedAt, r.updatedBy, false);
+  };
+  window.studioTimeHead = () => (window.studioLibraryTimes instanceof Map
+    ? '<div class="lib-cols-head" aria-hidden="true"><span class="lib-time created">Created</span><span class="lib-time updated">Updated</span></div>' : '');
+
+  const articleFor = (id) => {
+    const key = String(id).toLowerCase();
+    for (const m of Object.values(pylon?.modules || {})) for (const a of m?.articles || []) if (a.linkedScript && String(a.linkedScript).toLowerCase() === key) return a;
+    return null;
+  };
+  // The section above the module groups: the 5 videos recorded or edited most recently on this Mac.
+  window.studioRenderRecent = (q) => {
+    const list = $('#pylonModules');
+    let host = $('#studioRecent');
+    const items = window.studioLibraryRecent;
+    if (!Array.isArray(items) || !list) { host?.remove(); return; }
+    const visible = items.filter((it) => !q || String(it.title || it.id).toLowerCase().includes(q));
+    if (q && !visible.length) { host?.remove(); return; }
+    if (!host) { host = document.createElement('section'); host.id = 'studioRecent'; host.className = 'module studio-recent'; }
+    list.before(host);
+    host.innerHTML = `<div class="module-head recent-head"><div><h2>Recent videos</h2><p class="recent-sub">Recorded or edited most recently on this Mac</p></div></div><div class="module-body"></div>`;
+    const body = host.querySelector('.module-body');
+    if (!visible.length) { body.innerHTML = '<div class="item muted recent-empty">Nothing recorded on this Mac yet.</div>'; return; }
+    body.insertAdjacentHTML('beforeend', window.studioTimeHead());
+    for (const it of visible) {
+      const row = document.createElement('div');
+      row.className = 'recent-item';
+      row.dataset.id = it.id; row.dataset.kind = it.kind;
+      const motion = it.engine === 'motion';
+      const art = it.published === null ? articleFor(it.id) : null;
+      const state = it.kind === 'draft' ? ['draft', 'Draft — not saved', 'Made on this Mac and not saved yet']
+        : (it.published === true || art?.isPublished) ? ['published', 'Published', 'Published']
+        : ['saved', 'Saved on this Mac', 'Saved on this Mac, not published'];
+      const act = when(it.lastActivityAt), verb = it.lastActivity === 'edited' ? 'Edited' : 'Recorded';
+      // a classic script's last edit is credited by the shared library's updated_by when that save is the same one
+      let by = it.lastActivityBy || null;
+      if (!by && it.kind === 'classic' && it.lastActivity === 'edited' && art?.libraryUpdatedBy && Math.abs((t(art.libraryUpdatedAt) ?? 0) - (t(it.lastActivityAt) ?? 1e15)) <= 5000) by = art.libraryUpdatedBy;
+      const p = who(by), thisMac = it.lastActivity === 'recorded' && it.recordedByThisMac;
+      const actTitle = `${verb} ${act.title}${p ? ` by ${whoTitle(p, thisMac)}` : ''}`;
+      const times = window.studioLibraryTimes instanceof Map ? cell('created', 'Created', it.createdAt, it.createdBy, it.recordedByThisMac && it.createdBy === it.recordedBy) + cell('updated', 'Updated', it.updatedAt, it.updatedBy, false) : '';
+      row.innerHTML = `
+        <span class="badge video-kind ${motion ? 'motion' : 'classic'}" title="${motion ? 'A Motion video on this Mac' : 'Made with the classic engine'}">${motion ? 'Motion' : 'Classic'}</span>
+        <div class="recent-main">
+          <a href="#" class="recent-title" title="Open in the Editor">${esc(formatHumanTitle(it.title || it.id))}</a>
+          <span class="recent-meta">${it.module ? `<span class="recent-module">${esc(it.module)}</span> · ` : ''}<span class="recent-when" title="${esc(actTitle)}">${verb}${p ? ` by ${esc(p.short)}` : ''} · ${esc(act.text)}</span></span>
+        </div>
+        <span class="badge recent-state ${state[0]}" title="${esc(state[2])}">${esc(state[1])}</span>
+        <button type="button" class="recent-open" title="${it.kind === 'draft' ? 'Open this draft in the Editor' : 'Open this video in the Editor'}">Open</button>
+        ${times}`;
+      const open = (e) => {
+        e.preventDefault();
+        if (it.kind === 'draft') { if (!window.studioPanel?.openDraft?.(it.id)) toast('The Editor could not be reached. Reload the Studio page.'); return; }
+        window.studioEdit?.open(it.id, formatHumanTitle(it.title || it.id));   // the ✎ Edit path
+      };
+      row.querySelector('.recent-open').onclick = open;
+      row.querySelector('.recent-title').onclick = open;
+      body.appendChild(row);
+    }
+  };
+  window.studioWhen = when;
 })();
