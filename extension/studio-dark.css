@@ -655,6 +655,7 @@ html[data-theme=dark] body.studio-embed-library .recent-title:hover{color:#98b5f
 html[data-theme=dark] body.studio-embed-library .recent-meta{color:var(--muted)}
 html[data-theme=dark] body.studio-embed-library .badge.recent-state.saved{background:#26242d;color:#a19dae}
 html[data-theme=dark] body.studio-embed-library .badge.recent-state.draft{background:#342914;color:#f7d097}
+html[data-theme=dark] body.studio-embed-library .badge.recent-state.pylon-draft{background:#1a1434;color:#aba6e7}
 html[data-theme=dark] body.studio-embed-library .recent-open{background:#1f1e25;border:1px solid var(--purple-border);color:var(--purple2)}
 html[data-theme=dark] body.studio-embed-library .recent-open:hover{background:var(--purple-soft)}
 html[data-theme=dark] body.studio-embed-updates #driftUpdatesModal{background:none}

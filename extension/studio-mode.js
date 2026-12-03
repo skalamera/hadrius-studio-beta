@@ -247,10 +247,15 @@
       row.className = 'recent-item';
       row.dataset.id = it.id; row.dataset.kind = it.kind;
       const motion = it.engine === 'motion';
-      const art = it.published === null ? articleFor(it.id) : null;
+      // "Published" means live in Pylon: Studio uploads the video and leaves its Pylon article as a draft, so the article's
+      // own state decides. Without a linked article, a Studio publish (video only) counts as published.
+      const art = it.kind === 'draft' ? null : articleFor(it.id);
       const state = it.kind === 'draft' ? ['draft', 'Draft — not saved', 'Made on this Mac and not saved yet']
-        : (it.published === true || art?.isPublished) ? ['published', 'Published', 'Published']
-        : ['saved', 'Saved on this Mac', 'Saved on this Mac, not published'];
+        : art ? (art.isPublished ? ['published', 'Published', 'Published in Pylon']
+          : it.published === true ? ['pylon-draft', 'Pylon draft', 'The video is uploaded, but its Pylon article is still a draft. Publish the article in Pylon to make it live.']
+            : ['saved', 'Pylon draft', 'Its Pylon article is a draft'])
+          : it.published === true ? ['published', 'Published', 'Published by Studio (video only, no Pylon article)']
+            : ['saved', 'Saved on this Mac', 'Saved on this Mac, not published'];
       const act = when(it.lastActivityAt), verb = it.lastActivity === 'edited' ? 'Edited' : 'Recorded';
       // a classic script's last edit is credited by the shared library's updated_by when that save is the same one
       let by = it.lastActivityBy || null;

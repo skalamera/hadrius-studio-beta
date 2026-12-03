@@ -69,6 +69,7 @@ body.studio-embed-library .recent-meta{font-size:11px;color:var(--muted);overflo
 body.studio-embed-library .badge.recent-state{flex-shrink:0;margin-left:0;white-space:nowrap}
 body.studio-embed-library .badge.recent-state.saved{background:#edf2f0;color:#4b5a55}
 body.studio-embed-library .badge.recent-state.draft{background:#fff7e6;color:#9a5b00}
+body.studio-embed-library .badge.recent-state.pylon-draft{background:#ede9fe;color:#4338ca}
 body.studio-embed-library .recent-open{flex-shrink:0;padding:5px 12px;font-size:10.5px;font-weight:600;background:#fff;border:1px solid var(--purple-border);border-radius:6px;color:var(--purple2);white-space:nowrap;cursor:pointer}
 body.studio-embed-library .recent-open:hover{background:var(--purple-soft)}
 /* narrower Studio widths: the Created column goes first, then Updated */

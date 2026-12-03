@@ -638,10 +638,28 @@ export function createMotionPublisher(deps) {
     if (hit?.key === key) return hit.sha;
     try { const s = sha(fs.readFileSync(p.mp4)); shaCache.set(p.mp4, { key, sha: s }); return s; } catch { return null; }
   }
+  // Studio uploads the video and creates or updates the Pylon article as a DRAFT; the article goes live only when someone
+  // publishes it in Pylon. The light status says which (one Pylon read per article, cached 60 s; unknown on any error).
+  const articleLive = new Map();
+  async function pylonLive(p) {
+    const id = p?.baseline?.pylon?.articleId;
+    if (!id || !pylon?.getArticle) return null;
+    const hit = articleLive.get(id);
+    if (hit && Date.now() - hit.at < 60000) return hit.live;
+    let live = null;
+    try { const a = await pylon.getArticle(id); live = a ? articleState(a).published : null; } catch { live = null; }
+    articleLive.set(id, { at: Date.now(), live });
+    return live;
+  }
   async function status(name, { light = false } = {}) {
     const p = project(name);
-    if (light) { const s = renderedSha(p); return { ok: true, enabled: true, revision: p?.revision ?? null, job: publicJob(name), published: published(p, s ? { sha256: s } : null), interrupted: readInterrupted(name) }; }
+    if (light) {
+      const s = renderedSha(p), pub = published(p, s ? { sha256: s } : null);
+      if (pub) pub.article = p.baseline?.pylon?.articleId ? { live: await pylonLive(p) } : null;   // null = video only, no article
+      return { ok: true, enabled: true, revision: p?.revision ?? null, job: publicJob(name), published: pub, interrupted: readInterrupted(name) };
+    }
     const f = await preflight(name);
+    if (f.published) f.published = { ...f.published, article: f.p.baseline?.pylon?.articleId ? { live: await pylonLive(f.p) } : null };
     const manifest = f.reviewManifest;
     return { ok: true, enabled: true, id: name, revision: f.p.revision, version: f.p.version, ready: !f.refusals.length && !!f.review && !!manifest, refusals: f.refusals,
       confirm: f.confirm.map(({ code, message, token }) => ({ code, message, token: token || null })), notices: f.notices, drawn: f.drawn,

@@ -36,6 +36,8 @@ const RECENT = [
     recordedBy: null, recordedByThisMac: false, createdBy: null, updatedBy: 'ben', published: null, open: { editor: 'Saved' }, lastActivity: 'edited', lastActivityAt: at(NOW - HOUR), lastActivityBy: 'ben' },
   { id: 'Classic-One', kind: 'classic', engine: 'classic', title: 'Classic one', module: 'Testing program', recordedAt: at(NOW - 3 * DAY), createdAt: at(NOW - 9 * DAY), updatedAt: at(NOW - 3 * DAY),
     recordedBy: 'stephen', recordedByThisMac: true, createdBy: null, updatedBy: null, published: null, open: { editor: 'Classic-One' }, lastActivity: 'recorded', lastActivityAt: at(NOW - 3 * DAY), lastActivityBy: 'stephen' },
+  { id: 'Uploaded', kind: 'saved', engine: 'motion', title: 'Uploaded video', module: 'Marketing', recordedAt: at(NOW - 30 * DAY), createdAt: at(NOW - 30 * DAY), updatedAt: at(NOW - 30 * DAY),
+    recordedBy: null, recordedByThisMac: false, createdBy: null, updatedBy: null, published: true, open: { editor: 'Uploaded' }, lastActivity: 'edited', lastActivityAt: at(NOW - 30 * DAY), lastActivityBy: null },
 ];
 const TIMES = {
   Saved: { kind: 'saved', createdAt: at(NOW - 20 * DAY), updatedAt: at(NOW - HOUR), recordedAt: at(NOW - 20 * DAY), createdBy: null, updatedBy: 'ben', recordedBy: null, recordedByThisMac: false },
@@ -47,6 +49,7 @@ const ARTICLES = { Marketing: { articles: [
   { title: 'Classic one', linkedScript: 'Classic-One', url: 'https://example.invalid/2', isPublished: false, createdAt: at(Date.UTC(2026, 8, 1, 15)), editedAt: at(Date.UTC(2026, 8, 20, 15)),
     libraryUpdatedAt: at(NOW - 2 * DAY), libraryUpdatedBy: 'gina@hadrius.com' },
   { title: 'No script at all', url: 'https://example.invalid/3', isPublished: false },
+  { title: 'Uploaded video', linkedScript: 'Uploaded', url: 'https://example.invalid/4', isPublished: false },
 ] } };
 
 function fakeBridge() {
@@ -114,7 +117,7 @@ async function openLibrary(env) {
   await until(studio, () => window.studioEdit?.enabled);
   await studio.click('.sv-tab[data-sv=library]');
   // the articles and the Motion lists arrive separately: wait for the list built from all of them
-  await until(studio, (sel) => { const d = document.querySelector(sel)?.contentDocument; return d?.querySelector('#studioRecent .recent-item') && d.querySelectorAll('#pylonModules .pylon-article-item').length === 4; }, LIB);
+  await until(studio, (sel) => { const d = document.querySelector(sel)?.contentDocument; return d?.querySelector('#studioRecent .recent-item') && d.querySelectorAll('#pylonModules .pylon-article-item').length === 5; }, LIB);
   return studio;
 }
 const recentRows = (studio) => studio.evaluate((sel) => { const cellText = (c) => [...c.children].map((x) => x.textContent).join(' '); return [...document.querySelector(sel).contentDocument.querySelectorAll('#studioRecent .recent-item')].map((r) => ({
@@ -134,8 +137,10 @@ test('Recent videos: top of the Library, newest activity first, badges, state, w
   assert.deepEqual(rows.map((r) => [r.id, r.title, r.kind, r.state]), [
     [DRAFT, 'Fresh draft', 'Motion', 'Draft — not saved'],
     ['Saved', 'Saved video', 'Motion', 'Published'],                // published unknown to the route; the Pylon article is published
-    ['Classic-One', 'Classic one', 'Classic', 'Saved on this Mac'],  // its article is a Pylon draft
+    ['Classic-One', 'Classic one', 'Classic', 'Pylon draft'],        // its article is a Pylon draft
+    ['Uploaded', 'Uploaded video', 'Motion', 'Pylon draft'],         // published by Studio, but its Pylon article is still a draft
   ]);
+  assert.match(await studio.evaluate((sel) => document.querySelector(sel).contentDocument.querySelector('#studioRecent [data-id=Uploaded] .recent-state').title, LIB), /still a draft\. Publish the article in Pylon/);
   assert.match(rows[0].meta, /^Marketing · Recorded by stephen · (5 minutes ago|Yesterday)$/);
   assert.match(rows[0].whenTitle, /^Recorded .+ by stephen \(this Mac's user\)$/);
   assert.match(rows[1].meta, /^Marketing · Edited by ben · (1 hour ago|Yesterday)$/);
@@ -148,7 +153,7 @@ test('Recent videos: top of the Library, newest activity first, badges, state, w
     return [...d.querySelectorAll('#pylonModules .pylon-article-item')].map((it) => [it.querySelector('.pylon-article-title').textContent.trim(),
       cellText(it.querySelector('.lib-time.created')), cellText(it.querySelector('.lib-time.updated')), it.querySelector('.lib-time.updated').title]); }, LIB);
   const byTitle = Object.fromEntries(mod.map(([title, ...rest]) => [title, rest]));
-  assert.deepEqual(Object.keys(byTitle).sort(), ['Classic one', 'No script at all', 'Only Motion', 'Saved video']);
+  assert.deepEqual(Object.keys(byTitle).sort(), ['Classic one', 'No script at all', 'Only Motion', 'Saved video', 'Uploaded video']);
   assert.match(byTitle['Classic one'][0], /^Sep 1, 2026$/);                 // the article's created_at is older than the script's
   assert.match(byTitle['Classic one'][1], /^[A-Z][a-z]{2} \d{1,2}, \d{4} gina$/);   // the shared library save (2 days ago) beats the local save (3), by gina
   assert.match(byTitle['Classic one'][2], /^Updated .+ by gina@hadrius\.com$/);
@@ -214,7 +219,7 @@ test('search filters Recent videos too; nothing matching hides the section; an e
   await until(studio, (sel) => !document.querySelector(sel).contentDocument.querySelector('#studioRecent'), LIB);
   assert.equal(await ids(), null);
   await studio.fill('#edSearch', '');
-  await until(studio, (sel) => document.querySelector(sel).contentDocument.querySelectorAll('#studioRecent .recent-item').length === 3, LIB);
+  await until(studio, (sel) => document.querySelector(sel).contentDocument.querySelectorAll('#studioRecent .recent-item').length === 4, LIB);
   bridge.recent = [];
   await studio.evaluate((sel) => document.querySelector(sel).contentWindow.studioLibraryRefresh(), LIB);
   await until(studio, (sel) => document.querySelector(sel).contentDocument.querySelector('#studioRecent .recent-empty'), LIB);

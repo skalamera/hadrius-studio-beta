@@ -222,9 +222,14 @@
     const chip = $('#edChip');
     // Published = the current render is the exact file that is live (bridge: published.current, by SHA-256).
     const live = fresh && !ed.rendering && !ed.voicing && ed.published?.current ? ed.published : null;
-    chip.textContent = ed.rendering ? 'Rendering' : ed.voicing ? 'Voicing' : live ? 'Published' : fresh ? 'Rendered' : r ? 'Changed since the render' : 'Not rendered yet';
-    chip.className = `ed-chip${live ? ' ok pub' : fresh && !ed.rendering ? ' ok' : !fresh && r ? ' warn' : ''}`;
-    chip.title = live ? `This exact video is published${live.publishedAt ? ` (${new Date(live.publishedAt).toLocaleString()}${live.by ? ` by ${live.by}` : ''})` : ''}.`
+    // Published only when it is live for customers: no article (video only), or the Pylon article is published. Studio
+    // creates the article as a draft, so an uploaded video whose article is still a draft says "Pylon draft".
+    const articleDraft = !!live && live.article && live.article.live === false;
+    const when = live?.publishedAt ? ` on ${new Date(live.publishedAt).toLocaleString()}${live.by ? ` by ${live.by}` : ''}` : '';
+    chip.textContent = ed.rendering ? 'Rendering' : ed.voicing ? 'Voicing' : articleDraft ? 'Pylon draft' : live ? 'Published' : fresh ? 'Rendered' : r ? 'Changed since the render' : 'Not rendered yet';
+    chip.className = `ed-chip${articleDraft ? ' warn' : live ? ' ok pub' : fresh && !ed.rendering ? ' ok' : !fresh && r ? ' warn' : ''}`;
+    chip.title = articleDraft ? `This exact video was uploaded${when}, but its Pylon article is still a draft. Publish the article in Pylon to make it live.`
+      : live ? `This exact video is published${when}.`
       : ed.published && fresh ? 'An older version of this video is published. Publish this version to replace it.' : '';
     const btn = $('#edRender');
     btn.disabled = ed.rendering || ed.voicing || busy || uncertain || fresh;
@@ -232,8 +237,8 @@
     const pub = $('#edPublish');                                   // Studio page only
     if (pub) {
       pub.disabled = !ed.id || ed.rendering || ed.voicing || busy || !!live;
-      pub.textContent = live ? 'This version is published' : 'Publish…';
-      pub.title = live ? 'This exact video is already published. Edit it to publish a new version.' : pub.disabled ? 'Publish when the render or voicing has finished' : 'Review this exact video and what publishing changes, then publish it';
+      pub.textContent = articleDraft ? 'This version is uploaded' : live ? 'This version is published' : 'Publish…';
+      pub.title = articleDraft ? 'This exact video is on Google Drive and in a Pylon draft. Publish the article in Pylon; Details has the link.' : live ? 'This exact video is already published. Edit it to publish a new version.' : pub.disabled ? 'Publish when the render or voicing has finished' : 'Review this exact video and what publishing changes, then publish it';
     }
     const det = $('#edPubDetails');                               // the published links and Unpublish stay reachable
     if (det) det.hidden = !live;

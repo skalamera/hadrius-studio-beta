@@ -240,7 +240,11 @@
     } else if (j.status === 'published' || (s.published?.current && j.status !== 'failed')) {
       const links = j.result?.links || s.published?.links || {};
       box.classList.add('ok');
-      box.append(el('strong', null, 'Published'), el('p', null, s.published?.publishedAt ? `Published ${when(s.published.publishedAt)}${s.published.by ? ` by ${s.published.by}` : ''}. This exact video is live.` : 'This exact video is live.'));
+      const draftArt = s.published?.article?.live === false;
+      const whenTxt = s.published?.publishedAt ? `${when(s.published.publishedAt)}${s.published.by ? ` by ${s.published.by}` : ''}` : '';
+      box.append(el('strong', null, draftArt ? 'Uploaded, Pylon article is a draft' : 'Published'),
+        el('p', null, draftArt ? `Uploaded${whenTxt ? ` ${whenTxt}` : ''}. The video is on Google Drive and in the Pylon article, which is still a draft: publish it in Pylon to make it live.`
+          : whenTxt ? `Published ${whenTxt}. This exact video is live.` : 'This exact video is live.'));
       const row = el('div', 'pb-links');
       if (links.drive) row.append(link(links.drive, 'Open on Google Drive'));
       if (links.pylon) row.append(link(links.pylon, 'Open the Pylon article'));
@@ -259,10 +263,11 @@
     const s = pb.s;
     if (!s) return;
     const live = s.published, busy = publishing();
-    $('#pbTitle').textContent = busy ? 'Publishing…' : live?.current && s.job?.status !== 'failed' ? 'This version is published' : 'Publish this video';
+    const articleDraft = live?.article?.live === false;   // Studio leaves the Pylon article a draft until someone publishes it there
+    $('#pbTitle').textContent = busy ? 'Publishing…' : live?.current && s.job?.status !== 'failed' ? (articleDraft ? 'This version is uploaded' : 'This version is published') : 'Publish this video';
     $('#pbSub').textContent = [s.plan?.title, s.plan?.module, s.plan ? (s.plan.language === 'es' ? 'Spanish (video only)' : s.plan.output === 'video+article' ? 'English · video and article' : 'English · video only') : ''].filter(Boolean).join(' · ') || s.id || '';
     const chip = $('#pbChip');
-    chip.textContent = busy ? 'Publishing' : live?.current ? 'Published' : live ? 'An older version is published' : s.ready ? 'Ready to publish' : 'Not ready';
+    chip.textContent = busy ? 'Publishing' : live?.current ? (articleDraft ? 'Pylon draft' : 'Published') : live ? 'An older version is published' : s.ready ? 'Ready to publish' : 'Not ready';
     chip.dataset.state = busy ? 'busy' : live?.current ? 'live' : s.ready ? 'ready' : 'stop';
     paintVideo(s); paintChanges(s); paintRefusals(s); paintArticle(s); paintDrawn(s); paintConfirms(s); paintProgress(s); paintResult(s);
     const showGo = !(live?.current && s.job?.status !== 'failed') || !!pb.result;

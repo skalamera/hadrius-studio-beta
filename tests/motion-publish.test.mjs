@@ -265,7 +265,9 @@ test('a first publish creates the Drive file and a reviewed draft article, saves
   assert.ok(!manifest.files.some((f) => /\.mp4$|journal|origin|bundle\.json|article-review/.test(f.path)));
   assert.deepEqual([after.published.current, after.published.canUnpublish, after.ready], [true, true, false]);
   // the light status (the Editor's Published chip) knows too; a new render of the same spec is not the published file
-  assert.equal((await x.pub.status('Demo', { light: true })).published.current, true);
+  assert.deepEqual((await x.pub.status('Demo', { light: true })).published, { ...(await x.pub.status('Demo', { light: true })).published, current: true, article: { live: false } }, 'uploaded; the Pylon article Studio created is still a draft');
+  x.made.get('ART2').is_published = true;
+  assert.equal((await x.pub.status('Demo', { light: true })).published.article.live, false, 'cached for 60 s');
   x.render('motion-mp4-v2');
   assert.equal((await x.pub.status('Demo', { light: true })).published.current, false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(x.dir, 'bundle.json'), 'utf8')).contentSha256, manifest.contentSha256);
