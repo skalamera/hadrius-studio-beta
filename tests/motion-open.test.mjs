@@ -507,7 +507,7 @@ test('the bridge mounts one motionOpen over the same studio and review, before t
   assert.equal((src.match(/createMotionOpen\(/g) || []).length, 1);
   assert.equal((src.match(/createMotionReview\(/g) || []).length, 1);
   const block = src.slice(src.indexOf('async function motionSavedScript'), src.indexOf('const server = http.createServer'));
-  assert.match(block, /studio: motionStudio, review: motionReview, enabled: \(\) => repoEnv\('KBS_STUDIO_V2'\) === '1'/);
+  assert.match(block, /studio: motionStudio, review: motionReview, enabled: studioV2On/);
   assert.doesNotMatch(block, /refreshCustomVoices|mirrorCustomVoices|writeFileSync|libraryGetByName|\/library\?/);
   assert.match(block, /if \(!\/not found\/i\.test\(String\(e\?\.message\)\)\) throw e;/, 'a library error is never read as "no script"');
   const dispatch = src.slice(src.indexOf("if (u.pathname === '/motion' || u.pathname.startsWith('/motion/'))"));

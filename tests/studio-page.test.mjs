@@ -126,7 +126,7 @@ test('flag on: popup with two buttons, minimal side panel with the Motion pill, 
   await until(panel, () => document.body.classList.contains('studio-minimal'));
   const p = await panel.evaluate(() => { const shown = (s) => getComputedStyle(document.querySelector(s)).display !== 'none'; const b = document.querySelector('#appVersionLine #studioMotionBadge');
     return { nav: shown('nav'), ai: shown('#recordBtn'), load: shown('#loadScriptBtn'), clear: shown('#clearBtn'), bar: shown('#floatingRenderBar'), now: shown('#recordNowBtn'), name: shown('#scriptName'), badge: b?.textContent, title: b?.title }; });
-  assert.deepEqual(p, { nav: false, ai: false, load: false, clear: true, bar: false, now: true, name: true, badge: 'Motion', title: 'Motion is on (KBS_STUDIO_V2=1 in .env)' });
+  assert.deepEqual(p, { nav: false, ai: false, load: false, clear: true, bar: false, now: true, name: true, badge: 'Motion', title: 'Motion is on (KBS_STUDIO_V2=0 in .env turns it off on this Mac)' });
   assert.equal(await panel.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
   const popup = await env.page('popup.html', 300, 220);
   assert.deepEqual(await popup.evaluate(() => [...document.querySelectorAll('button b')].map((b) => b.textContent)), ['Record now', 'Record with Claude']);

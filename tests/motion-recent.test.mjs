@@ -201,14 +201,20 @@ test('source-pinned: the module never writes, and the bridge mounts it first und
   assert.doesNotMatch(mod, /ffprobe\s*\(|child_process/);
   const bridge = fs.readFileSync(path.join(REAL, 'tools/ai-bridge.mjs'), 'utf8');
   assert.match(bridge, /^import \{ createMotionRecent \} from '\.\/motion-recent\.mjs';$/m);
-  assert.match(bridge, /const motionRecent = createMotionRecent\(\{ REPO_ROOT, enabled: \(\) => repoEnv\('KBS_STUDIO_V2'\) === '1', whoami: WHOAMI \}\);/);
+  assert.match(bridge, /const motionRecent = createMotionRecent\(\{ REPO_ROOT, enabled: studioV2On, whoami: WHOAMI \}\);/);
   const block = bridge.slice(bridge.indexOf("if (u.pathname === '/motion' || u.pathname.startsWith('/motion/')) {"));
   const iRecent = block.indexOf('if (motionRecent.owns(u)) return motionRecent.handle(req, res, u);'), iChat = block.indexOf('if (motionChat.owns(u))');
   assert.ok(iRecent > 0 && iRecent < iChat, 'mounted before every other /motion handler');
   // the review receipts name this Mac's user; /pylon/articles carries the article's and the library's times
-  assert.match(bridge, /createMotionReview\(\{\s*studio: motionStudio, REPO_ROOT, enabled: \(\) => repoEnv\('KBS_STUDIO_V2'\) === '1', whoami: WHOAMI,/);
+  assert.match(bridge, /createMotionReview\(\{\s*studio: motionStudio, REPO_ROOT, enabled: studioV2On, whoami: WHOAMI,/);
   assert.match(bridge, /createdAt: article\.created_at \|\| null, editedAt: article\.last_edited_at \|\| null, libraryUpdatedAt: linked\?\.libraryUpdatedAt \|\| null, libraryUpdatedBy: linked\?\.libraryUpdatedBy \|\| null,/);
   assert.match(bridge, /libraryUpdated\.set\(sName, \{ at: item\.updated_at, by: item\.updated_by \|\| null \}\)/);
   const pkg = JSON.parse(fs.readFileSync(path.join(REAL, 'package.json'), 'utf8'));
   assert.match(pkg.scripts.check, /node --check tools\/motion-recent\.mjs/);
+});
+
+test('M8 release: Motion Studio is on unless KBS_STUDIO_V2 is 0/false/off/no', () => {
+  const bridge = fs.readFileSync(new URL('../tools/ai-bridge.mjs', import.meta.url), 'utf8');
+  assert.match(bridge, /const studioV2On = \(\) => !\/\^\(0\|false\|off\|no\)\$\/i\.test\(String\(repoEnv\('KBS_STUDIO_V2'\) \?\? ''\)\.trim\(\)\);/);
+  assert.doesNotMatch(bridge, /repoEnv\('KBS_STUDIO_V2'\) === '1'/);
 });

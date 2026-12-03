@@ -57,7 +57,7 @@
     if (!line || $('#studioMotionBadge')) return;
     const b = document.createElement('span');
     b.id = 'studioMotionBadge'; b.className = 'studio-motion-badge'; b.textContent = 'Motion';
-    b.title = 'Motion is on (KBS_STUDIO_V2=1 in .env)';
+    b.title = 'Motion is on (KBS_STUDIO_V2=0 in .env turns it off on this Mac)';
     b.addEventListener('click', (e) => e.stopPropagation());   // the line's own click runs the update
     $('#appVersionText').after(b);
   }

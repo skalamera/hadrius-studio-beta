@@ -1171,7 +1171,10 @@ function driftExecDeps() {
       drive: createDriftDriveClient({ fetchAuthorized: googleDriveAuthorizedFetch }), pylon: { getArticle: (id) => driftPylonArticle(id) }, log: (m) => console.log(m) } } : {}),
   };
 }
-const motionDriftOn = () => repoEnv('KBS_DRIFT_MOTION') === '1' && repoEnv('KBS_STUDIO_V2') === '1';
+// M8 release (owner go-ahead 2026-12-03): Motion Studio is ON for everyone by default; KBS_STUDIO_V2=0 (or false/off/no)
+// in .env switches it off on that Mac (rollback). Motion drift repair stays opt-in (KBS_DRIFT_MOTION=1).
+const studioV2On = () => !/^(0|false|off|no)$/i.test(String(repoEnv('KBS_STUDIO_V2') ?? '').trim());
+const motionDriftOn = () => repoEnv('KBS_DRIFT_MOTION') === '1' && studioV2On();
 let driftExecRunning = false;
 async function runDriftJobPollOnce() {
   if (driftExecRunning) return { running: true, results: [] };
@@ -2282,7 +2285,7 @@ async function writeMotionNarration(script, { signal } = {}) {
   return sanitizeNarrationLines(parseNarrationLines(reply, script.steps.length, narrationStepLines(script.steps)));
 }
 const motionStudio = createMotionStudio({
-  REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', classicRenderRunning: () => !!render.running,
+  REPO_ROOT, enabled: studioV2On, classicRenderRunning: () => !!render.running,
   drafts: {
     safeName, formatHumanTitle, narrate: writeMotionNarration, claude: motionClaude, fetchRecording: fetchRecordingFromDrive,
     hasElevenLabsKey: () => !!repoEnv('ELEVENLABS_API_KEY'), defaultVoice: () => DEFAULT_NARRATION_VOICE,
@@ -2297,7 +2300,7 @@ const motionStudio = createMotionStudio({
 // same studio gate (main plan §10.2). Mounted before motionStudio.handle; anything it does not own falls through to M1.
 // Save is local only: a draft name already used by a local script (scripts/<name>.script.json) is refused, never overwritten.
 const motionReview = createMotionReview({
-  studio: motionStudio, REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI,   // receipts name who (Library Updated by)
+  studio: motionStudio, REPO_ROOT, enabled: studioV2On, whoami: WHOAMI,   // receipts name who (Library Updated by)
   nameExists: (name) => fs.existsSync(path.join(REPO_ROOT, 'scripts', `${name}.script.json`)),
 });
 // M4 Edit tab (tools/motion-open.mjs): GET/POST /motion/open and GET/POST /motion/:id/revoice-all, sharing the one studio
@@ -2325,13 +2328,13 @@ const motionVoiceList = async () => {
 const motionWriterAllowed = () => { const host = repoEnv('KBS_MOTION_PUBLISHER_HOST'); return !host || host === os.hostname(); };
 const motionBundleStore = googleDriveMotionStore({ canWrite: motionWriterAllowed });
 const motionOpen = createMotionOpen({
-  REPO_ROOT, studio: motionStudio, review: motionReview, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI,
+  REPO_ROOT, studio: motionStudio, review: motionReview, enabled: studioV2On, whoami: WHOAMI,
   getScript: motionSavedScript, voices: motionVoiceList, defaultVoice: DEFAULT_NARRATION_VOICE, fetchRecording: fetchRecordingFromDrive,
   bundle: createMotionBundleAdapter({ store: motionBundleStore, configured: googleDriveConfigured }), originOf: (shared) => originRecord(shared),
 });
 // Library (tools/motion-recent.mjs): GET /motion/recent (Recently recorded) and GET /motion/times (Created / Updated
 // columns). Reads only: stat() and small JSON files under out/_motion, out/_recordings and scripts/; nothing is written.
-const motionRecent = createMotionRecent({ REPO_ROOT, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI });
+const motionRecent = createMotionRecent({ REPO_ROOT, enabled: studioV2On, whoami: WHOAMI });
 // M5 chat (tools/motion-chat.mjs): describe -> clarify -> grounded plan -> approve -> Hadrius Academy capture -> M2 build
 // -> M3 review, and the per-slide visual chat. Every Claude call is the Claude CLI pinned to claude-opus-5-5 at high
 // effort (owner decision, main plan 10.1 item 8): runClaude strict, no Codex/Agy fallback; the controller also refuses any
@@ -2378,7 +2381,7 @@ async function pylonArticleDraft(articleId) {
   return rec.draft;
 }
 const motionChat = createMotionChat({
-  REPO_ROOT, studio: motionStudio, review: motionReview, enabled: () => repoEnv('KBS_STUDIO_V2') === '1',
+  REPO_ROOT, studio: motionStudio, review: motionReview, enabled: studioV2On,
   ask: motionChatAsk, sourceReachable: () => codebaseReachable({ maxAgeMs: 0 }),
   record: async (item, options) => (await loadAiRecord()).runAiRecord(item, options),
   recorderSlot: motionRecorderSlot, voices: motionVoiceList, pickModule: explicitModule, projectHeld: (id) => motionOpen.held(id),
@@ -2419,7 +2422,7 @@ async function draftMotionArticle({ title, slides, sourceFile }) {
   return { result, model: meta?.model || null, turns: meta?.turns ?? null };
 }
 const motionPublish = createMotionPublisher({
-  REPO_ROOT, studio: motionStudio, reviewService: motionReview, store: motionBundleStore, enabled: () => repoEnv('KBS_STUDIO_V2') === '1', whoami: WHOAMI, log: (m) => console.log(m),
+  REPO_ROOT, studio: motionStudio, reviewService: motionReview, store: motionBundleStore, enabled: studioV2On, whoami: WHOAMI, log: (m) => console.log(m),
   writerAllowed: motionWriterAllowed, draftArticle: draftMotionArticle, collectionFor: pylonCollectionForModule,
   classicBusy: (name) => !!render.running || (render.name === name && [render.drive, render.pylon].some((x) => x?.status === 'pending')),
   driftLock: () => acquireDriftLock(path.join(DRIFT_EXEC_STATE_ROOT, 'executor.lock')),

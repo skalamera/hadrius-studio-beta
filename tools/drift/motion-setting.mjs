@@ -22,7 +22,12 @@ export function settingValue(key, { env = process.env, repo = REPO, readFile = f
   } catch { return ''; }
 }
 
-/** true only when KBS_DRIFT_MOTION=1 AND KBS_STUDIO_V2=1. */
+/** Motion Studio is on unless KBS_STUDIO_V2 is 0/false/off/no (M8 release default). */
+export function motionStudioEnabled(opts = {}) {
+  return !/^(0|false|off|no)$/i.test(settingValue(MOTION_STUDIO_SETTING, opts));
+}
+
+/** true only when KBS_DRIFT_MOTION=1 and Motion Studio is on (KBS_STUDIO_V2 not switched off). */
 export function motionDriftEnabled(opts = {}) {
-  return settingValue(MOTION_DRIFT_SETTING, opts) === '1' && settingValue(MOTION_STUDIO_SETTING, opts) === '1';
+  return settingValue(MOTION_DRIFT_SETTING, opts) === '1' && motionStudioEnabled(opts);
 }

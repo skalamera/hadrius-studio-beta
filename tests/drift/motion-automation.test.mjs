@@ -22,7 +22,9 @@ const run = (b, over = {}) => runRepairAutomation({ jobs: b.jobs, summary: b.sum
 test('the setting is off unless KBS_DRIFT_MOTION=1 and KBS_STUDIO_V2=1 (env first, then the repo .env)', () => {
   const none = () => { throw new Error('no .env'); };
   assert.equal(motionDriftEnabled({ env: {}, readFile: none }), false);
-  assert.equal(motionDriftEnabled({ env: { KBS_DRIFT_MOTION: '1' }, readFile: none }), false);
+  assert.equal(motionDriftEnabled({ env: { KBS_DRIFT_MOTION: '1' }, readFile: none }), true, 'M8: Motion Studio is on by default');
+  assert.equal(motionDriftEnabled({ env: { KBS_DRIFT_MOTION: '1', KBS_STUDIO_V2: '0' }, readFile: none }), false);
+  assert.equal(motionDriftEnabled({ env: { KBS_DRIFT_MOTION: '1', KBS_STUDIO_V2: 'off' }, readFile: none }), false);
   assert.equal(motionDriftEnabled({ env: { KBS_STUDIO_V2: '1' }, readFile: none }), false);
   assert.equal(motionDriftEnabled({ env: { KBS_DRIFT_MOTION: '1', KBS_STUDIO_V2: '1' }, readFile: none }), true);
   assert.equal(motionDriftEnabled({ env: {}, readFile: () => 'KBS_STUDIO_V2=1\nKBS_DRIFT_MOTION="1"\n' }), true);

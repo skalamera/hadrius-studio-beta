@@ -16,8 +16,8 @@ test('one publisher, mounted after the M4 guard and before the M3 review, over t
   assert.deepEqual([...order].sort((a, b) => a - b), order);
   const make = src.indexOf('const motionPublish = createMotionPublisher(');
   const wiring = src.slice(make, src.indexOf('\n});', make));
-  assert.match(wiring, /studio: motionStudio, reviewService: motionReview, store: motionBundleStore, enabled: \(\) => repoEnv\('KBS_STUDIO_V2'\) === '1'/);
-  for (const name of ['motionStudio', 'motionReview', 'motionBundleStore', 'motionWriterAllowed', 'draftMotionArticle', 'motionLibraryGet', 'driftScriptPath', 'LIBRARY_SECRET', 'WHOAMI', 'repoEnv', 'libraryFetch',
+  assert.match(wiring, /studio: motionStudio, reviewService: motionReview, store: motionBundleStore, enabled: studioV2On/);
+  for (const name of ['motionStudio', 'motionReview', 'motionBundleStore', 'motionWriterAllowed', 'draftMotionArticle', 'motionLibraryGet', 'driftScriptPath', 'LIBRARY_SECRET', 'WHOAMI', 'studioV2On', 'libraryFetch',
     'acquireDriftLock', 'DRIFT_EXEC_STATE_ROOT', 'createDriftDriveClient', 'googleDriveAuthorizedFetch', 'googleDriveUploadVideo', 'googleDriveFindVideo', 'googleDriveTrashFile', 'createMotionRecordingUploader',
     'googleDriveUploadRecording', 'googleDriveDownloadRecording', 'pylonGetArticle', 'pylonDeleteArticle', 'pylonCreateArticle', 'pylonCollectionForModule', 'recordAcademyVideoLink', 'clearAcademyVideoLink',
     'resolveScriptModule', 'formatHumanTitle', 'driveTitleFor', 'checkGoogleDrive', 'checkPylon']) {
