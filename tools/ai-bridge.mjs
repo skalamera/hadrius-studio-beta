@@ -2539,6 +2539,12 @@ const server = http.createServer(async (req, res) => {
     try {
       const out = await driftJobs.list({ status: u.searchParams.get('status') || undefined, kind: u.searchParams.get('kind') || undefined, limit: u.searchParams.get('limit') || 50 });
       const jobs = (out.jobs || []).map((j) => (j.status === 'published' || j.status === 'failed' ? { ...j, local: driftLocalJobState(j.id) } : j));
+      // Say which before/after screenshots are on this Mac, so the Updates list shows "Not on this machine" without
+      // requesting (and 404ing) each missing image.
+      for (const j of jobs) {
+        const ch = j?.details?.changes;
+        if (Array.isArray(ch)) j.details = { ...j.details, changes: ch.map((c) => (c && typeof c === 'object' ? { ...c, localEvidence: { before: !!driftEvidenceFile(c.before?.path), after: !!driftEvidenceFile(c.after?.path) } } : c)) };
+      }
       return sendJson(res, 200, { ok: true, jobs, pending: jobs.filter((j) => j.status === 'pending_approval' || j.status === 'needs_rerecord').length, me: WHOAMI });
     } catch (e) { return sendJson(res, driftErrorStatus(e), { ok: false, error: String(e?.message || e), code: e?.code || null }); }
   }

@@ -4196,7 +4196,8 @@ $('#appVersionLine').addEventListener('click', () => {
   if (lineEl.classList.contains('outdated') || lineEl.classList.contains('update-failed')) startUpdate();
 });
 
-(async()=>{try{const health=await api('/health');if(health.product==='hadrius-studio-beta'){$('#bridgeDot').src='icons/status/bridge-connected.svg';$('#bridgeTooltip').textContent='Bridge: connected (port 8787).';}else throw new Error('The bridge on port 8787 is not Hadrius Studio Lite.');}catch(e){$('#syncStatus').textContent=`${e.message} Stop it and run npm start from hadrius-studio-beta.`;$('#bridgeDot').src='icons/status/bridge-disconnected.svg';$('#bridgeTooltip').textContent=`${e.message} Run npm start from hadrius-studio-beta, or bash update.sh if it's not running as a service.`;}await initManualLinks();await loadState();await refreshAll();checkRender();refreshToolStatus(true);refreshVersionStatus(true);setInterval(()=>refreshToolStatus(false),45000);setInterval(()=>refreshVersionStatus(false),5*60000);})();
+// The version line is filled first (one fast GET), not after the whole panel loads; it showed 'v…' for seconds.
+(async()=>{refreshVersionStatus(true);try{const health=await api('/health');if(health.product==='hadrius-studio-beta'){$('#bridgeDot').src='icons/status/bridge-connected.svg';$('#bridgeTooltip').textContent='Bridge: connected (port 8787).';}else throw new Error('The bridge on port 8787 is not Hadrius Studio Lite.');}catch(e){$('#syncStatus').textContent=`${e.message} Stop it and run npm start from hadrius-studio-beta.`;$('#bridgeDot').src='icons/status/bridge-disconnected.svg';$('#bridgeTooltip').textContent=`${e.message} Run npm start from hadrius-studio-beta, or bash update.sh if it's not running as a service.`;}await initManualLinks();await loadState();await refreshAll();checkRender();refreshToolStatus(true);setInterval(()=>refreshToolStatus(false),45000);setInterval(()=>refreshVersionStatus(false),5*60000);})();
 
 // ---- Updates: weekly drift jobs awaiting a human decision (same jobs as the Slack approval posts).
 // The bridge proxies the shared drift-job service (GET /drift/jobs) and decides as this machine's
@@ -4228,6 +4229,7 @@ function driftShot(j, c, which) {
   if (!c[which]?.path) return `<div class="drift-shot">${label}<div class="drift-noimg">No screenshot</div></div>`;
   const src = `${BRIDGE}/drift/jobs/${encodeURIComponent(j.id)}/evidence/${encodeURIComponent(c.step)}/${which}`;
   const fallback = j.slack_ts ? 'Not on this machine — see the Slack thread' : 'Not on this machine';
+  if (c.localEvidence && c.localEvidence[which] === false) return `<div class="drift-shot">${label}<div class="drift-noimg">${esc(fallback)}</div></div>`;
   return `<div class="drift-shot">${label}<img loading="lazy" alt="${esc(label)} step ${esc(c.step)}" src="${esc(src)}" data-fallback="${esc(fallback)}"></div>`;
 }
 function driftStepHtml(j, c) {
