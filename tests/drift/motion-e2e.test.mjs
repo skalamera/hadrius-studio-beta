@@ -60,6 +60,47 @@ test('e2e: detection -> repair -> certificate -> approval -> publish -> promotio
   assert.equal(r2.posts + r3.posts, 0);
 });
 
+test('e2e article video (live and draft) via the bridge feed: repair -> approve -> publish -> promotion -> next run no_change -> Undo restores the body', async (t) => {
+  const { fakePylon, ARTICLE_BODY } = await import('./publish-fakes.mjs');
+  const { buildMotionSharedFeed, writeMotionSharedFeed } = await import('../../tools/drift/motion-shared-feed.mjs');
+  const { blocksToText } = await import('../../tools/drift/weekly-submit.mjs');
+  const { buildDriftMessage } = await import('../../tools/drift/slack.mjs');
+  for (const published of [true, false]) {
+    const reader = fakePylon({ published });
+    // The weekly child gets no library/Pylon access: only the bridge-resolved, hash-bound feed.
+    const before = async (b) => {
+      delete b.deps.sharedScript;
+      const feed = await buildMotionSharedFeed({ names: b.summary.names, libraryGet: async (n) => (n === NAME ? structuredClone(b.fx.shared) : null), getArticle: (id) => reader.getArticle(id) });
+      b.settings.motionShared = writeMotionSharedFeed(feed, join(b.root, 'feed'));
+    };
+    const x = await certifiedJob(t, { batch: { article: 'ART1' }, pylon: { published }, before });
+    const row = x.report.rows.find((r) => r.name === NAME);
+    assert.equal(row.status, 'automatically_repaired', JSON.stringify(row));
+    assert.equal(reader.calls.length, 1, 'one read-only Pylon read, by the bridge');
+    const release = read(x.job.details.execution.automaticResult.release);
+    assert.deepEqual([release.output, release.pylon.articleId, release.pylon.published, release.pylon.textChanges], ['video+article', 'ART1', published, []]);
+    const text = blocksToText(buildDriftMessage({ id: 'DRY', ...x.job }));
+    assert.match(text, /No article text changes\./); assert.match(text, published ? /published Pylon article \(it stays published\)/ : /draft Pylon article \(it stays a draft/);
+    // live check reads the article through the injected client
+    assert.equal((await previewBaseIsLive(x.job, { repo: x.b.root, drive: x.w.drive, readScript: () => null, pylon: x.w.pylon })).ok, true);
+    const svc = fakeJobsService(x.job);
+    const pub = await executeJob(x.job, execDeps(x, svc));
+    assert.deepEqual([pub.status, pub.promotion.status], ['published', 'promoted'], JSON.stringify(pub));
+    const patch = x.w.pylon.patches.at(-1);
+    assert.equal(patch.publish, published, 'never publishes a draft article or unpublishes a live one');
+    assert.equal(patch.bodyHtml.replace(/<video src="[^"]*"/, '<video src=""'), ARTICLE_BODY.replace(/<video src="[^"]*"/, '<video src=""'), 'only the video src changed');
+    assert.equal(x.w.pylon.article.is_published, published);
+    const next = await runBatch(nextRun(x.b, `after-article-${published}`), { deps: { sharedScript: async (n) => (n === NAME ? structuredClone(x.w.lib.get(NAME)) : null) } });
+    assert.deepEqual(['no_change', 'motion'], [next.rows.find((r) => r.name === NAME).status, next.rows.find((r) => r.name === NAME).engine]);
+    const undo = await rollbackJob(x.job.id, execDeps(x, svc));
+    assert.equal(undo.ok, true, JSON.stringify(undo.steps));
+    const back = await x.w.pylon.getArticle('ART1');
+    assert.equal(published ? back.current_published_content_html : back.current_draft_content_html, ARTICLE_BODY, 'Undo restores the previous body exactly');
+    assert.equal(back.is_published, published);
+    assert.equal(readMotionBaseline(x.b.root, NAME).publishId, x.w.baseline.publishId);
+  }
+});
+
 test('every hold code has a plain-English sentence for the report (no internal codes leak)', () => {
   for (const code of ['motion_replay_prerequisite_unverified', 'motion_structure_mismatch', 'motion_narration_repair_unsupported', 'motion_drawn_change_unproved',
     'motion_control_not_baseline', 'motion_library_unavailable', 'motion_baseline_stale', 'motion_release_stale', 'motion_project_edited', 'motion_localized_baseline_mapping_required']) {

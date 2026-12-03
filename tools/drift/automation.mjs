@@ -157,9 +157,13 @@ export async function runRepairAutomation({jobs,summary,outDir,selection=null,re
   // nothing below differs from the classic automation.
   let motion=null;
   try{
-    motion=(settings.motionDrift??(await import('./motion-setting.mjs')).motionDriftEnabled({repo}))===true
-      ?(await import('./motion-automation.mjs')).createMotionAdapter({repo,stateRoot,inputKey,selection,sharedScript:deps.sharedScript??(name=>settings.sharedScripts?.[name]??null),deps:deps.motion??{},log}):null;
-    if(motion)report.motion={enabled:true,setting:'KBS_DRIFT_MOTION'};
+    const motionOn=(settings.motionDrift??(await import('./motion-setting.mjs')).motionDriftEnabled({repo}))===true;
+    // The bridge's hash-bound fresh shared-library + Pylon article feed (motion-shared-feed.mjs); missing/stale -> holds.
+    const feed=motionOn&&settings.motionShared?(await import('./motion-shared-feed.mjs')).loadMotionSharedFeed(settings.motionShared):null;
+    motion=motionOn
+      ?(await import('./motion-automation.mjs')).createMotionAdapter({repo,stateRoot,inputKey,selection,sharedScript:deps.sharedScript??feed?.sharedScript??(name=>settings.sharedScripts?.[name]??null),
+        deps:{...(deps.motion??{}),...(feed&&!deps.motion?.articleState?{articleState:feed.articleState}:{})},log}):null;
+    if(motion)report.motion={enabled:true,setting:'KBS_DRIFT_MOTION',...(feed?{feed:{ok:feed.ok,reason:feed.reason??null,resolvedAt:feed.resolvedAt}}:{})};
     save();let preparation=null,reviewRows=[],stageError=null;
     if(selection.review.flagged.length){
       try{
@@ -252,7 +256,7 @@ export async function runRepairAutomation({jobs,summary,outDir,selection=null,re
 }
 
 export function parseAutomationArgs(args){
-  const flags=new Map([['--run','runDir'],['--out','outDir'],['--codex-bin','binary'],['--max-model-calls','maxModelCalls']]);
+  const flags=new Map([['--run','runDir'],['--out','outDir'],['--codex-bin','binary'],['--max-model-calls','maxModelCalls'],['--motion-shared','motionSharedPath'],['--motion-shared-sha256','motionSharedSha256']]);
   const result={settings:{}},seen=new Set();
   for(let i=0;i<args.length;i++){
     const flag=args[i],key=flags.get(flag);
@@ -263,9 +267,12 @@ export function parseAutomationArgs(args){
       if(!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value)))throw new Error('invalid_max_model_calls');
       result.settings[key]=Number(value);
     }else if(key==='binary')result.settings.binary=value;
+    else if(key==='motionSharedPath')result.settings.motionShared={...result.settings.motionShared,path:resolve(value)};
+    else if(key==='motionSharedSha256'){if(!/^[a-f0-9]{64}$/.test(value))throw new Error('invalid_motion_shared_sha256');result.settings.motionShared={...result.settings.motionShared,sha256:value};}
     else result[key]=value;
   }
-  if(!result.runDir)throw new Error('usage: automation.mjs --run FINISHED_WEEKLY_DIR [--out NEW_DIR] [--codex-bin PATH] [--max-model-calls N]');
+  if(result.settings.motionShared&&!(result.settings.motionShared.path&&result.settings.motionShared.sha256))throw new Error('motion_shared_needs_path_and_sha256');
+  if(!result.runDir)throw new Error('usage: automation.mjs --run FINISHED_WEEKLY_DIR [--out NEW_DIR] [--codex-bin PATH] [--max-model-calls N] [--motion-shared FEED.json --motion-shared-sha256 HEX]');
   return result;
 }
 

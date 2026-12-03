@@ -44,9 +44,15 @@ export function defaultDuration(file) {
 export const defaultDeps = (repo) => ({
   render: defaultRender, decode: (mp4, dir) => defaultDecode(mp4, dir, { repo }), fit: (req) => pythonFit(req, { repo }),
   trace: playerStateTrace, preview: defaultPreview, duration: defaultDuration, environment: () => defaultEnvironment({ repo }), log: () => {},
+  // P9 narration repair (motion-narration.mjs), loaded only when a narration change is actually repaired.
+  voice: async (a) => (await import('./motion-narration.mjs')).pythonVoice({ repo, ...a }),
+  audioQa: async (a) => (await import('./motion-narration.mjs')).pythonAudioQa({ repo, ...a }),
+  transcript: async (a) => (await import('./motion-narration.mjs')).pythonTranscript({ repo, ...a }),
+  timeline: async (a) => (await import('./motion-narration.mjs')).playerTimeline(a),
+  capture: async (a) => (await import('./motion-narration.mjs')).captureFrames(a),
 });
 
-async function renderOnce({ id, root, specPath, out, render, workers, log }) {
+export async function renderOnce({ id, root, specPath, out, render, workers, log }) {
   log(`render ${id} (${workers} workers)`);
   const run = await render({ root, specPath, workers });
   fs.mkdirSync(path.join(out, 'renders'), { recursive: true });
@@ -70,7 +76,11 @@ async function renderOnce({ id, root, specPath, out, render, workers, log }) {
  * changes: approved recaptures [{sceneId, raw:{path, sha256}, phase:'pre', target:{name, role}|null, bbox, viewport, moveProofSha256?}]
  * (in production P7 supplies them from the independently reviewed selection; here they are explicit inputs).
  */
-export async function renderMotionRepair({ repo, name, changes, out, workers = MOTION_WORKERS }, deps = defaultDeps(repo)) {
+export async function renderMotionRepair({ repo, name, changes, out, workers = MOTION_WORKERS, narration = null, voiceCharacters = 0, voiceJournal = null }, deps = defaultDeps(repo)) {
+  // An approved same-intent narration rewrite (alone or with recaptures) has its own render + certificate (P9).
+  if (Array.isArray(narration) && narration.length) {
+    return (await import('./motion-narration.mjs')).renderMotionNarrationRepair({ repo, name, changes: changes || [], narration, out, workers, voiceCharacters, voiceJournal }, deps);
+  }
   const log = deps.log || (() => {});
   check(workers === MOTION_WORKERS, 'motion_workers_unpinned', `workers=${workers} (owner decision: every render uses ${MOTION_WORKERS})`);
   assertNoCallerScope(changes, 'changes');

@@ -139,23 +139,22 @@ test('published but promotion failed: stays published, the prior baseline stays 
 
 test('article videos: the release binds the exact article patch (one video src); without the article state it holds; an edited article refuses', async (t) => {
   const { fakePylon, ARTICLE_BODY } = await import('./publish-fakes.mjs');
-  const { certifiedArticleBinding } = await import('../../tools/motion-publish.mjs');
   const { motionBatch } = await import('./motion-world.mjs');
   const held = motionBatch(t, { article: 'ART1' });
   const r = await runBatch(held);
   assert.equal(r.rows.find((x) => x.name === NAME).reason, 'motion_article_state_unavailable');
   const reader = fakePylon();
-  const articleState = async (id) => certifiedArticleBinding(await reader.getArticle(id), 'drive-file-0123456789');
+  const articleState = (id) => reader.getArticle(id);          // the Pylon article itself (as the bridge feed hands it over)
   const x = await certifiedJob(t, { batch: { article: 'ART1' }, motionDeps: { articleState } });
   const release = read(x.job.details.execution.automaticResult.release);
   assert.equal(release.output, 'video+article'); assert.equal(release.pylon.articleId, 'ART1');
   assert.equal(release.pylon.baseBodySha256, sha(ARTICLE_BODY));
-  assert.match(blocksToText((await import('../../tools/drift/slack.mjs')).buildDriftMessage({ id: 'DRY', ...x.job })), /no article text changes/);
+  assert.match(blocksToText((await import('../../tools/drift/slack.mjs')).buildDriftMessage({ id: 'DRY', ...x.job })), /No article text changes/);
   // Someone edits the article text after certification: refused before any write.
   const svc = fakeJobsService(x.job);
   x.w.pylon.article.current_published_content_html = x.w.pylon.article.current_draft_content_html = ARTICLE_BODY.replace('Intro', 'Edited intro');
   const refused = await executeJob(x.job, execDeps(x, svc));
-  assert.deepEqual([refused.status, refused.reason], ['failed', 'motion_release_stale']);
+  assert.deepEqual([refused.status, refused.reason], ['failed', 'motion_article_changed']);
   assert.equal(x.w.calls.driveUploads, 0); assert.equal(x.w.calls.pylonUpdates, 0);
   // Unedited: published, and only the video src of the article changed.
   const y = await certifiedJob(t, { batch: { article: 'ART1' }, motionDeps: { articleState } });

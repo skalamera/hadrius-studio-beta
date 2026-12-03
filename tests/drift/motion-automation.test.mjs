@@ -77,7 +77,8 @@ test('flag off: no Motion code path runs, every video goes the classic way exact
 test('holds stay out of the human queue and never touch classic stages: library unavailable, narration change, drawn slide, moved highlight, failed control, structure', async (t) => {
   const cases = [
     { over: { deps: { sharedScript: () => null } }, code: 'motion_library_unavailable', status: 'setup_required' },
-    { batch: { motionActions: [{ index: 0, action: 'replace_screenshot', newNarration: 'New words.' }] }, code: 'motion_narration_repair_unsupported', status: 'evidence_pending' },
+    // P9: a narration rewrite goes to the narration repair, which holds without the independent same-intent proof.
+    { batch: { motionActions: [{ index: 0, action: 'replace_screenshot', newNarration: 'New words.' }] }, code: 'motion_narration_review_unverified', status: 'evidence_pending' },
     { batch: { motionActions: [{ index: 2, action: 'replace_screenshot' }] }, code: 'motion_drawn_change_unproved', status: 'evidence_pending' },
     { batch: { motionActions: [{ index: 1, action: 'replace_screenshot_and_move_highlight' }] }, code: 'motion_target_move_unsupported', status: 'evidence_pending' },
     { renderDeps: { controlLeak: [5] }, code: 'motion_control_not_baseline', status: 'evidence_pending' },

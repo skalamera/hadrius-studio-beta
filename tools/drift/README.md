@@ -100,6 +100,13 @@ What happens with the setting on:
    engine comes from the fresh shared library script (`settings.sharedScripts` / `deps.sharedScript`), never a
    stale local `scripts/` copy. A video with no Motion evidence on this Mac and no shared record stays classic.
    A Motion video with no fresh shared record holds (`motion_library_unavailable`).
+   **Shared-script feed** (`motion-shared-feed.mjs`): the scrubbed weekly child cannot read the library or Pylon,
+   so before spawning it the bridge (`weekly-runner` `motionFeed`, only with the setting on) reads every run
+   video's shared script and, for a Motion script with a Pylon article, that article (read-only, `pylonGetArticle`)
+   into ONE file under `<scratch>/motion-shared/`, passed as `--motion-shared FILE --motion-shared-sha256 HEX`
+   (weekly.mjs → automation settings). File bytes and every entry are hash-checked; older than 48 h, missing or
+   tampered = unavailable, so the video holds. Manual reruns: `node tools/drift/automation.mjs --run DIR
+   --motion-shared FILE --motion-shared-sha256 HEX` (same freshness rule; the bridge logs the path and hash).
 2. **Replay/structure preflight** against the video's own published baseline (M6 `baseline.json` + the
    immutable `publish/<publishId>/inputs/` snapshot). The replayed local script may be the project form or the
    shared-library form of the same script; anything else holds. Holds happen before routing and are never
@@ -112,7 +119,13 @@ What happens with the setting on:
    (M2 geometry); scope is derived from the player trace, never supplied by a caller.
 5. **Independent certificate** (`motion-qa.mjs`) re-decodes everything, checks every protected frame and the full
    soundtrack, and writes `certify/release.json` — the exact bytes Approve binds (candidate SHA, spec/script,
-   every asset, profile, Drive file + base revision + md5, Pylon article base body + the one-video-src patch).
+   every asset, profile, Drive file + base revision + md5, Pylon article base body + live/draft state + the patch).
+   **Article binding** (`motion-article.mjs`): the article must be `baseline.pylon.articleId` (and the one the
+   shared script links); the patch is the whole current body with ONE video-src hole and, only when an approved
+   narration repair hands over `textReplacements` (contract in `motion-contracts.mjs`), the same words replaced
+   where the article holds the old narration verbatim exactly once (`release.pylon.textChanges`, offset-bound;
+   twice / inside markup → `motion_article_text_ambiguous`; absent → that article text is left as it is).
+   Pending Pylon edits or a review hold (`motion_article_shape`).
 6. **Retention**: `.drift-cache/automation/results/<inputKey>/<name>/motion-<key>/` holds `candidate.mp4`,
    `verification.json`, `automatic-qa.json`, `certify/release.json`, `repair.json`, decoded evidence, both render
    roots and `result.json` (file hashes). Resume reuses a result only if every byte, the certificate, the release
@@ -120,9 +133,11 @@ What happens with the setting on:
 7. **Submit** (`weekly-submit.mjs` → `motion-approval.bindMotionPayload`): a strict `auto_update` job with
    `details.execution.engine:"motion"`, `details.preview {path, sha256, verification, releaseSha256}` and a
    fingerprint bound to the release, so new bytes or a new release never inherit an old approval. The Slack
-   text shows the release hash, “no article text changes”, and partial coverage (`N captured slides checked; M
+   text shows the release hash, the article diff (or “No article text changes”, and whether the article is live
+   or a draft), and partial coverage (`N captured slides checked; M
    drawn, not checked`). The pre-post live check (`live-check.mjs` → `motionPreviewBaseIsLive`) requires the
-   bound M6 baseline to be active and Drive to hold exactly the base md5 at the base revision.
+   bound M6 baseline to be active, Drive to hold exactly the base md5 at the base revision and (article videos)
+   the bound Pylon article to be unchanged and in the same live/draft state (`motion_article_changed`).
 8. **Preview**: `/drift/jobs/:id/preview` serves a Motion job only through `resolveMotionPreviewFile` (MP4
    container signature, regular file, no link, under `.drift-cache`, bytes = previewed SHA, release still bound).
    Classic jobs keep the old resolver (whose PNG-only check still blocks classic MP4 previews; unchanged).
@@ -130,7 +145,8 @@ What happens with the setting on:
    approved byte (no re-render, no TTS, no model), refuse if anything changed since certification (baseline,
    project spec, shared script, Drive revision/md5, article bytes), stage the candidate under
    `out/_motion/<name>/publish/<publishId>/candidate/`, take the M1 project reservation and publish through M6
-   `publishCertified` (journaled: Drive same file + previous revision kept forever, Pylon video src only, library,
+   `publishCertified` (journaled: Drive same file + previous revision kept forever, Pylon: exactly the certified
+   patch with the uploaded video URL in its one hole, live stays live / draft stays draft, library,
    bundle), check the readbacks, then `promoteCertified` — the **single promotion point** — installs the project
    revision (M3), freezes `publish/<publishId>/inputs/` and activates `baseline.json`/`drive-live.json`. That
    promoted state is what the next weekly run resolves. If promotion fails, the update stays published, the
@@ -146,16 +162,52 @@ real *Add a new employee in the People directory* video, slides s10/s11), `motio
 `motion_control_not_baseline`, `motion_library_unavailable`, `motion_article_state_unavailable`,
 `motion_baseline_stale`, `motion_release_stale`, `motion_project_edited`. Holds stay out of the human queue.
 
-**Not supported (held):** narration repair (P9 deferred by the owner), Spanish videos
+**Not supported (held):** Spanish videos
 (`motion_localized_baseline_mapping_required`), structural changes (added/removed/reordered slides),
 moving a highlight, and drawn slides — they are reported `drawn, not checked` and never repaired. A drawn
 slide on the same page as a changed slide makes the existing selection policy route the video to a person.
-Article videos also need the bridge to supply the Pylon article state (`deps.motion.articleState`); the
-scrubbed weekly child has none, so they hold `motion_article_state_unavailable` until that is wired.
+Article videos repair like video-only ones once the feed supplies the article (`deps.motion.articleState` /
+the feed's `articleState`); without it they hold `motion_article_state_unavailable`. A Drive-link article (no
+`<video>`) keeps its body; narration text in such an article is not updated (held).
+
+**Narration repair (P9, `motion-narration.mjs`; same gate, still dark).** When the unchanged classic narration review
+(independent author + current-image verifier, same budget; no new model call) rewrote a captured slide's line with the
+same intent, the Motion adapter repairs it instead of holding:
+1. *Bind* before any render or spend: the old text must be the published spoken line (spec, take text and script);
+   silent→spoken, spoken→silent, a drawn slide, a separate on-screen caption or a missing proof hold.
+2. *Exact control* first (as above). Then *voice only the changed lines* (`renderer/motion_voice_drift.py`): the published
+   spec's voice, proven by EVERY frozen take's cache name (voice + model), never a default voice; cached lines cost 0;
+   the confirmed allowance (`voiceCharacters`, default **0** = only cached takes) and then the ElevenLabs balance are
+   checked before any paid call (`motion_voice_allowance_exceeded`, `motion_voice_credits_unavailable`); each paid call
+   is journaled (`.drift-cache/automation/motion-voice/<name>/voice-journal.json`, pending → committed/uncertain); an
+   unresolved charge refuses further voicing (`motion_voice_spend_unresolved`). Unchanged takes stay the frozen bytes.
+   Spend is appended to the candidate project's `costs.json` with `by:"drift"`.
+3. *Retime*: the scene's length changes by the take difference rounded UP to whole 0.1 s (3 frames), so every later scene
+   moves by whole frames. Nothing else in the spec changes.
+4. *Certificate* (scene-aligned, exact wherever exactness is possible, never a similarity floor): candidate spec/script =
+   published + exactly the approved lines/takes/lengths; retime map derived from both frozen player timelines (unchanged
+   scenes keep their own timing; the only allowed side effect is the next step's first camera move, pinned to the
+   player's hand-off code); every frame of every unchanged scene drawn pixel-identically by the frozen player at its
+   offset (lossless screenshots, aligned page partitions); decoded frames exact for the derived stable prefix; and an
+   independent re-render of the certified project decodes equal to the candidate (frames, PTS, audio). Sound: the
+   frozen renderer's mix is reproduced bit for bit for the published video AND the candidate (control style), the music
+   bed is the same file laid from 0 (equal up to the fade-out, which follows the length by the renderer's rule), the
+   voice stem equals the published one per unchanged line at its offset, new takes have the neighbours' format and
+   loudness range. Words: candidate-bound offline ASR (small.en, offline); old-only words or recall < 0.8 hold.
+   **Measured limitation:** the pinned renderer's final x264 pass puts keyframes at fixed frame positions and the
+   worker pages move, so decoded frames of shifted scenes are never equal to the published ones at the offset (0 of
+   ~1,100 on the dry run below); they are proven losslessly and by exact reproduction instead. The release carries
+   `narration: {mode:"same-intent", changes, textReplacements:[{sceneId, old, new}]}` for the article step.
+   Local proof: `node tools/drift/motion-narration-dryrun.mjs --name <video> --scene sNN --donor sMM --out
+   out/drift-runs/motion-narration-dryrun-<id> [--tamper-frame sNN] [--tamper-take sNN]` (synthetic line, FAKE voice =
+   another published take, FAKE ASR; ~10 min). A real run needs a confirmed ElevenLabs allowance + the cached offline
+   ASR model; neither was used.
 
 Tests (synthetic only): `tests/drift/motion-automation.test.mjs`, `motion-publish-drift.test.mjs`,
 `motion-e2e.test.mjs` (detection → repair → certificate → approval → publish → promotion → next run sees
-no change → Undo).
+no change → Undo; also an article video, live and draft, fed through the bridge feed), `motion-article.test.mjs`
+(article patch, text replacements, feed, live check/executor refusals, publish + exact Undo), `motion-narration.test.mjs`
+(P9 narration repair) and `tests/renderer/test_motion_drift_qa.py`, `test_motion_voice_drift.py`.
 
 ## Local visual candidate foundation
 

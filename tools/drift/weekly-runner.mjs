@@ -27,7 +27,7 @@ const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e)
 /** Names from an allowlist file (same parser weekly.mjs uses). */
 export function readAllowlist(file) { return parseNames({ allowlistText: fs.readFileSync(file, 'utf8') }); }
 
-export function weeklyArgs({ weeklyPath, outDir, names = null, allowlistPath = null, captureDryRun = false, perVideoMin = PER_VIDEO_MIN, noJudge = false, maxModelCalls = null, noRehearse = false, session = null }) {
+export function weeklyArgs({ weeklyPath, outDir, names = null, allowlistPath = null, captureDryRun = false, perVideoMin = PER_VIDEO_MIN, noJudge = false, maxModelCalls = null, noRehearse = false, session = null, motionShared = null }) {
   const a = [weeklyPath, '--once'];
   if (allowlistPath) a.push('--allowlist', allowlistPath); else a.push('--names', names.join(','));
   a.push('--out', outDir, '--timeout-min', String(perVideoMin));
@@ -36,6 +36,7 @@ export function weeklyArgs({ weeklyPath, outDir, names = null, allowlistPath = n
   if (maxModelCalls != null) a.push('--max-model-calls', String(maxModelCalls));
   if (noRehearse) a.push('--no-rehearse');
   if (session) { if (!['automation', 'owner'].includes(session)) throw new Error(`invalid_session:${session}`); a.push('--session', session); }
+  if (motionShared) a.push('--motion-shared', motionShared.path, '--motion-shared-sha256', motionShared.sha256);   // M7 Motion feed (bridge-resolved)
   return a;
 }
 
@@ -45,9 +46,11 @@ export function weeklyArgs({ weeklyPath, outDir, names = null, allowlistPath = n
  * @param {string} o.scratch         where run dirs and the lock live (outside the repo)
  * @param {string} o.logPath         child stdout/stderr (appended)
  * @param {(run)=>Promise<any>} [o.onFinished]  called after the child exits (the bridge submits here)
+ * @param {{enabled:()=>boolean, build:({id,names})=>Promise<{path,sha256}|null>}} [o.motionFeed]  M7 (KBS_DRIFT_MOTION only):
+ *        the bridge resolves the fresh shared-library/Pylon feed before the child starts. Disabled -> start() is unchanged.
  */
 export function createWeeklyRunner({ repo, scratch, logPath, onFinished = async () => null, spawnImpl = nodeSpawn, nodePath = process.execPath, env = process.env, now = () => new Date(), log = () => {}, perVideoMin = PER_VIDEO_MIN,
-  exclusionsLoader = () => loadExclusions(), readScript = repoScriptReader(repo) }) {
+  exclusionsLoader = () => loadExclusions(), readScript = repoScriptReader(repo), motionFeed = null, motionFeedTimeoutMs = 10 * 60_000 }) {
   let current = null, last = null;
   const lockPath = path.join(scratch, LOCK_NAME);
   const pub = (r) => r && ({ id: r.id, source: r.source, outDir: r.outDir, names: r.names, excluded: r.excluded ?? [], allowlistPath: r.allowlistPath, submitDryRun: r.submitDryRun, captureDryRun: r.captureDryRun, session: r.session ?? 'automation', prsByName: r.prsByName ?? {},
@@ -86,12 +89,32 @@ export function createWeeklyRunner({ repo, scratch, logPath, onFinished = async 
     if (!acquireLock({ pid: process.pid, id, outDir, startedAt: now().toISOString() })) return { started: false, error: 'busy_other_process', lock: lockPath };
     const timeoutMs = Math.min(MAX_TOTAL_MS, part.kept.length * (perVideoMin + 1) * 60_000 + 5 * 60_000);
     const run = current = { id, source, outDir, names: list, excluded: part.excluded.map((x) => ({ name: x.name, rule: x.rule, reason: 'excluded' })), allowlistPath, submitDryRun: submitDryRun !== false, captureDryRun: !!captureDryRun, prsByName, session: session ?? 'automation', startedAt: now().toISOString(), timeoutMs };
+    if (motionFeed?.enabled?.() === true) {
+      // M7: resolve the fresh shared-library + Pylon feed first (async), then spawn. A failed/slow feed still runs the
+      // week: Motion videos are then held (motion_library_unavailable), classic videos are unaffected.
+      (async () => {
+        let feed = null;
+        try {
+          feed = await Promise.race([motionFeed.build({ id, names: part.kept }), new Promise((_, rej) => { const t = setTimeout(() => rej(new Error('timed out')), motionFeedTimeoutMs); t.unref?.(); })]);
+          if (feed && !(typeof feed.path === 'string' && path.isAbsolute(feed.path) && /^[a-f0-9]{64}$/.test(feed.sha256 || ''))) throw new Error('invalid feed reference');
+        } catch (e) { feed = null; log(`[drift-weekly] ${id}: Motion shared-script feed unavailable (${String(e?.message || e).slice(0, 200)}); Motion videos will be held`); }
+        run.motionShared = feed;
+        const r = launch(run, feed, noJudge);
+        if (!r.started) { last = { ...run, finishedAt: now().toISOString(), error: r.error }; log(`[drift-weekly] ${id} could not start: ${r.error}`); }
+      })();
+      return { started: true, run: pub(run) };
+    }
+    return launch(run, null, noJudge);
+  }
+
+  function launch(run, motionShared, noJudge) {
+    const { id, outDir, allowlistPath, captureDryRun, timeoutMs, names: list } = run;
     let fd;
     try {
       fs.mkdirSync(path.dirname(logPath), { recursive: true });
       fd = fs.openSync(logPath, 'a');
       fs.writeSync(fd, `\n[drift-weekly] ${run.startedAt} start ${id}: ${list.length} video(s), submit ${run.submitDryRun ? 'DRY RUN' : 'LIVE'}${run.captureDryRun ? ', capture dry run' : ''}${run.excluded.length ? `, ${run.excluded.length} excluded (exclusions.json)` : ''} -> ${outDir}\n`);
-      const child = spawnImpl(nodePath, weeklyArgs({ weeklyPath: path.join(repo, 'tools', 'drift', 'weekly.mjs'), outDir, names: allowlistPath ? null : list, allowlistPath, captureDryRun, perVideoMin, noJudge, session: run.session }),
+      const child = spawnImpl(nodePath, weeklyArgs({ weeklyPath: path.join(repo, 'tools', 'drift', 'weekly.mjs'), outDir, names: allowlistPath ? null : list, allowlistPath, captureDryRun, perVideoMin, noJudge, session: run.session, motionShared }),
         { cwd: repo, env: scrubEnv(env), stdio: ['ignore', fd, fd] });
       run.pid = child.pid;
       // Persist the run in the lock so a restarted bridge can adopt the orphaned child (recover()).

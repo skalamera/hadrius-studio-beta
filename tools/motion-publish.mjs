@@ -23,6 +23,7 @@ import { readLiveRecord, LIVE_RECORD } from './drift/live-version.mjs';
 import { openMotionJournal, writeDurable, writeDurableJson, syncFile, listInterruptedMotionPublishes } from './motion-journal.mjs';
 import { bindReview, checkReview, freezeReviewFiles, prepareArticleTemplate, finalizeArticleTemplate, swapArticleTemplate, assertMotionName, canon, ignoredEntry, VIDEO_TOKEN } from './motion-publish-review.mjs';
 import { specVersion } from './motion-spec.mjs';
+import { motionArticlePatch } from './drift/motion-article.mjs';
 import { libraryScriptFor, sharedFingerprint, drawnSlides } from './motion-script.mjs';
 import { buildManifest, bundlePaths, pushBlobs, uploadBundle, markSynced, SHARED_MUSIC } from './motion-bundle.mjs';
 
@@ -141,11 +142,14 @@ const readBody = (req) => new Promise((resolve, reject) => {
   req.on('error', reject);
 });
 
-/** The exact article binding a certified (drift) publish may perform: ONE video src replaced, no text change. */
-export function certifiedArticleBinding(article, driveFileId) {
-  const state = articleState(article), plan = planVideoReplacement(state.body, { driveFileId });
-  const template = swapArticleTemplate({ article, state, plan }, null);
-  return { bodySha256: sha(state.body), published: !!state.published, pendingReview: !!state.pendingReview, pendingDraft: !!state.pendingDraft, patchSha256: sha(template.bodyHtml), mode: plan.mode };
+/**
+ * The exact article binding a certified (drift) publish may perform: the whole current body with ONE video src hole and,
+ * for an approved narration repair, only the release's occurrence-bound text changes (tools/drift/motion-article.mjs).
+ * Without textChanges the patch hash is the classic one-hole swap template's hash.
+ */
+export function certifiedArticleBinding(article, driveFileId, { textChanges = [] } = {}) {
+  const b = motionArticlePatch(article, driveFileId, { textChanges });
+  return { bodySha256: b.bodySha256, published: b.published, pendingReview: b.pendingReview, pendingDraft: b.pendingDraft, patchSha256: b.patchSha256, mode: b.mode, templateBody: b.templateBody, textChanges: b.textChanges };
 }
 
 /** publish/<publishId>/inputs/: the installed spec/script bytes, every asset and the renderer files, verified. */
@@ -840,9 +844,13 @@ export function createMotionPublisher(deps) {
     // M7 release binding: refuse if anything changed since certification (Drive revision, shared script, article bytes).
     if (expected.driveRevisionId && live.headRevisionId !== expected.driveRevisionId) throw new Error('The video on Google Drive has a newer revision than the one the update was certified on. Nothing was published.');
     if (expected.sharedFingerprint && sharedFingerprint(shared?.script) !== expected.sharedFingerprint) throw new Error('The shared script changed after the update was certified. Nothing was published.');
+    let certifiedTemplate = null;
     if (expected.article !== undefined) {
-      const bound = swap ? certifiedArticleBinding(swap.article, live.id) : null;
-      if (!!bound !== !!expected.article || (bound && (bound.bodySha256 !== expected.article.baseBodySha256 || bound.published !== expected.article.published || bound.patchSha256 !== expected.article.patchSha256 || String(swap.article.id) !== String(expected.article.articleId)))) throw new Error('The Pylon article is not the one the update was certified for. Nothing was published.');
+      let bound = null;
+      try { bound = swap ? certifiedArticleBinding(swap.article, live.id, { textChanges: expected.article?.textChanges || [] }) : null; } catch { bound = false; }
+      if (bound === false || !!bound !== !!expected.article || (bound && (bound.bodySha256 !== expected.article.baseBodySha256 || bound.published !== expected.article.published || bound.patchSha256 !== expected.article.patchSha256 || String(swap.article.id) !== String(expected.article.articleId)))) throw new Error('The Pylon article is not the one the update was certified for. Nothing was published.');
+      // The approved article bytes: the certified body (with any bound narration text changes) and its one video hole.
+      if (bound) certifiedTemplate = { ...swapArticleTemplate(swap, mp4Sha), bodyHtml: bound.templateBody };
     }
     if (expected.assets && canon(assets.map((a) => [a.path, a.sha256])) !== canon(expected.assets.map((a) => [a.path, a.sha256]))) throw new Error('The candidate files are not the certified ones. Nothing was published.');
     const head = await store.head(name);
@@ -855,7 +863,7 @@ export function createMotionPublisher(deps) {
     journal.set('artifactId', reg.artifactId);
     const c = { name, baseName: name, english: true, lang, dir: p.dir, jdir, journal, job: null, publishId, jobId, frozen: path.join(jdir, `${name}.mp4`), stageDir: path.join(jdir, 'bundle-stage'),
       review, live, livePermissions, driveTitle: formatTitle(name), module: (await resolveModule(name, built.script)) || 'Other', title: built.script.title, swap, wantsArticle, plan: { output: wantsArticle ? 'video+article' : 'video', article: swap ? 'swap' : 'none' },
-      template: swap ? swapArticleTemplate(swap, mp4Sha) : null, shared, script: built.script, projectScript: cScript, head, specVersion: specVersion(cText), specSha256: sha(cText),
+      template: swap ? (certifiedTemplate || swapArticleTemplate(swap, mp4Sha)) : null, shared, script: built.script, projectScript: cScript, head, specVersion: specVersion(cText), specSha256: sha(cText),
       assets, renderer: rendererIdentity(inputsRoot || REPO_ROOT), reviewSha256: null, articleSha256: null, prevBaseline: p.baseline, prevOrigin: p.origin, publishedAt: now() };
     try {
       // The candidate bundle carries M3's prepared edit state (next revision + its history), never the live review.json.

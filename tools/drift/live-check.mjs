@@ -12,9 +12,10 @@ import { expectedLiveMd5 } from './live-version.mjs';
  * -> {ok:true, driveMd5, baselineMd5} | {ok:false, reason, detail?}
  * deps: {repo, drive:{getFile(id)}, readScript(name)->script|null}
  */
-export async function previewBaseIsLive(payload, { repo, drive, readScript }) {
-  // A Motion job (M7, only produced with KBS_DRIFT_MOTION=1) is checked against its M6 baseline; never the classic one.
-  if (payload?.details?.execution?.engine === 'motion') return (await import('./motion-approval.mjs')).motionPreviewBaseIsLive(payload, { repo, drive, readScript });
+export async function previewBaseIsLive(payload, { repo, drive, readScript, pylon = null }) {
+  // A Motion job (M7, only produced with KBS_DRIFT_MOTION=1) is checked against its M6 baseline (and its bound Pylon
+  // article, read through the injected tools/pylon.mjs client); never the classic one. Classic ignores `pylon`.
+  if (payload?.details?.execution?.engine === 'motion') return (await import('./motion-approval.mjs')).motionPreviewBaseIsLive(payload, { repo, drive, readScript, pylon });
   const name = payload?.video_name;
   const ex = payload?.details?.execution || {};
   const baseDir = ex.automaticResult?.baselineDir || ex.rebaselineDir || null;

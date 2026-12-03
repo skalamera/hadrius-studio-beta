@@ -6,7 +6,8 @@
 //      with no Motion evidence on this Mac and no shared record stays classic exactly as before;
 //   2. preflights a Motion video's replay/structure against its own published baseline (holds, never no_change);
 //   3. after the unchanged independent review/selection/preparation routed it to automatic_repair, turns the prepared,
-//      reviewed selection into recapture changes (visual-only: narration-changing drift holds, P9 is deferred), renders
+//      reviewed selection into recapture changes (plus, P9, any independently approved same-intent narration rewrite:
+//      motion-narration.mjs voices only those lines in the video's own voice, retimes and certifies scene-aligned), renders
 //      control -> candidate (renderMotionRepair: exact control first, 4 workers), certifies it independently with a real
 //      release.json (P8), retains everything under .drift-cache/automation/results/<inputKey>/<name>/motion-<key>/ and
 //      returns a row the submitter can post. Every retained byte is rehashed before a cached result is reused.
@@ -16,13 +17,14 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { MotionHold, hold, canon, sha256, SHA256, MOTION_WORKERS, assertLanguage, validateMotionAutomaticResult, validateMotionCertificate,
-  validateMotionRelease } from './motion-contracts.mjs';
+  validateMotionRelease, validateNarrationTextReplacements } from './motion-contracts.mjs';
 import { resolvePublishedSnapshot, publishedEngine, motionCacheKey } from './motion-inputs.mjs';
 import { preflightMotionReplay, motionCoverage, replayProjection } from './motion-detection.mjs';
 import { validateMotionPatch, recordedGeometry } from './motion-patch.mjs';
 import { motionHoldMessage, holdStatus, coverageText } from './motion-holds.mjs';
 import { sharedFingerprint, libraryScriptFor } from '../motion-script.mjs';
 import { rendererIdentity } from '../motion-publish.mjs';
+import { motionArticlePatch } from './motion-article.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const check = (ok, code, detail) => { if (!ok) hold(code, detail); };
@@ -31,7 +33,7 @@ const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const writeJson = (p, v) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(v, null, 1) + '\n', { flag: 'wx' }); };
 export const MOTION_AUTOMATION_VERSION = 'weekly-motion-repairs-v1';
 /** The QA/renderer-orchestration sources a retained Motion result was certified by; any change forces a fresh render. */
-export const MOTION_QA_FILES = Object.freeze(['motion-qa.mjs', 'motion-scope.mjs', 'motion-contracts.mjs', 'motion-render-repairs.mjs', 'motion-patch.mjs', 'motion-inputs.mjs', 'motion-automation.mjs']);
+export const MOTION_QA_FILES = Object.freeze(['motion-qa.mjs', 'motion-scope.mjs', 'motion-contracts.mjs', 'motion-render-repairs.mjs', 'motion-patch.mjs', 'motion-inputs.mjs', 'motion-automation.mjs', 'motion-article.mjs', 'motion-narration.mjs']);
 export const motionQaVersion = () => sha256(canon(MOTION_QA_FILES.map((f) => [f, hashFile(path.join(HERE, f))])));
 
 /** A row for a held Motion video: plain English, never human_required, never no_change. */
@@ -56,13 +58,14 @@ export function motionEngineFor({ name, repo, shared }) {
 }
 
 /**
- * The reviewed, prepared selection -> approved recapture changes for renderMotionRepair. Visual-only: a narration change
- * holds (P9 deferred); a moved highlight holds (no geometry-only proof producer yet). Joins by motionSceneId.
+ * The reviewed, prepared selection -> approved recapture changes for renderMotionRepair. A narration change (unless the
+ * caller bound it for the P9 path: allowNarration) holds; a moved highlight holds (no geometry-only proof producer yet). Joins by motionSceneId.
  */
-export function motionChangesFromPrepared({ job, repair, snap, detection = null }) {
+export function motionChangesFromPrepared({ job, repair, snap, detection = null, allowNarration = false }) {
   check(repair && Array.isArray(repair.actions), 'motion_result_invalid', 'prepared repair has no actions');
+  // A narration rewrite is repaired by the P9 path (motion-narration.mjs) when the caller bound it; never silently dropped.
   const narration = repair.actions.filter((a) => a.newNarration != null || a.narrationChange);
-  check(!narration.length, 'motion_narration_repair_unsupported', `step(s) ${narration.map((a) => a.index + 1).join(', ')} need new narration`);
+  check(allowNarration || !narration.length, 'motion_narration_repair_unsupported', `step(s) ${narration.map((a) => a.index + 1).join(', ')} need new narration`);
   const moved = repair.actions.filter((a) => a.action === 'replace_screenshot_and_move_highlight');
   check(!moved.length, 'motion_target_move_unsupported', `step(s) ${moved.map((a) => a.index + 1).join(', ')}`);
   const indices = [...new Set([...repair.actions.map((a) => a.index), ...(repair.extended || [])])].sort((a, b) => a - b);
@@ -86,19 +89,36 @@ export function motionChangesFromPrepared({ job, repair, snap, detection = null 
 }
 
 /**
- * Pylon base state for the release: null for a video-only output or no linked article; otherwise the article's
- * exact body hash, state, and the hash of the tokenized replacement (ONE $CERTIFIED_VIDEO_URL hole at the video src).
- * `articleState(articleId)` -> {bodySha256, published, pendingReview, pendingDraft, patchSha256} is injected by the
- * bridge; without it a video+article Motion video holds (the scrubbed weekly child has no Pylon access).
+ * The Pylon article a Motion release binds: null for a video-only output or no linked article. The article must be the
+ * one this video was published with (baseline.pylon.articleId). `articleState(articleId)` -> the Pylon article object
+ * (tools/pylon.mjs pylonGetArticle shape: is_published, current_published_content_html, current_draft_content_html,
+ * approval_info) or null; the bridge hands it to the scrubbed weekly child through the hash-bound shared feed
+ * (motion-shared-feed.mjs). Without it, a video+article Motion video holds (motion_article_state_unavailable).
  */
-export async function articleBinding({ spec, shared, articleState = null }) {
+export async function readBoundArticle({ spec, shared, baseline, articleState = null }) {
   if (spec.output !== 'video+article' || !shared?.pylonArticleId) return null;
-  if (!articleState) hold('motion_article_state_unavailable', `article ${shared.pylonArticleId}`);
-  const a = await articleState(shared.pylonArticleId);
-  check(a && SHA256.test(a.bodySha256 || '') && SHA256.test(a.patchSha256 || ''), 'motion_article_state_unavailable', 'article state incomplete');
-  check(!a.pendingDraft && !a.pendingReview, 'motion_release_stale', 'the Pylon article has unpublished edits or a review');
-  return { articleId: String(shared.pylonArticleId), baseBodySha256: a.bodySha256, published: !!a.published, pendingReview: false, patchSha256: a.patchSha256 };
+  const id = String(shared.pylonArticleId);
+  check(baseline?.pylon?.articleId != null && String(baseline.pylon.articleId) === id, 'motion_article_mismatch', `shared article ${id}, published article ${baseline?.pylon?.articleId ?? 'none'}`);
+  if (!articleState) hold('motion_article_state_unavailable', `article ${id}`);
+  let a;
+  try { a = await articleState(id); } catch (e) { hold('motion_article_state_unavailable', `article ${id}: ${String(e?.message || e).slice(0, 160)}`); }
+  check(a && typeof a === 'object', 'motion_article_state_unavailable', `article ${id} could not be read`);
+  check(a.id == null || String(a.id) === id, 'motion_article_mismatch', `asked for ${id}, Pylon answered ${a.id}`);
+  return a;
 }
+
+/**
+ * The release's pylon binding (plan 3.3): base body hash, live/draft state, and the hash of the exact patch: the whole
+ * body with ONE video-src hole plus, when an approved narration repair supplies textReplacements, the occurrence-bound
+ * article text changes (motion-article.mjs). An article with pending edits or in review holds.
+ */
+export function articleBinding({ article, articleId, driveFileId, textReplacements = [] }) {
+  if (!article) return null;
+  const b = motionArticlePatch(article, driveFileId, { textReplacements });
+  check(!b.pendingDraft && !b.pendingReview, 'motion_article_shape', 'the Pylon article has unpublished edits or a review');
+  return { articleId: String(articleId ?? b.articleId), baseBodySha256: b.bodySha256, published: b.published, pendingReview: false, patchSha256: b.patchSha256, mode: b.mode, textChanges: b.textChanges };
+}
+
 
 /** Reuse a retained result only when every byte, the certificate, the release and the QA version still hold. */
 export function loadMotionResult(file, { cacheKey, qaVersion }) {
@@ -107,9 +127,9 @@ export function loadMotionResult(file, { cacheKey, qaVersion }) {
     if (saved.schema !== 1 || saved.engine !== 'motion' || saved.cacheKey !== cacheKey || saved.qaVersion !== qaVersion || !Array.isArray(saved.files) || !saved.files.length) return null;
     for (const f of saved.files) if (!fs.existsSync(f.path) || fs.lstatSync(f.path).isSymbolicLink() || hashFile(f.path) !== f.sha256) return null;
     const r = validateMotionAutomaticResult(saved.result, { checkFiles: true });
-    const cert = validateMotionCertificate(readJson(r.verification));
     const relBytes = fs.readFileSync(r.release);
-    validateMotionRelease(JSON.parse(relBytes.toString('utf8')));
+    const rel = validateMotionRelease(JSON.parse(relBytes.toString('utf8')));
+    const cert = validateMotionCertificate(readJson(r.verification), { mode: rel.narration.mode });
     const qa = readJson(r.automaticQa);
     if (hashFile(r.candidate) !== r.sha256 || cert.candidate_sha256 !== r.sha256 || sha256(relBytes) !== r.releaseSha256 || cert.release_sha256 !== r.releaseSha256
       || qa.ok !== true || qa.verificationSha256 !== hashFile(r.verification) || qa.releaseSha256 !== r.releaseSha256 || qa.candidateSha256 !== r.sha256) return null;
@@ -174,9 +194,14 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
     const base = { engine: 'motion', coverage: { ...coverage, text: coverageText(coverage) } };
     try {
       const { snap, shared } = ctx;
-      const changes = motionChangesFromPrepared({ job, repair: video?.repair, snap, detection: ctx.detection });
+      // P9: an approved same-intent narration rewrite (classic narration review's author + verifier) is bound first.
+      const nar = video?.repair?.actions?.some((a) => a.newNarration != null || a.narrationChange) ? await import('./motion-narration.mjs') : null;
+      const narration = nar ? nar.narrationFromPrepared({ job, repair: video.repair, snap, detection: ctx.detection }) : [];
+      const bound = nar ? nar.validateNarrationChanges({ snap, narration }) : [];
+      const changes = motionChangesFromPrepared({ job, repair: video?.repair, snap, detection: ctx.detection, allowNarration: bound.length > 0 });
       validateMotionPatch({ baselineSpec: snap.spec, baselineScript: snap.script, scenes: snap.scenes, changes });     // before any render
-      const pylon = await articleBinding({ spec: snap.spec, shared, articleState: deps.articleState || null });
+      const article = await readBoundArticle({ spec: snap.spec, shared, baseline: snap.baseline, articleState: deps.articleState || null });
+      const pylon = articleBinding({ article, articleId: shared?.pylonArticleId, driveFileId: snap.baseline.drive?.fileId });
       check(typeof snap.baseline.drive?.revisionId === 'string' && snap.baseline.drive.revisionId, 'motion_baseline_invalid', 'baseline.drive.revisionId');
       const preparationJob = path.join(preparationDir, name, 'job.json');
       const release = { selectionInputHash: selection.inputHash, preparationHash: fs.existsSync(preparationJob) ? hashFile(preparationJob) : sha256(canon(video)),
@@ -185,7 +210,7 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
       let current = null; try { current = rendererIdentity(repo); } catch { current = null; }
       const cacheKey = motionCacheKey({ baselineSha256: snap.baselineSha256, inputHash: sha256(canon(snap.assets.map((a) => [a.path, a.sha256]))),
         selectionHash: selection.inputHash, preparationHash: release.preparationHash, reviewHash: sha256(canon(reviewRows || [])),
-        repairPlanKey: sha256(canon({ changes: changes.map((c) => [c.sceneId, c.raw.sha256]), release })),
+        repairPlanKey: sha256(canon({ changes: changes.map((c) => [c.sceneId, c.raw.sha256]), release, ...(bound.length ? { narration: bound.map((b) => [b.sceneId, b.oldSha256, b.newSha256, b.proofSha256]) } : {}) })),
         profileSha256: sha256(canon({ workers: MOTION_WORKERS, policy: 'exact', published: snap.baseline.renderer.sha256, current })), qaSourceSha256: qaVersion });
       const index = path.join(stateRoot, 'result-index', inputKey, `${name}.motion.json`);
       const prior = fs.existsSync(index) ? loadMotionResult(readJson(index).path, { cacheKey, qaVersion }) : null;
@@ -193,8 +218,16 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
       let out = path.join(stateRoot, 'results', inputKey, name, `motion-${cacheKey.slice(0, 16)}`), n = 1;
       while (fs.existsSync(out)) out = path.join(stateRoot, 'results', inputKey, name, `motion-${cacheKey.slice(0, 16)}-retry-${n++}`);
       counts.renders++;
-      const r = await render({ repo, name, changes, out, workers: MOTION_WORKERS }, await depsFor());
+      const r = await render({ repo, name, changes, out, workers: MOTION_WORKERS,
+        ...(bound.length ? { narration, voiceCharacters: deps.voiceCharacters ?? 0, voiceJournal: path.join(stateRoot, 'motion-voice', name, 'voice-journal.json') } : {}) }, await depsFor());
       if (r.status !== 'rendered') hold(r.holdCode || 'motion_probe_render_failed', r.holdDetail || null);
+      // An approved narration repair hands over the exact old/new narration text (contract: motion-contracts
+      // articleTextForm); the article gets the same words where it contains the old ones verbatim, exactly once.
+      const reps = r.narration?.textReplacements;
+      if (Array.isArray(reps) && reps.length) {
+        validateNarrationTextReplacements(reps, 'render.narration.textReplacements');
+        if (article) release.pylon = articleBinding({ article, articleId: shared?.pylonArticleId, driveFileId: snap.baseline.drive?.fileId, textReplacements: reps });
+      }
       counts.certifications++;
       const cert = await certify({ repo, name, out, release }, await depsFor());
       const saved = retain({ out, cert, name, cacheKey, qaVersion, inputKey, snap });

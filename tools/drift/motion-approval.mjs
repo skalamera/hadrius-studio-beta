@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import { hold, MotionHold, SHA256, MOTION_WORKERS, validateMotionJob, validateMotionAutomaticResult, validateMotionRelease, validateMotionCertificate,
   canon } from './motion-contracts.mjs';
 import { coverageText } from './motion-holds.mjs';
+import { articleChangeText, articleBindingDiffers } from './motion-article.mjs';
 
 const check = (ok, code, detail) => { if (!ok) hold(code, detail); };
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
@@ -33,7 +34,7 @@ export function verifyCertifiedMotion(ar) {
   try { release = JSON.parse(relBytes.toString('utf8')); } catch { hold('motion_release_invalid', 'release.json is not JSON'); }
   validateMotionRelease(release);
   check(release.candidateSha256 === ar.sha256 && release.baselineSha256 === ar.baselineSha256 && release.profileSha256 === ar.profileSha256, 'motion_release_invalid', 'release does not bind this candidate/baseline/profile');
-  const cert = validateMotionCertificate(JSON.parse(fs.readFileSync(regular(ar.verification, 'verification.json'), 'utf8')));
+  const cert = validateMotionCertificate(JSON.parse(fs.readFileSync(regular(ar.verification, 'verification.json'), 'utf8')), { mode: release.narration.mode });   // P9: the release says which certificate
   check(cert.candidate_sha256 === ar.sha256 && cert.release_sha256 === ar.releaseSha256 && cert.baseline_sha256 === ar.baselineSha256 && cert.profile_sha256 === ar.profileSha256,
     'motion_result_invalid', 'the certificate does not bind this candidate/release');
   const qa = JSON.parse(fs.readFileSync(regular(ar.automaticQa, 'automatic-qa.json'), 'utf8'));
@@ -54,9 +55,9 @@ export function bindMotionPayload(payload, automation, name) {
   d.preview = { path: r.candidate, sha256: r.sha256, verification: r.verification, releaseSha256: r.releaseSha256 };
   const frames = cert.scope.frames, kept = cert.video.protectedCompared;
   d.untouched = { ...(d.untouched || {}), framesPreservedPct: Math.round((kept / frames) * 1000) / 10 };
-  d.elevenLabsChars = 0;
+  d.elevenLabsChars = release.narration.mode === 'same-intent' ? (cert.audio.elevenLabsCharacters ?? 0) : 0;   // P9 narration repairs voice changed lines
   d.motion = { releaseSha256: r.releaseSha256, policy: 'exact', workers: MOTION_WORKERS,
-    article: release.pylon ? 'Only the video inside the Pylon article changes: no article text changes.' : 'No Pylon article text changes (video only).',
+    article: articleChangeText(release),
     coverage: automation.coverage?.text ?? coverageText(automation.coverage) ?? null, protectedFrames: kept, frames };
   // New certified bytes or a different release can never inherit an approval of an older one.
   payload.fingerprint = `fp1-${sha(canon({ base: payload.fingerprint, engine: 'motion', releaseSha256: r.releaseSha256, candidateSha256: r.sha256 })).slice(0, 40)}`;
@@ -69,7 +70,7 @@ export function bindMotionPayload(payload, automation, name) {
  * bound baseline is this Mac's active M6 baseline, its frozen MP4 is intact, drive-live agrees, and Drive holds exactly
  * that file at the base revision named in the release. -> {ok:true, driveMd5, baselineMd5} | {ok:false, reason, detail?}
  */
-export async function motionPreviewBaseIsLive(payload, { repo, drive, readScript = () => null }) {
+export async function motionPreviewBaseIsLive(payload, { repo, drive, readScript = () => null, pylon = null }) {
   try {
     validateMotionJob(payload);
     const name = payload.video_name, ar = payload.details.execution.automaticResult;
@@ -91,7 +92,19 @@ export async function motionPreviewBaseIsLive(payload, { repo, drive, readScript
     if (f.md5Checksum !== release.drive.baseMd5 || (f.headRevisionId && f.headRevisionId !== release.drive.baseRevisionId)) {
       return { ok: false, reason: 'live_video_differs_from_preview_base', detail: { drive: f.md5Checksum, baseline: release.drive.baseMd5, revision: f.headRevisionId ?? null } };
     }
-    return { ok: true, driveMd5: f.md5Checksum, baselineMd5: release.drive.baseMd5, engine: 'motion' };
+    // The bound Pylon article (live or draft) must still be exactly the one certified, in the same state.
+    let article = null;
+    if (release.pylon) {
+      check(String(b.pylon?.articleId ?? '') === String(release.pylon.articleId), 'motion_article_mismatch', 'the published video names another Pylon article');
+      if (!pylon?.getArticle) return { ok: false, reason: 'motion_article_state_unavailable', detail: 'Pylon is not wired for the live check' };
+      let a;
+      try { a = await pylon.getArticle(release.pylon.articleId); } catch (e) { return { ok: false, reason: 'motion_article_state_unavailable', detail: String(e?.message || e).slice(0, 200) }; }
+      if (!a) return { ok: false, reason: 'motion_article_state_unavailable', detail: 'the Pylon article is gone' };
+      const differs = articleBindingDiffers(a, release);
+      if (differs) return { ok: false, reason: differs.code, detail: differs.detail };
+      article = { articleId: String(release.pylon.articleId), published: release.pylon.published, textChanges: (release.pylon.textChanges || []).length };
+    }
+    return { ok: true, driveMd5: f.md5Checksum, baselineMd5: release.drive.baseMd5, engine: 'motion', ...(article ? { article } : {}) };
   } catch (e) {
     if (e instanceof MotionHold) return { ok: false, reason: e.code, detail: e.detail };
     return { ok: false, reason: 'motion_live_check_failed', detail: String(e?.message || e).slice(0, 200) };

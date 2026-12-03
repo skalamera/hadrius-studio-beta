@@ -13,7 +13,8 @@ import { hold, MotionHold, canon, validateMotionJob } from './motion-contracts.m
 import { verifyCertifiedMotion } from './motion-approval.mjs';
 import { motionHoldSentence } from './motion-holds.mjs';
 import { sharedFingerprint } from '../motion-script.mjs';
-import { readMotionBaseline, readMotionLive, certifiedArticleBinding } from '../motion-publish.mjs';
+import { readMotionBaseline, readMotionLive } from '../motion-publish.mjs';
+import { articleBindingDiffers } from './motion-article.mjs';
 import { specVersion } from '../motion-spec.mjs';
 
 const check = (ok, code, detail) => { if (!ok) hold(code, detail); };
@@ -33,10 +34,15 @@ export async function assertReleaseCurrent({ name, release, repo, readShared, dr
   const f = await drive.getFile(release.drive.fileId);
   check(f && !f.trashed && f.md5Checksum === release.drive.baseMd5 && (!f.headRevisionId || f.headRevisionId === release.drive.baseRevisionId), 'motion_release_stale', 'the video on Drive changed');
   if (release.pylon) {
-    const a = await pylon.getArticle(release.pylon.articleId);
-    const bound = a && certifiedArticleBinding(a, release.drive.fileId);
-    check(bound && !bound.pendingDraft && !bound.pendingReview && bound.bodySha256 === release.pylon.baseBodySha256 && bound.patchSha256 === release.pylon.patchSha256 && bound.published === release.pylon.published,
-      'motion_release_stale', 'the Pylon article changed');
+    // The certified article (baseline.pylon.articleId, linked by the shared script), unchanged body and live/draft state.
+    check(String(baseline.pylon?.articleId ?? '') === String(release.pylon.articleId) && String(shared.pylonArticleId ?? '') === String(release.pylon.articleId),
+      'motion_article_mismatch', 'the video is linked to another Pylon article now');
+    check(pylon?.getArticle, 'motion_article_state_unavailable', 'Pylon is not wired for the executor');
+    let a;
+    try { a = await pylon.getArticle(release.pylon.articleId); } catch (e) { hold('motion_article_state_unavailable', String(e?.message || e).slice(0, 200)); }
+    check(a, 'motion_article_state_unavailable', 'the Pylon article is gone');
+    const differs = articleBindingDiffers(a, release);
+    if (differs) hold(differs.code, differs.detail);
   }
   return { baseline, shared };
 }

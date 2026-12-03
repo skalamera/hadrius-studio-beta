@@ -95,7 +95,7 @@ export async function publisherWorld(b) {
   const shared = structuredClone(fx.shared);
   const lib = new Map([[NAME, shared]]);
   const library = { get: async (n) => (lib.has(n) ? { script: structuredClone(lib.get(n)) } : null), put: async (s) => { calls.libraryPuts++; lib.set(s.name, structuredClone(s)); }, remove: async (n) => { lib.delete(n); } };
-  const basePylon = fakePylon();
+  const basePylon = fakePylon(b.pylonOpts || {});
   const pylon = { ...basePylon, updateBody: async (id, body) => { calls.pylonUpdates++; return basePylon.updateBody.call(basePylon, id, body); } };
   const store = memoryStore();
   const studio = createMotionStudio({ REPO_ROOT: root });
@@ -123,6 +123,8 @@ export function nextRun(b, tag = 'next') {
 export async function certifiedJob(t, opts = {}) {
   const b = motionBatch(t, opts.batch);
   if (opts.motionDeps) b.deps.motion = { ...b.deps.motion, ...opts.motionDeps };
+  if (opts.pylon) b.pylonOpts = opts.pylon;                  // the fake Pylon article of the M6 side (fakePylon options)
+  if (opts.before) await opts.before(b);
   const report = await runBatch(b);
   const runDir = join(b.root, 'run');
   for (const j of b.jobs) write(join(runDir, j.name, 'job.json'), j);

@@ -528,11 +528,15 @@ export async function main(args=process.argv.slice(2)){
   const allow=arg(args,'--allowlist');
   const names=parseNames({names:arg(args,'--names'),allowlistText:allow?readFileSync(resolve(allow),'utf8'):null});
   const resumeDir=arg(args,'--resume');
+  // M7: the bridge's hash-bound fresh shared-library feed for Motion drift (motion-shared-feed.mjs); passed through only.
+  const feedPath=arg(args,'--motion-shared'),feedSha=arg(args,'--motion-shared-sha256');
+  if((args.includes('--motion-shared')||args.includes('--motion-shared-sha256'))&&!(feedPath&&!feedPath.startsWith('--')&&/^[a-f0-9]{64}$/.test(feedSha??'')))throw Object.assign(new Error('--motion-shared FILE needs --motion-shared-sha256 HEX'),{exit:64});
+  const motionShared=feedPath?{motionShared:{path:resolve(feedPath),sha256:feedSha}}:{};
   let s;
   try{s=await runWeekly({names,outDir:resumeDir??arg(args,'--out')??join(SCRATCH,`weekly-${stamp()}`),resume:!!resumeDir,dryRun:args.includes('--dry-run'),judge:!args.includes('--no-judge'),reviewSettings,session,
     timeoutMs:arg(args,'--timeout-min')?Number(arg(args,'--timeout-min'))*60_000:DEFAULT_TIMEOUT_MS,maxModelCalls:cap!=null?Number(cap):null,rehearse:!args.includes('--no-rehearse'),
     ...(waitMin!=null?{sessionWaitMs:Number(waitMin)*60_000}:{}),
-    autoRepair:args.includes('--no-auto-repair')?false:undefined,repairSettings:{...(arg(args,'--codex-bin')?{binary:arg(args,'--codex-bin')}:{}),...(arg(args,'--repair-model')?{model:arg(args,'--repair-model')}:{}),...(arg(args,'--repair-effort')?{effort:arg(args,'--repair-effort')}:{})}});}
+    autoRepair:args.includes('--no-auto-repair')?false:undefined,repairSettings:{...(arg(args,'--codex-bin')?{binary:arg(args,'--codex-bin')}:{}),...(arg(args,'--repair-model')?{model:arg(args,'--repair-model')}:{}),...(arg(args,'--repair-effort')?{effort:arg(args,'--repair-effort')}:{}),...motionShared}});}
   // One Chrome debugging connection served every borrow of this run (one Allow prompt); release it so the run exits.
   // Unconditional: a resumed run takes its session from summary.json inside runWeekly, not from this CLI's --session.
   finally{await (await import('./owner-session.mjs')).releaseOwnerConnection().catch(()=>{});}

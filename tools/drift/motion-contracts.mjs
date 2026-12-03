@@ -44,6 +44,12 @@ export const MOTION_HOLD_CODES = Object.freeze([
   'motion_narration_repair_unsupported', 'motion_target_move_unsupported', 'motion_capture_missing', 'motion_article_state_unavailable',
   'motion_release_invalid', 'motion_release_stale', 'motion_project_edited', 'motion_preview_unbound', 'motion_drift_disabled',
   'motion_publish_failed', 'motion_promotion_failed', 'motion_result_invalid',
+  // M7 extension A: Pylon article binding (visual-only video src + approved narration text replacements)
+  'motion_article_mismatch', 'motion_article_shape', 'motion_article_text_ambiguous', 'motion_article_changed',
+  // M7 extension B (P9): same-intent narration repair (voice, retime, scene-aligned certificate, offline ASR)
+  'motion_narration_review_unverified', 'motion_narration_mapping_invalid', 'motion_voice_unproven', 'motion_voice_credits_unavailable',
+  'motion_voice_allowance_exceeded', 'motion_voice_spend_unresolved', 'motion_narration_audio_unproved', 'motion_take_format_mismatch',
+  'motion_transcript_failed', 'motion_asr_unavailable', 'motion_candidate_not_reproducible',
 ]);
 /** Owner decision 2026-12-03: every probe/control/candidate render uses exactly this many workers (2 workers differed). */
 export const MOTION_WORKERS = 4;
@@ -217,7 +223,7 @@ export function validateMotionRelease(rel) {
   check(typeof rel.drive.baseRevisionId === 'string' && rel.drive.baseRevisionId.length > 0, 'motion_invalid_field', 'release.drive.baseRevisionId');
   check(MD5.test(rel.drive.baseMd5 || ''), 'motion_invalid_hash', 'release.drive.baseMd5');
   if (rel.pylon !== null) {
-    strictKeys(rel.pylon, ['articleId', 'baseBodySha256', 'published', 'pendingReview', 'patchSha256'], [], 'release.pylon');
+    strictKeys(rel.pylon, ['articleId', 'baseBodySha256', 'published', 'pendingReview', 'patchSha256'], ['mode', 'textChanges'], 'release.pylon');
     check(typeof rel.pylon.articleId === 'string' && rel.pylon.articleId.length > 0, 'motion_invalid_field', 'release.pylon.articleId');
     assertSha256(rel.pylon.baseBodySha256, 'release.pylon.baseBodySha256'); assertSha256(rel.pylon.patchSha256, 'release.pylon.patchSha256');
     check(typeof rel.pylon.published === 'boolean' && typeof rel.pylon.pendingReview === 'boolean', 'motion_invalid_field', 'release.pylon state');
@@ -225,7 +231,7 @@ export function validateMotionRelease(rel) {
   check(isObj(rel.narration), 'motion_missing_field', 'release.narration');
   if (rel.narration.mode === 'visual-only') strictKeys(rel.narration, ['mode'], [], 'release.narration');
   else if (rel.narration.mode === 'same-intent') {
-    strictKeys(rel.narration, ['mode', 'changes'], [], 'release.narration');
+    strictKeys(rel.narration, ['mode', 'changes'], ['textReplacements'], 'release.narration');
     check(Array.isArray(rel.narration.changes) && rel.narration.changes.length > 0, 'motion_missing_field', 'release.narration.changes');
     for (const [i, c] of rel.narration.changes.entries()) {
       strictKeys(c, ['sceneId', 'oldSha256', 'newSha256', 'proofSha256'], [], `release.narration.changes[${i}]`);
@@ -234,7 +240,59 @@ export function validateMotionRelease(rel) {
       check(c.oldSha256 !== c.newSha256, 'motion_invalid_field', `release.narration.changes[${i}] does not change the text`);
     }
   } else hold('motion_invalid_field', 'release.narration.mode');
+  validateReleaseArticleText(rel);
   return rel;
+}
+
+// -------------------------------------------------------------------------------------------- article text (M7 ext A)
+// Shared with the narration repair (P9): a certified narration repair exposes, in its release, the exact narration TEXT it
+// replaced, so the Pylon article can get the same words (and nothing else):
+//   release.narration = { mode:'same-intent', changes:[{sceneId, oldSha256, newSha256, proofSha256}],
+//                         textReplacements?:[{sceneId, old, new}] }   old/new: the scene's plain narration text,
+//                         sha256(utf8 old) === change.oldSha256 and sha256(utf8 new) === change.newSha256 (same sceneId).
+// The render step hands the same list to the automation as renderResult.narration.textReplacements (before certify).
+// The article binding (motion-article.mjs) then applies each one ONLY where the article body contains the HTML text form
+// of `old` exactly once (zero: article text unchanged there; more than once: hold), and records it in
+//   release.pylon.textChanges = [{sceneId, at, old, new}]   at: offset in the base body; old/new: the exact HTML bytes.
+// A visual-only release never carries article text changes.
+/** Text -> the bytes it has inside an HTML text node (what the article must contain verbatim). */
+export const articleTextForm = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+export function validateNarrationTextReplacements(list, where = 'textReplacements') {
+  check(Array.isArray(list), 'motion_invalid_field', where);
+  const seen = new Set();
+  for (const [i, r] of list.entries()) {
+    strictKeys(r, ['sceneId', 'old', 'new'], [], `${where}[${i}]`);
+    check(typeof r.sceneId === 'string' && /^s\d+$/.test(r.sceneId), 'motion_invalid_field', `${where}[${i}].sceneId`);
+    check(typeof r.old === 'string' && r.old.trim().length > 0 && typeof r.new === 'string' && r.new.trim().length > 0, 'motion_invalid_field', `${where}[${i}] text`);
+    check(r.old !== r.new, 'motion_invalid_field', `${where}[${i}] does not change the text`);
+    check(!seen.has(r.sceneId), 'motion_invalid_field', `${where} repeats ${r.sceneId}`); seen.add(r.sceneId);
+  }
+  return list;
+}
+function validateReleaseArticleText(rel) {
+  const reps = rel.narration.textReplacements;
+  if (reps !== undefined) {
+    validateNarrationTextReplacements(reps, 'release.narration.textReplacements');
+    for (const r of reps) {
+      const c = rel.narration.changes.find((x) => x.sceneId === r.sceneId);
+      check(c && sha256(Buffer.from(r.old, 'utf8')) === c.oldSha256 && sha256(Buffer.from(r.new, 'utf8')) === c.newSha256, 'motion_job_binding_mismatch',
+        `release.narration.textReplacements ${r.sceneId} is not the certified narration change`);
+    }
+  }
+  const p = rel.pylon;
+  if (!p) return;
+  if (p.mode !== undefined) check(['video_src', 'drive_link'].includes(p.mode), 'motion_invalid_field', 'release.pylon.mode');
+  if (p.textChanges === undefined) return;
+  check(Array.isArray(p.textChanges), 'motion_invalid_field', 'release.pylon.textChanges');
+  check(!p.textChanges.length || rel.narration.mode !== 'visual-only', 'motion_job_binding_mismatch', 'a visual-only release changes article text');
+  let end = -1;
+  for (const [i, t] of p.textChanges.entries()) {
+    strictKeys(t, ['sceneId', 'at', 'old', 'new'], [], `release.pylon.textChanges[${i}]`);
+    check(Number.isSafeInteger(t.at) && t.at > end, 'motion_invalid_field', `release.pylon.textChanges[${i}].at`);
+    const r = (reps || []).find((x) => x.sceneId === t.sceneId);
+    check(r && t.old === articleTextForm(r.old) && t.new === articleTextForm(r.new), 'motion_job_binding_mismatch', `release.pylon.textChanges[${i}] is not an approved narration replacement`);
+    end = t.at + t.old.length - 1;
+  }
 }
 /** The approval binds the release.json BYTES, not a re-serialization. */
 export const releaseSha256 = (bytes) => { check(Buffer.isBuffer(bytes) || typeof bytes === 'string', 'motion_invalid_field', 'release bytes'); return sha256(bytes); };
@@ -284,7 +342,10 @@ export function validateMotionCertificate(cert, { mode = 'visual-only' } = {}) {
   // control: baseline reproduction under the approved policy
   check(isObj(cert.control), 'motion_certificate_evidence_missing', 'certificate.control');
   check(MOTION_POLICIES.includes(cert.control.policy), 'motion_policy_unapproved', `certificate.control.policy=${String(cert.control.policy)}`);
-  check(cert.control.framesCompared === total && cert.control.framesEqual === total && cert.control.timestampsEqual === true
+  // A narration repair (P9) changes the length: its control is compared over the PUBLISHED video's frames.
+  const controlTotal = mode === 'visual-only' ? total : cert.control.framesCompared;
+  check(Number.isSafeInteger(controlTotal) && controlTotal > 0, 'motion_control_not_baseline', 'certificate.control.framesCompared');
+  check(cert.control.framesCompared === controlTotal && cert.control.framesEqual === controlTotal && cert.control.timestampsEqual === true
     && cert.control.audioEqual === true, 'motion_control_not_baseline', 'certificate.control');
   // Owner decisions 2026-12-03: pinned worker count; a changed renderer on this Mac is requalified by this exact control,
   // and both identities are recorded.

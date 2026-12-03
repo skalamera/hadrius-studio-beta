@@ -1168,7 +1168,7 @@ function driftExecDeps() {
     // M7 Motion drift (tools/drift/motion-execute.mjs): wired ONLY with KBS_DRIFT_MOTION=1 and KBS_STUDIO_V2=1. Off, a
     // Motion job is refused (motion_drift_disabled) and never routed to the classic publisher.
     ...(motionDriftOn() ? { motion: { repo: REPO_ROOT, publisher: motionPublish, studio: motionStudio, readShared: driftLibraryGet, projectState: (n) => motionReview.snapshot(n),
-      drive: createDriftDriveClient({ fetchAuthorized: googleDriveAuthorizedFetch }), pylon: { getArticle: (id) => pylonGetArticle(id) }, log: (m) => console.log(m) } } : {}),
+      drive: createDriftDriveClient({ fetchAuthorized: googleDriveAuthorizedFetch }), pylon: { getArticle: (id) => driftPylonArticle(id) }, log: (m) => console.log(m) } } : {}),
   };
 }
 const motionDriftOn = () => repoEnv('KBS_DRIFT_MOTION') === '1' && repoEnv('KBS_STUDIO_V2') === '1';
@@ -1239,7 +1239,7 @@ async function submitWeeklyRun({ runDir, names = null, dryRun = true, prsByName 
   const liveDrive = createDriftDriveClient({ fetchAuthorized: googleDriveAuthorizedFetch });
   for (const r of rows) {
     if (r.decision !== 'post' || r.kind !== 'auto_update') continue;
-    const live = await previewBaseIsLive(r.payload, { repo: REPO_ROOT, drive: liveDrive, readScript: (n) => readJson(path.join(REPO_ROOT, 'scripts', `${n}.script.json`)) });
+    const live = await previewBaseIsLive(r.payload, { repo: REPO_ROOT, drive: liveDrive, readScript: (n) => readJson(path.join(REPO_ROOT, 'scripts', `${n}.script.json`)), pylon: { getArticle: driftPylonArticle } });
     r.liveCheck = live;
     if (!live.ok) { r.decision = 'skip'; r.reason = `preview_not_built_on_live_video:${live.reason}`; }
   }
@@ -1262,8 +1262,22 @@ async function submitWeeklyRun({ runDir, names = null, dryRun = true, prsByName 
   console.log(`[drift-weekly] submit ${dryRun ? 'DRY RUN' : 'LIVE'} ${dir}: ${JSON.stringify(counts)}`);
   return report;
 }
+// M7 Motion drift (KBS_DRIFT_MOTION=1 and KBS_STUDIO_V2=1 only): the scrubbed weekly child cannot read the shared library
+// or Pylon, so before spawning it the bridge resolves every run video's shared script (and a Motion video's Pylon
+// article, read-only through tools/pylon.mjs) into one hash-bound feed file (tools/drift/motion-shared-feed.mjs).
+const driftPylonArticle = async (id) => { try { return await pylonGetArticle(id); } catch (e) { if (/\b404\b|not found/i.test(String(e?.message || ''))) return null; throw e; } };
+const driftMotionFeed = {
+  enabled: () => motionDriftOn(),
+  build: async ({ id, names }) => {
+    const F = await import('./drift/motion-shared-feed.mjs');
+    const feed = await F.buildMotionSharedFeed({ names, libraryGet: driftLibraryGet, getArticle: driftPylonArticle });
+    const ref = F.writeMotionSharedFeed(feed, path.join(DRIFT_SCRATCH, 'motion-shared'), { id });
+    console.log(`[drift-weekly] ${id}: Motion shared feed ${ref.path} (sha256 ${ref.sha256.slice(0, 12)})`);
+    return ref;
+  },
+};
 const driftWeeklyRunner = createWeeklyRunner({
-  repo: REPO_ROOT, scratch: DRIFT_SCRATCH, logPath: DRIFT_WEEKLY_LOG, log: (m) => console.log(m),
+  repo: REPO_ROOT, scratch: DRIFT_SCRATCH, logPath: DRIFT_WEEKLY_LOG, log: (m) => console.log(m), motionFeed: driftMotionFeed,
   onFinished: async (run) => {
     if (run.captureDryRun) return { ok: true, skipped: 'capture_dry_run' };
     if (!fs.existsSync(path.join(run.outDir, 'summary.json'))) return { ok: false, error: 'weekly run wrote no summary.json' };

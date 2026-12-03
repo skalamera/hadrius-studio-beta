@@ -88,7 +88,8 @@ export function makeMotionRepo({ language = 'en', narrationMismatch = false, dup
     renderer: { files: [...MOTION_RENDER_IDENTITY_FILES], sha256: rendererIdentity(snap) },
     assets: assetHashes(snap, spec, script, path.join(snap, prefix)),
     mp4: { file: mp4Rel, sha256: sha(mp4), md5: md5(mp4), bytes: mp4.length, duration: 1 },
-    drive: { fileId: 'drive-file-0123456789', md5: md5(mp4), revisionId: 'rev-1', created: false } };
+    drive: { fileId: 'drive-file-0123456789', md5: md5(mp4), revisionId: 'rev-1', created: false },
+    pylon: article ? { articleId: article, url: null, mode: 'video_src' } : null };
   put(path.join(projectDir, 'baseline.json'), json(baseline));
   put(path.join(projectDir, 'drive-live.json'), json({ schema: 1, name: NAME, jobId: PUBLISH_ID, originalSha256: sha(mp4), driveMd5: md5(mp4),
     publishedSha256: sha(mp4), engine: 'motion', specVersion: baseline.spec.version, driveFileId: 'drive-file-0123456789' }));
