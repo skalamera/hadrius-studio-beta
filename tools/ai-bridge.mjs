@@ -30,6 +30,7 @@ import { classicRenderRefusal } from './motion-script.mjs';
 import { createConnectors } from './connectors.mjs';
 import { MOTION_MODEL, MOTION_EFFORT } from './motion-chat-policy.mjs';
 import { withSlideImage, slideVisionOptions, visionPrompt } from './motion-chat-vision.mjs';
+import { drawScreen } from './motion-chat-drawn.mjs';
 import { createJobsClient, serviceUrlFrom } from './drift/jobs.mjs';
 import { createSlackClient, submitDriftJob as submitDriftJobCore } from './drift/slack.mjs';
 import { executeJob as executeDriftJob, pollOnce as pollDriftJobsOnce, rollbackJob as rollbackDriftJob, localJobState as driftLocalJobState } from './drift/executor.mjs';
@@ -2310,8 +2311,13 @@ const motionOpen = createMotionOpen({
 // handler. Nothing here publishes, uploads or saves.
 // `image` (the slide chat): Claude may Read exactly one file, a private copy of that slide's screenshot, and nothing else
 // (tools/motion-chat-vision.mjs has the exact limits); same strict model and effort, no fallback.
-const motionChatAsk = (prompt, { signal, onMeta, tools = false, image = null } = {}) => (image
+// `draw` (drawn screens, tools/motion-chat-drawn.mjs drawRunnerOptions, built there and never from a request): the
+// read-only codebase MCP + company_features + Read of the private reference copies only, --permission-mode dontAsk,
+// built-ins NOT narrowed (ToolSearch must stay or the MCP tools are unreachable); same strict model and effort.
+const motionChatAsk = (prompt, { signal, onMeta, tools = false, image = null, draw = null } = {}) => (image
   ? withSlideImage(image, (file, dir) => runClaude(visionPrompt(prompt, file), { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, ...slideVisionOptions(file, dir) }))
+  : draw ? runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, allowedTools: draw.allowedTools, permissionMode: draw.permissionMode,
+    noSessionPersistence: draw.noSessionPersistence, cwd: draw.cwd, maxTurns: draw.maxTurns, timeout: draw.timeout })
   : runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta,
     ...(tools ? { allowedTools: MOTION_CLAUDE_TOOLS, maxTurns: 40, timeout: 600000 } : { noTools: true, maxTurns: 2, timeout: 120000 }) }));
 async function motionRecorderSlot({ signal } = {}) {
@@ -2331,6 +2337,9 @@ const motionChat = createMotionChat({
   record: async (item, options) => (await loadAiRecord()).runAiRecord(item, options),
   recorderSlot: motionRecorderSlot, voices: motionVoiceList, pickModule: explicitModule, projectHeld: (id) => motionOpen.held(id),
   imageSize: (file) => pngSize(file),
+  // Drawn screens (M5 Task 10): a blocked screen the recorder proved, or a drawn slide's redraw; Satoshi and the app's
+  // icon set are the defaults of tools/motion-drawn.mjs (assets/fonts, assets/drawn-icons).
+  draw: (input) => drawScreen(input, { ask: motionChatAsk }),
   // Before anything is done in Academy: the ElevenLabs key and a fresh, nonzero balance (unknown is a hold).
   preflight: async () => {
     if (!repoEnv('ELEVENLABS_API_KEY')) return 'Nothing was approved: this Mac has no ElevenLabs key, and Motion videos are narrated by ElevenLabs only.';

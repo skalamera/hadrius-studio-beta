@@ -89,7 +89,12 @@ export function assetHashes(root, spec, script, projectDir = path.join(root, 'ou
     if (typeof p !== 'string' || !p.startsWith(`${prefix}assets/`)) throw new Error(`A file this video uses is outside its project (${String(p).slice(0, 120)}). Save it again so the project owns it.`);
     add(p, resolve(p.slice(prefix.length)), role, scene);
   };
-  for (const s of spec.scenes) { if (s.type === 'step') specAsset(s.image, s.source === 'drawn' ? 'drawn' : 'capture', s.id); specAsset(s.audio, 'take', s.id); }
+  for (const s of spec.scenes) {
+    if (s.type === 'step') specAsset(s.image, s.source === 'drawn' ? 'drawn' : 'capture', s.id);
+    specAsset(s.audio, 'take', s.id);
+    // A drawn slide's unfitted drawing (its provenance image) travels with the project when it is a separate file.
+    if (s.type === 'step' && s.source === 'drawn' && typeof s.drawn?.image === 'string' && s.drawn.image !== s.image) specAsset(s.drawn.image, 'drawn-original', s.id);
+  }
   for (const step of script?.steps || []) if (step.motionSceneId && step.capture !== false) {
     if (typeof step.motionCapture !== 'string') throw new Error(`Slide ${step.motionSceneId} has no original screenshot in this project.`);
     specAsset(`${prefix}${step.motionCapture}`, 'original-capture', step.motionSceneId);

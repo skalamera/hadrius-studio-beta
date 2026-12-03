@@ -258,3 +258,29 @@ test('New video -> build -> Editor (draft): three columns, strip select and drag
   assert.ok(env.escaped.filter((x) => x.includes('127.0.0.1:8787')).every((x) => x.startsWith('GET ')));
   assert.deepEqual(env.errors, []);
 });
+
+test('a drawn slide is labelled "Drawn, not captured" on the strip, over the player and in the slide settings; Save stays enabled', async (t) => {
+  const bridge = fakeBridge(); bridge.enabled = true;
+  const p = bridge.projects.Saved;
+  Object.assign(p.spec.scenes[2], { source: 'drawn', drawn: { reason: 'The capture could not reach this screen: <b>the list never loaded</b>', label: 'Drawn, not captured' } });
+  p.review.drawn = [{ sceneId: 's02', label: 'Drawn, not captured', reason: 'The capture could not reach this screen: <b>the list never loaded</b>' }];
+  const env = await launch(t, bridge);
+  const studio = await env.page('studio.html#editor');
+  await until(studio, () => window.studioEdit?.enabled);
+  await studio.evaluate(() => window.studioEdit.open('Saved'));
+  await until(studio, () => window.studioEdit?.review?.id === 'Saved' && document.querySelectorAll('#svStrip .rv-thumb').length === 3);
+  const tags = await studio.evaluate(() => [...document.querySelectorAll('#svStrip .rv-thumb')].map((b) => b.querySelector('.rv-thumb-drawn')?.textContent || ''));
+  assert.deepEqual(tags, ['', 'Drawn, not captured', '']);
+  assert.match(await studio.locator('#svStrip .rv-thumb:nth-child(2)').getAttribute('title'), /\(drawn, not captured\)/);
+  await studio.click('#svStrip .rv-thumb:nth-child(2)');
+  await until(studio, () => !document.querySelector('[data-rv=stageDrawn]').hidden);
+  assert.equal(await studio.locator('.rv-s-right [data-rv=drawn]').textContent(), 'Drawn, not captured');
+  assert.equal(await studio.locator('.rv-s-right [data-rv=drawnReason]').textContent(), 'The capture could not reach this screen: <b>the list never loaded</b>', 'reason shown as text');
+  assert.equal(await studio.locator('.rv-s-right [data-rv=drawnReason] b').count(), 0);
+  assert.equal(await studio.locator('[data-rv=stageDrawn]').textContent(), 'Drawn, not captured');
+  await studio.screenshot({ path: path.join(process.env.HOME, '.hermes/cache/scratch/studio-drawn-badge-1440.png') }).catch(() => {});
+  await studio.click('#svStrip .rv-thumb:nth-child(1)');
+  await until(studio, () => document.querySelector('[data-rv=stageDrawn]').hidden);
+  assert.equal(await studio.locator('.rv-s-top [data-rv=save]').isDisabled(), false, 'a drawn slide never gates Save');
+  assert.deepEqual(env.errors, []);
+});

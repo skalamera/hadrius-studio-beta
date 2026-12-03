@@ -133,6 +133,8 @@
 .cc-status{flex-shrink:0;font-size:10.5px;font-weight:700;border-radius:999px;padding:2px 8px;background:var(--soft);color:var(--muted)}
 .cc-status-captured,.cc-status-done{background:#f0fdf4;color:#166534}
 .cc-status-blocked{background:#fef2f2;color:#991b1b}
+.cc-status-drawn{background:#fef3c7;color:#92400e}
+.cc-status-not_recorded{background:#f3f4f6;color:#4b5563}
 .cc-st-captured .cc-n,.cc-st-done .cc-n{background:#dcfce7;color:#166534}
 .cc-st-blocked .cc-n{background:#fee2e2;color:#991b1b}
 .cc-build{display:flex;flex-direction:column;gap:6px;padding-top:10px;border-top:1px solid var(--line)}

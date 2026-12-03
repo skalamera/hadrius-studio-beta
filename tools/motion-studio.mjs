@@ -317,7 +317,8 @@ export function createMotionStudio(deps) {
 
   // The build entry shared by POST /motion/drafts and M5's approved chat (startDraft): resolves { code, body } as the
   // route answers it, plus `done` (resolves { status, error, notices, spent } when the worker stops) when a build started.
-  // extra (M5 only, server-side): onProgress(p) also observes this build; signal cancels it like POST /motion/:id/cancel.
+  // extra (M5 only, server-side): onProgress(p) also observes this build; signal cancels it like POST /motion/:id/cancel;
+  // preparedDrawn (Map stepKey -> drawn record) lets M2 build Studio's own drawn screens (tools/motion-build.mjs Task 12).
   async function beginBuild(body, extra = {}) {
     const no = (code, error) => ({ code, body: { ok: false, error } });
     if (!body || typeof body !== 'object' || Array.isArray(body)) return no(400, 'No draft was made: the request is not a build request.');
@@ -387,7 +388,8 @@ export function createMotionStudio(deps) {
         try {
           const r = await buildDraft({ script: body.script, voice, language: body.language, output: body.output, module, narrate: body.narrate, operationId: body.operationId },
             { root: REPO_ROOT, id, signal: abort.signal, onProgress: progress, narrate: D.narrate, claude: D.claude, fetchRecording: D.fetchRecording, resolveModule: D.resolveModule,
-              safeName: D.safeName, formatHumanTitle: D.formatHumanTitle, runPython: D.runPython, ...(D.alive ? { alive: D.alive } : {}) });
+              safeName: D.safeName, formatHumanTitle: D.formatHumanTitle, runPython: D.runPython, ...(D.alive ? { alive: D.alive } : {}),
+              ...(extra.preparedDrawn instanceof Map ? { preparedDrawn: extra.preparedDrawn } : {}) });   // M5's drawn screens: server-side only
           // Promotion is the atomic rename inside buildDraft: once it resolved, the draft is ready even if a cancel came late.
           Object.assign(b, { status: 'ready', phase: 'Ready', spent: r.costs.characters, unresolvedCharges: 0, notices: r.notices, error: null });
         } catch (e) {
@@ -408,10 +410,10 @@ export function createMotionStudio(deps) {
   }
   // M5 (tools/motion-chat.mjs): the same build, queue and checks as POST /motion/drafts, called in-process with a request
   // the bridge made (never a panel body). Resolves beginBuild's { code, body, done }.
-  async function startDraft(body, { onProgress, signal } = {}) {
+  async function startDraft(body, { onProgress, signal, preparedDrawn } = {}) {
     if (!enabled()) return { code: 409, body: { ok: false, error: 'No draft was made: the video builder is switched off.' } };
     recoverOnce(); prune();
-    return beginBuild(body, { onProgress, signal });
+    return beginBuild(body, { onProgress, signal, preparedDrawn });
   }
 
   async function handle(req, res, u) {

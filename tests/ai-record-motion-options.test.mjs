@@ -37,6 +37,10 @@ test('the tenant fence, company switcher and sign-in guards are untouched by the
   // onBlocked is told before the throw and after throwIfCancelled, so a tenant breach or cancel never reaches it.
   const i = src.indexOf('if (!finished && onBlocked) {'), j = src.lastIndexOf('throwIfCancelled();', i), k = src.indexOf('if (!finished) throw new Error(failReason');
   assert.ok(j > 0 && j < i && i < k);
+  // The blocked report carries copies of the captured steps (with their recording id) for the drawn fallback.
+  const report = src.slice(i, k);
+  assert.match(report, /partial: \{ recordingId, startUrl, steps: structuredClone\(steps\.filter\(\(s\) => s\.media\?\.pre\)\) \}/);
+  assert.match(report, /safetyHold: classifyStop\(reason\) !== 'blocked_screen'/);
 });
 
 test('a slide observer is told only after its PNG is written, and cannot break the take', () => {

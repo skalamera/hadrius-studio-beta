@@ -1814,7 +1814,10 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       const reason = failReason || `stopped after ${maxSteps} steps without finishing`;
       try {
         onBlocked({ kind: classifyStop(reason), attempted: true, planStepId: lastPlanStep, reason: String(reason).slice(0, 300), safetyHold: classifyStop(reason) !== 'blocked_screen',
-          neighbors: steps.filter((s) => s.captureId).map((s) => s.captureId), lastSafeRoute: pathOf(lastUrl) });
+          neighbors: steps.filter((s) => s.captureId).map((s) => s.captureId), lastSafeRoute: pathOf(lastUrl),
+          // The steps captured before the stop, as the finished script would carry them (copies: the observer cannot
+          // change the take), so a drawn fallback can build from real captures without parsing logs.
+          partial: { recordingId, startUrl, steps: structuredClone(steps.filter((s) => s.media?.pre)) } });
       } catch (_) { /* an observer cannot change why the take stopped */ }
     }
     if (!finished) throw new Error(failReason || `stopped after ${maxSteps} steps without finishing`);

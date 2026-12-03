@@ -668,3 +668,33 @@ test('Past chats on an older bridge without the list route: a plain sentence', a
   await studio.keyboard.press('Escape');
   assert.deepEqual(env.errors, []);
 });
+
+test('Record with Claude: a blocked screen shows "drawing it from the app\'s code" while it is drawn, keeps polling, and the step says Drawn, not captured', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => window.studioChat && !document.querySelector('#svCreate').hidden);
+  await studio.fill('#ccText', 'Show how to add an employee');
+  await studio.click('#ccSend');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  bridge.toPlan();
+  await until(studio, () => document.querySelector('#ccApprove') && !document.querySelector('#ccApprove').disabled);
+  await studio.click('#ccApprove');
+  await until(studio, () => document.querySelector('#ccCancel'));
+  const c = bridge.last, ids = c.progress.steps.map((x) => x.id);
+  bridge.capture(ids[0]);
+  const msg = "Screen 2 could not be reached in Academy — drawing it from the app's code";
+  c.state = 'drawing'; c.progress.phase = msg;
+  c.progress.steps = c.progress.steps.map((x, i) => (i === 1 ? { ...x, status: 'blocked' } : x));
+  c.events.push({ seq: ++c.seq, at: new Date().toISOString(), kind: 'drawing', stepId: ids[1], message: msg, status: 'drawing' });
+  await until(studio, (m) => document.querySelector('.cc-phase')?.textContent.includes(m), msg);
+  assert.match(await text(studio, '.cc-actions'), /Cancel stops the drawing/);
+  await until(studio, () => /Claude is drawing it from the app's code/.test(document.querySelector('#ccLog').textContent));
+  // drawn, then the steps after it are not recorded; polling is still going (drawing is an active state)
+  c.progress.steps = c.progress.steps.map((x, i) => (i === 1 ? { ...x, status: 'drawn' } : i > 1 ? { ...x, status: 'not_recorded' } : x));
+  bridge.toBuilding(); c.progress.steps = c.progress.steps.map((x, i) => (i === 1 ? { ...x, status: 'drawn' } : i > 1 ? { ...x, status: 'not_recorded' } : { ...x, status: 'done' }));
+  await until(studio, () => document.querySelector('.cc-status-drawn'));
+  assert.equal(await text(studio, '.cc-status-drawn'), 'Drawn, not captured');
+  if (ids.length > 2) assert.equal(await text(studio, '.cc-status-not_recorded'), 'Not recorded');
+  await shots(studio, 'drawing');
+  assert.deepEqual(env.errors, []);
+});

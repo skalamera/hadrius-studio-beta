@@ -49,7 +49,7 @@
     <label>Badge above title<input data-rv="kicker" maxlength="1200" autocomplete="off"></label>
     <label>Captions<select data-rv="captions"><option value="narration">Show what is spoken</option><option value="caption">Show each slide's caption</option></select></label>
   </div>
-  <div class="rv-stage" data-rv="stage"><iframe data-rv="frame" title="Animated slide preview" allow="autoplay"></iframe><video data-rv="video" controls preload="metadata" hidden></video></div>
+  <div class="rv-stage" data-rv="stage"><iframe data-rv="frame" title="Animated slide preview" allow="autoplay"></iframe><video data-rv="video" controls preload="metadata" hidden></video><span data-rv="stageDrawn" class="rv-stage-drawn" hidden>Drawn, not captured</span></div>
   <button data-rv="sound" class="secondary rv-sound" type="button" hidden>Sound is off in this panel. Turn on sound</button>
   <div data-rv="sbar" class="rv-row rv-sbar" hidden><button data-rv="playToggle" class="secondary rv-sbtn" type="button" aria-label="Play">&#9654;</button><button data-rv="restart" class="secondary rv-sbtn" type="button" aria-label="Play from the start" title="Play from the start">&#8634;</button><span data-rv="time" class="rv-time">0:00 / 0:00</span></div>
   <div data-rv="describe" class="rv-describe" hidden><input data-rv="describeText" type="text" placeholder="Describe a change" aria-label="Describe a change" maxlength="2000" autocomplete="off" disabled><button data-rv="describeSend" class="secondary" type="button" aria-label="Send to Claude" hidden>&#8629;</button><span data-rv="describeNote" class="rv-muted">Claude chat comes next.</span></div>
@@ -553,7 +553,7 @@
     function paintStrip() {
       if (!studio || !st) return;
       const list = steps(), el = q('strip');
-      const sig = JSON.stringify(list.map((s) => [s.id, s.image || '']));
+      const sig = JSON.stringify(list.map((s) => [s.id, s.image || '', s.source === 'drawn']));
       if (sig !== stripSig) {
         stripSig = sig;
         el.replaceChildren(...list.map((s, k) => {
@@ -564,6 +564,10 @@
           img.src = `${bridge()}/motion/${enc(id)}/img/${enc(s.id)}?v=${enc(s.image || st.version)}`;
           const n = document.createElement('span'); n.className = 'rv-thumb-n'; n.textContent = String(k + 1);
           b.append(img, n);
+          if (s.source === 'drawn') {                          // a drawn slide says so on the strip too (never an accept step)
+            const tag = document.createElement('span'); tag.className = 'rv-thumb-drawn'; tag.textContent = 'Drawn, not captured';
+            b.append(tag); b.classList.add('drawn');
+          }
           return b;
         }));
       }
@@ -571,7 +575,7 @@
       for (const b of el.children) {
         const on = b.dataset.scene === selected, v = shown(b.dataset.scene);
         b.classList.toggle('on', on); b.setAttribute('aria-selected', String(on));
-        b.title = `Slide ${[...el.children].indexOf(b) + 1}: ${(v?.narration || v?.caption || '').trim().slice(0, 120)}`;
+        b.title = `Slide ${[...el.children].indexOf(b) + 1}${b.classList.contains('drawn') ? ' (drawn, not captured)' : ''}: ${(v?.narration || v?.caption || '').trim().slice(0, 120)}`;
         b.draggable = !busyNow;
       }
     }
@@ -619,6 +623,7 @@
         q('slideLabel').textContent = `Slide ${i + 1}`;
         const drawnInfo = (st.review?.drawn || []).find((d) => d.sceneId === s.id) || (s.source === 'drawn' ? { label: 'Drawn, not captured', reason: s.drawn?.reason || null } : null);
         q('drawn').hidden = !drawnInfo; if (drawnInfo) q('drawn').textContent = drawnInfo.label || 'Drawn, not captured';
+        q('stageDrawn').hidden = !drawnInfo;                // over the player too, while a drawn slide is selected
         q('drawnReason').hidden = !drawnInfo?.reason; q('drawnReason').textContent = drawnInfo?.reason || '';
         setValue(q('narration'), s.narration || '');
         setValue(q('caption'), s.caption || '');

@@ -144,6 +144,22 @@ def journaled_provider(provide, *, file, recording_id, build_id, credits, now=No
         unresolved = sum(e.get('status') != 'committed' for e in current)
         progress(f'spent {spent} unresolved {unresolved}')
 
+    # The balance is read before every line. If a read fails mid-run (ElevenLabs' balance endpoint is slow and can
+    # time out several times in a row, seen 2026-12-02 on a whole-video re-voice), the last balance THIS run read,
+    # minus what this run has since spent, is used instead: it can only overstate what is left, never invent credits,
+    # and ElevenLabs itself still refuses a line it has no characters for. With no earlier read the run still stops.
+    seen = {'left': None, 'spent': 0}
+
+    def balance():
+        left = credits()
+        if type(left) is int:
+            seen.update(left=left, spent=0)
+            return left
+        if seen['left'] is not None:
+            progress('the ElevenLabs balance did not answer; using the last balance read minus what this run spent')
+            return seen['left'] - seen['spent']
+        return None
+
     def call(text, voice, job_dir, *, tag):
         file.parent.mkdir(parents=True, exist_ok=True)
         with file.with_suffix('.lock').open('a+') as lock:
@@ -163,7 +179,7 @@ def journaled_provider(provide, *, file, recording_id, build_id, credits, now=No
             if any(not isinstance(e, dict) or e.get('status') != 'committed' for e in doc['entries']):
                 raise Refused('an earlier narration charge could not be confirmed. Resolve it before building again.')
             expected = len(tp.tts_port()['normalize'](text.strip()))
-            left = credits()
+            left = balance()
             if type(left) is not int:
                 raise Refused('the ElevenLabs balance could not be read, even after retrying. Nothing more was voiced.')
             if left < expected:
@@ -188,6 +204,7 @@ def journaled_provider(provide, *, file, recording_id, build_id, credits, now=No
                 emit(doc)
                 raise Refused('the narration charge did not match its preflight. The draft was not made.')
             entry.update(status='committed', characters=chars, cached=bool(rec.get('cached')))
+            seen['spent'] += chars
             durable_json(file, doc)
             emit(doc)
             return {**rec, 'operationId': entry['operationId']}
@@ -207,9 +224,23 @@ def png_size(path, number):
         raise Refused(f'the screenshot for step {number} could not be read. Record that step again.') from None
 
 
-def fit_slides(steps, recording_dir, drawer, *, captions_from_narration=False, progress=say):
-    """One fitted 16:9 screenshot per step in <assets>/slides/<id>.png, with the box the classic render would draw."""
+def drawn_source(project_dir, rel, number):
+    """A drawn screen's PNG, named by the Node builder (never a panel or request path): assets/drawn/<sha256>.png inside
+    the draft folder, a real file, no symlink."""
+    if not (isinstance(rel, str) and re.fullmatch(r'assets/drawn/[0-9a-f]{64}\.png', rel)):
+        raise Refused(f'the drawn screen for step {number} is not one Studio made. Nothing was voiced.')
+    root = Path(project_dir).resolve()
+    src = root / rel
+    if src.is_symlink() or not src.is_file() or src.stat().st_size == 0 or root not in src.resolve().parents:
+        raise Refused(f'the drawn screen for step {number} is missing. Nothing was voiced.')
+    return src
+
+
+def fit_slides(steps, recording_dir, drawer, *, captions_from_narration=False, progress=say, drawn_sources=None, project_dir=None):
+    """One fitted 16:9 screenshot per step in <assets>/slides/<id>.png, with the box the classic render would draw.
+    drawn_sources (M5 Task 12): {slide id: 'assets/drawn/<sha>.png'} for proven drawn screens; fitted exactly like a capture."""
     assets, fit, slides = drawer.ns['out'], drawer.ns['fit_slide_to_frame'], []
+    drawn_sources = drawn_sources or {}
     (assets / 'slides').mkdir(parents=True, exist_ok=True)
     for n, raw in enumerate(steps, 1):
         step = {**raw, 'index': raw.get('index', n - 1)}
@@ -217,9 +248,12 @@ def fit_slides(steps, recording_dir, drawer, *, captions_from_narration=False, p
         target = step.get('target')
         if isinstance(target, dict) and not isinstance(target.get('hint', {}), dict):
             step['target'] = {k: v for k, v in target.items() if k != 'hint'}   # the port expects hint to be an object
-        src = Path(recording_dir) / Path(step['media']['pre']).name
-        if src.is_symlink() or not src.is_file() or src.stat().st_size == 0:
-            raise Refused(f'the screenshot for step {number} is not on this Mac. Record that step again.')
+        if step['id'] in drawn_sources:
+            src = drawn_source(project_dir, drawn_sources[step['id']], number)
+        else:
+            src = Path(recording_dir) / Path(step['media']['pre']).name
+            if src.is_symlink() or not src.is_file() or src.stat().st_size == 0:
+                raise Refused(f'the screenshot for step {number} is not on this Mac. Record that step again.')
         s = fx_draw.from_recording_slide(step, n, png_size(src, number), captions_from_narration)
         s['file'] = f"{step['id']}.png"
         shutil.copyfile(src, assets / 'slides' / s['file'])
@@ -390,7 +424,11 @@ def build(req, *, provide=tp.provide_take, credits=mv.elevenlabs_credits, cache=
     rules = drawer.constants
     try:
         progress('phase: Fitting screenshots')
-        slides = fit_slides(steps, req['recordingDir'], drawer, captions_from_narration=bool(req.get('captionsFromNarration')), progress=progress)
+        drawn = req.get('drawnSources') or {}
+        if not isinstance(drawn, dict) or any(k not in {s.get('id') for s in steps} for k in drawn):
+            raise Refused('the build request names a drawn screen that is not one of its slides. Nothing was voiced.')
+        slides = fit_slides(steps, req['recordingDir'], drawer, captions_from_narration=bool(req.get('captionsFromNarration')), progress=progress,
+                            drawn_sources=drawn, project_dir=req['dir'])
     finally:
         shutil.rmtree(assets / '_tmp', ignore_errors=True)
     progress('phase: Making the logo and support cards')

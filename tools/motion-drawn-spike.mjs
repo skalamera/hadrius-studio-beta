@@ -57,8 +57,9 @@ const SCREENS = {
 
 const ALLOWED_TAGS = 'html, head, body, title, style, div, span, p, h1-h6, button, table, thead, tbody, tfoot, tr, th, td, colgroup, col, caption, ul, ol, li, strong, em, b, i, small, label, section, header, footer, nav, main, aside, hr, br, input (type text/email/search/checkbox/radio/number/tel), textarea, select, option';
 
-// drawnPrompt as specified in the M5 plan (§4.2), with the owner's later override: no acceptance step, label only.
-export function drawnPrompt({ blocked, source, neighbors, previousHtml = null, viewport, feedback = null }) {
+// The prompt the 2026-12-02 spike used, frozen here so its results stay reproducible. The PRODUCT prompt is
+// tools/motion-chat-prompts.mjs drawnPrompt (generic sample rows, icons by name, company_features); use that one.
+function spikeDrawnPrompt({ blocked, source, neighbors, previousHtml = null, viewport, feedback = null }) {
   return `Draw only the single blocked product screen described in DATA. It was not captured. Real captures always take priority. Read the actual frontend component and dependencies through the read-only MCP first; match the neighboring captures' layout, spacing, typography and visible wording. Do not invent app capabilities, customer data, successful writes or downstream state. If evidence is inadequate return {"kind":"refuse","message":"The blocked screen could not be verified."}.
 Otherwise return JSON {"kind":"drawn","html":"","references":[{"file":"","startLine":1,"endLine":1,"quote":""}]}. HTML is inert HTML/CSS only at the supplied viewport, exactly one visible [data-target], no script, event handlers, links, forms, SVG, embeds, URLs, imports, fonts, animation or network. Do not embed base64 assets. Do not say captured or accepted. The server will rasterize it offline and the slide will be labelled "${DRAWN_LABEL}". Keep target and all content within the viewport.
 How to work: use ONLY the hadrius-codebase MCP tools (repo "hadrius_frontend"; routing is two-layer: apps/hadrius-app/pages/** are thin route files, the real UI lives under apps/hadrius-app/src/**; the shared design system and app shell/sidebar are in packages/ui and apps/hadrius-app/src/components). Read the page component for the route, the layout/sidebar shell and any tab/table/toast components it uses, and their Tailwind classes, to get exact labels, structure and sizes. Then Read the neighbor capture file(s) listed in DATA with the Read tool (they are the only files you may read) to match the real rendered look: sidebar, header, colors, spacing, font sizes, borders, radii. Never Read anything else.
@@ -91,7 +92,7 @@ function promptFor(id, { retry = false } = {}) {
   const real = fs.realpathSync(refCopy);
   const previousHtml = retry ? fs.readFileSync(path.join(dir, 'draw-1.html'), 'utf8') : null;
   const feedback = retry ? fs.readFileSync(path.join(dir, 'feedback.txt'), 'utf8').trim() : null;
-  const prompt = drawnPrompt({
+  const prompt = spikeDrawnPrompt({
     blocked: { ...s.blocked, attempted: true, reason: 'No capture of this screen is available to you for this draw. The owner has authorized drawing it from source to validate drawn-screen fidelity; evidence = the frontend source you read plus the neighbor capture. Read both before deciding.' },
     source: { repo: 'hadrius_frontend', via: 'hadrius-codebase MCP (read-only)', route: s.blocked.route },
     neighbors: [{ captureId: s.reference.capture, file: real, shows: s.reference.what, viewport }],

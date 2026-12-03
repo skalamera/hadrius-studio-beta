@@ -142,3 +142,101 @@ test('validateDrawnHtml returns the normalized document without running it', asy
   assert.doesNotMatch(v.html, /<script/i);
   assert.deepEqual(hits, []);
 });
+
+// ---------- server-owned icons (owner decision 2026-12-02): the HTML names an icon, the server draws it ----------
+import { iconSet, closeIconNames, checkIconNode, ICON_ATTRS, ICON_TAGS, ICON_FILE } from '../tools/motion-drawn-icons.mjs';
+import { defaultDrawnFonts } from '../tools/motion-drawn.mjs';
+
+test('the icon asset is the frontend lucide-react set: recorded package, version, ISC license, every icon plain geometry', () => {
+  const doc = JSON.parse(fs.readFileSync(ICON_FILE, 'utf8'));
+  assert.equal(doc.package.name, 'lucide-react');
+  assert.match(doc.package.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(doc.package.license, 'ISC');
+  assert.match(doc.package.licenseText, /ISC License/);
+  assert.match(String(doc.source.commit), /^[0-9a-f]{40}$/);
+  const set = iconSet();
+  assert.equal(set.names.length, doc.count);
+  assert.ok(set.names.length >= 150, 'a useful number of icons');
+  for (const must of ['users', 'search', 'settings', 'chevron-down', 'chevron-right', 'x', 'plus', 'check', 'inbox', 'list-checks', 'layout-dashboard']) assert.ok(set.resolve(must), `${must} is in the set`);
+  for (const n of set.names) for (const [tag, attrs] of set.node(n)) {
+    assert.ok(ICON_TAGS.includes(tag));
+    for (const [k, v] of Object.entries(attrs)) assert.ok(ICON_ATTRS[k]?.test(v), `${n} ${k}`);
+  }
+  assert.equal(set.resolve('alert-triangle'), 'triangle-alert', 'an alias the source uses resolves to the canonical icon');
+});
+
+test('checkIconNode refuses anything but plain geometry', () => {
+  assert.throws(() => checkIconNode('x', [['image', { href: 'http://x' }]]), /plain geometry/);
+  assert.throws(() => checkIconNode('x', [['path', { d: 'M0 0', onload: 'x()' }]]), /onload/);
+  assert.throws(() => checkIconNode('x', [['path', { d: 'url(#a)' }]]), /plain geometry/);
+  assert.throws(() => checkIconNode('x', [['path', { style: 'fill:red' }]]), /style/);
+  assert.throws(() => checkIconNode('X Y', [['path', { d: 'M0 0' }]]), /plain name/);
+});
+
+test('closeIconNames suggests the nearest real names', () => {
+  assert.ok(closeIconNames('user-group').some((n) => n.startsWith('user')));
+  assert.ok(closeIconNames('gear').length > 0);
+  assert.ok(closeIconNames('chevron-dwn').includes('chevron-down'));
+});
+
+const ICONS = (inner) => page(`${TARGET}<div class="nav">${inner}</div>`, '.nav span{width:20px;height:20px;color:#5b3fd6}');
+test('a named icon becomes the vetted inline SVG, drawn after validation, sized by the HTML', async () => {
+  const r = await renderDrawn({ html: ICONS('<span data-icon="users" aria-hidden="true"></span><span data-icon="alert-triangle" class="i"></span>'), viewport: VIEW });
+  assert.equal(r.icons, 2);
+  const svgs = [...r.html.matchAll(/<svg\b[^>]*>/g)].map((m) => m[0]);
+  assert.equal(svgs.length, 2);
+  for (const s of svgs) {
+    const attrs = [...s.matchAll(/\s([\w:-]+)="/g)].map((m) => m[1]).sort();
+    assert.deepEqual(attrs, ['aria-hidden', 'fill', 'focusable', 'height', 'stroke', 'stroke-linecap', 'stroke-linejoin', 'stroke-width', 'viewBox', 'width'].sort());
+  }
+  // Only allowlisted geometry inside the SVGs, and exactly the set's drawing for "users".
+  const inner = [...r.html.matchAll(/<svg\b[^>]*>([\s\S]*?)<\/svg>/g)].map((m) => m[1]);
+  for (const body of inner) for (const el of body.matchAll(/<(\w+)\b([^>]*)>/g)) {
+    assert.ok(ICON_TAGS.includes(el[1]), el[1]);
+    for (const a of el[2].matchAll(/([\w:-]+)="([^"]*)"/g)) assert.ok(ICON_ATTRS[a[1]]?.test(a[2]), a[1]);
+  }
+  assert.equal((inner[0].match(/<(path|circle)\b/g) || []).length, iconSet().node('users').length);
+  assert.match(r.html, /data-icon="triangle-alert"/, 'the alias is stored as the canonical name');
+  assert.equal(r.sourceHtml.includes('<svg'), false, 'the model HTML itself never has SVG');
+  assert.deepEqual(hits, []);
+});
+
+test('an unknown icon name refuses, listing close real names (for the repair turn)', async () => {
+  await assert.rejects(renderDrawn({ html: ICONS('<span data-icon="user-group-plus"></span>'), viewport: VIEW }), (e) => {
+    assert.match(e.message, /not in the app's icon set: "user-group-plus" \(closest: [a-z0-9-]+(, [a-z0-9-]+)*\)/);
+    assert.deepEqual(e.unknownIcons, ['user-group-plus']);
+    return true;
+  });
+});
+
+const ICON_ATTACKS = [
+  ['data-icon on a div', '<div data-icon="users"></div>', /only <span data-icon/],
+  ['quote/markup smuggled in the name', '<span data-icon="users&quot; onload=&quot;x()"></span>', /plain icon name/],
+  ['URL in the name', '<span data-icon="https://evil/x.svg"></span>', /plain icon name/],
+  ['uppercase / spaces', '<span data-icon="Users Icon"></span>', /plain icon name/],
+  ['placeholder with content', '<span data-icon="users"><b>x</b></span>', /not empty/],
+  ['placeholder with text', '<span data-icon="users">x</span>', /not empty/],
+  ['SVG written by the model', '<span data-icon="users"></span><svg viewBox="0 0 24 24"><path d="M0 0"/></svg>', /svg/i],
+  ['event handler on the placeholder', '<span data-icon="users" onclick="x()"></span>', /onclick/],
+  ['url() in the placeholder style', `<span data-icon="users" style="background-image:url(${'BASE'}/i.png)"></span>`, /url/i],
+];
+for (const [name, inner, re] of ICON_ATTACKS) {
+  test(`icon injection refused: ${name}`, async () => {
+    await assert.rejects(renderDrawn({ html: ICONS(inner.replaceAll('BASE', base)), viewport: VIEW }), re);
+    assert.deepEqual(hits, []);
+  });
+}
+
+test('icons: null (no icon set) refuses any icon by name', async () => {
+  await assert.rejects(renderDrawn({ html: ICONS('<span data-icon="users"></span>'), viewport: VIEW, icons: null }), /not in the app's icon set/);
+});
+
+test('Satoshi ships with Studio: defaultDrawnFonts finds the three woff2 weights in assets/fonts and they render', async () => {
+  const fonts = defaultDrawnFonts();
+  assert.deepEqual(fonts.map((f) => f.weight), [400, 500, 700]);
+  for (const f of fonts) assert.equal(fs.readFileSync(f.file).toString('latin1', 0, 4), 'wOF2');
+  const r = await renderDrawn({ html: page(`<p style="font-family:Satoshi">People directory</p>${TARGET}`), viewport: VIEW, fonts });
+  assert.match(r.html, /@font-face\{font-family:"Satoshi"/);
+  assert.match(fs.readFileSync(path.join(path.dirname(fonts[0].file), 'README.md'), 'utf8'), /fontshare\.com\/licenses\/itf-ffl/);
+  assert.deepEqual(hits, []);
+});

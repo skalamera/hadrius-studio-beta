@@ -282,6 +282,9 @@ export function createMotionReview(deps) {
   const receiptsDir = path.join(REPO_ROOT, 'out', '_motion', '_receipts');
 
   const busy = new Map();         // id -> 'voice' | 'save'   (what this service is doing right now)
+  // Drawn-screen artifacts (M5 Task 13/§3.4): bridge-issued opaque handles for a drawn PNG + its provenance, bound to one
+  // project and one operation id, single use, in memory only (a restart forgets them; nothing is applied from them).
+  const drawnArtifacts = new Map();   // artifactId -> { projectId, operationId, png, sha256, target, viewport, html, reason, references, label, at }
   const lastError = new Map();    // id -> sentence
   const saveJobs = new Map();     // id -> { operationId, status, phase, error, target }
   const recovered = new Set();
@@ -553,7 +556,8 @@ export function createMotionReview(deps) {
     const bound = { source: body?.source, sceneId: body?.sceneId ?? null, afterId: body?.afterId ?? null, artifactId: body?.artifactId ?? null };
     return guarded(id, body, 'slides', bound, async ({ dir, cur, operationId, hash }) => {
       if (!isV2(cur.spec)) return fail(409, 'not_review', 'This video is not edited in the review.');
-      if (body.source === 'capture' || body.source === 'drawn') return fail(409, 'source_unavailable', 'No slide was added: new captures and drawn screens are not available here yet.');
+      if (body.source === 'capture') return fail(409, 'source_unavailable', 'No slide was added: new captures are not available here yet.');
+      if (body.source === 'drawn') return addDrawn(id, body, { dir, cur, operationId, hash });
       if (body.source !== 'copy') return fail(400, 'bad_request', 'No slide was added: choose which slide to copy.');
       const scene = cur.spec.scenes.find((s) => s.id === body.sceneId);
       if (!scene) return fail(404, 'scene_missing', 'No slide was added: the slide to copy is not in this video.');
@@ -598,6 +602,88 @@ export function createMotionReview(deps) {
       script.steps.splice(sIdx + 1, 0, newStep);
       commitProject(dir, before, spec, syncScript(spec, script), { meta: withReceipt(before.meta, operationId, receipt('slides', hash, { result: { sceneId: sid } })) });
       return ok(id, { sceneId: sid });
+    });
+  }
+
+  // ---- drawn screens: the artifact registry, adding a drawn slide, replacing a drawn slide's drawing ----
+  const ARTIFACT_ID = /^a[0-9a-f]{24}$/, PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ARTIFACT_TTL_MS = 30 * 60e3;
+  // Register a drawn result (tools/motion-chat-drawn.mjs drawScreen) for ONE project and ONE operation; returns the handle.
+  function registerDrawnArtifact(projectId, { operationId, result } = {}) {
+    if (typeof operationId !== 'string' || !UUID.test(operationId)) throw new ReviewError(400, 'bad_request', 'The drawn screen has no valid operation id.');
+    const r = result || {};
+    const bad = (why) => new ReviewError(400, 'invalid_drawn', `The drawn screen cannot be used: ${why}.`);
+    if (!Buffer.isBuffer(r.png) || r.png.length < 24 || !r.png.subarray(0, 8).equals(PNG_SIG)) throw bad('it is not a PNG');
+    if (!/^[0-9a-f]{64}$/.test(String(r.sha256)) || crypto.createHash('sha256').update(r.png).digest('hex') !== r.sha256) throw bad('its hash does not match');
+    const w = r.png.readUInt32BE(16), h = r.png.readUInt32BE(20), t = r.target || {};
+    if (w !== r.viewport?.width || h !== r.viewport?.height) throw bad('its size does not match');
+    if (Math.abs(w * 9 - h * 16) > 16) throw bad('it is not 16:9');
+    if (![t.x, t.y, t.width, t.height].every(Number.isFinite) || t.x < 0 || t.y < 0 || t.width < 4 || t.height < 4 || t.x + t.width > w || t.y + t.height > h) throw bad('its highlight is outside the image');
+    if (typeof r.html !== 'string' || !r.html || typeof r.reason !== 'string' || !r.reason || !Array.isArray(r.references)) throw bad('its provenance is missing');
+    const nowMs = Date.now();
+    for (const [k, v] of drawnArtifacts) if (nowMs - v.at > ARTIFACT_TTL_MS) drawnArtifacts.delete(k);
+    while (drawnArtifacts.size >= 20) drawnArtifacts.delete(drawnArtifacts.keys().next().value);
+    const artifactId = `a${crypto.randomBytes(12).toString('hex')}`;
+    drawnArtifacts.set(artifactId, { projectId, operationId: operationId.toLowerCase(), png: Buffer.from(r.png), sha256: r.sha256, target: { x: Math.round(t.x), y: Math.round(t.y), width: Math.round(t.width), height: Math.round(t.height) },
+      viewport: { width: w, height: h }, html: r.html, reason: r.reason.slice(0, 400), references: structuredClone(r.references).slice(0, 40), label: DRAWN_LABEL, at: nowMs });
+    return artifactId;
+  }
+  // The artifact for this project + operation (never another project's, never twice).
+  function takeArtifact(id, body) {
+    const a = typeof body.artifactId === 'string' && ARTIFACT_ID.test(body.artifactId) ? drawnArtifacts.get(body.artifactId) : null;
+    if (!a || a.projectId !== id || a.operationId !== body.operationId.toLowerCase() || Date.now() - a.at > ARTIFACT_TTL_MS) return null;
+    return a;
+  }
+  // The drawing's PNG as a project asset: assets/drawn/<sha256>.png, content-addressed, never overwritten (Undo keeps it).
+  function writeDrawnAsset(dir, a) {
+    const file = path.join(dir, 'assets', 'drawn', `${a.sha256}.png`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (fs.existsSync(file)) { if (fs.lstatSync(file).isSymbolicLink() || sha256File(file) !== a.sha256) throw new ReviewError(409, 'damaged', 'Nothing was changed: a drawn image of this project does not match its name.'); }
+    else fs.writeFileSync(file, a.png, { flag: 'wx' });
+    return file;
+  }
+  const drawnOf = (a, image) => ({ html: a.html, reason: a.reason, references: a.references, label: DRAWN_LABEL, image });
+  async function addDrawn(id, body, { dir, cur, operationId, hash }) {
+    const a = takeArtifact(id, body);
+    if (!a) return fail(409, 'artifact_unknown', 'No slide was added: that drawn screen is not one Studio made for this video and this request.');
+    const afterIdx = cur.spec.scenes.findIndex((s) => s.id === body.afterId);
+    if (afterIdx < 0) return fail(400, 'bad_request', 'No slide was added: it has no place to go.');
+    const { id: sid, meta: advanced } = allocateScene(cur.meta);
+    writeMeta(dir, advanced);
+    const image = relRepo(writeDrawnAsset(dir, a));
+    const before = readProject(dir);
+    const spec = structuredClone(before.spec), script = structuredClone(before.script);
+    const key = `drawn_${a.sha256.slice(0, 16)}`;
+    const scene = { id: sid, type: 'step', action: 'view', image, dur: 3, target: a.target, caption: '', narration: '', audio: null, audioDur: 0, audioText: '', route: '', viewport: a.viewport,
+      source: 'drawn', stepId: `step_${key}.png`, overlays: [], drawn: drawnOf(a, image) };
+    spec.scenes.splice(afterIdx + 1, 0, scene);
+    const afterStep = script.steps.findIndex((st) => st.motionSceneId === body.afterId);
+    script.steps.splice(afterStep >= 0 ? afterStep + 1 : script.steps.length, 0, { index: 0, action: 'view', capture: false, drawn: true, drawnReason: a.reason, captureId: key, motionSceneId: sid, motionSource: 'drawn', narration: '', caption: '' });
+    commitProject(dir, before, spec, syncScript(spec, script), { meta: withReceipt(before.meta, operationId, receipt('slides', hash, { result: { sceneId: sid } })) });
+    drawnArtifacts.delete(body.artifactId);
+    return ok(id, { sceneId: sid });
+  }
+  // Replace a DRAWN slide's drawing (slide-chat redraw): new image, highlight and provenance; narration, timing, order
+  // and every other slide unchanged. One transaction, one Undo (which restores the previous drawing's paths).
+  async function replaceDrawnRoute(id, body) {
+    const bound = { sceneId: body?.sceneId ?? null, artifactId: body?.artifactId ?? null };
+    return guarded(id, body, 'redraw', bound, async ({ dir, cur, operationId, hash }) => {
+      const a = takeArtifact(id, body);
+      if (!a) return fail(409, 'artifact_unknown', 'This slide was not changed: that drawn screen is not one Studio made for this video and this request.');
+      const idx = cur.spec.scenes.findIndex((s) => s.id === body.sceneId && s.type === 'step');
+      if (idx < 0) return fail(404, 'scene_missing', 'This slide was not changed: it is no longer in this video.');
+      if (cur.spec.scenes[idx].source !== 'drawn') return fail(409, 'not_drawn', 'This slide was not changed: it is a real capture, and only drawn slides are redrawn.');
+      const image = relRepo(writeDrawnAsset(dir, a));
+      const spec = structuredClone(cur.spec);
+      const s = spec.scenes[idx];
+      Object.assign(s, { image, target: a.target, viewport: a.viewport, drawn: drawnOf(a, image) });
+      const script = syncScript(spec, cur.script);
+      const st = script.steps.find((x) => x.motionSceneId === s.id);
+      if (st) st.drawnReason = a.reason;
+      commitProject(dir, cur, spec, script, { meta: withReceipt(cur.meta, operationId, receipt('redraw', hash, { result: { sceneId: s.id } })) });
+      drawnArtifacts.delete(body.artifactId);
+      lastError.delete(id);
+      return ok(id, { sceneId: s.id, redrawn: true });
     });
   }
 
@@ -833,6 +919,7 @@ export function createMotionReview(deps) {
     }));
   }
   const addSlide = async (id, body) => unwrap(await addSlideRoute(id, body));
+  const replaceDrawn = async (id, body) => unwrap(await replaceDrawnRoute(id, body));
   const undo = async (id, body) => unwrap(await undoRoute(id, body));
 
   // ---- M6 certified publication: register / install / revert a candidate under the caller's held reservation ----
@@ -963,5 +1050,5 @@ export function createMotionReview(deps) {
     return { revision: out.revision, version: out.version };
   }
 
-  return { handle, snapshot, mutate, addSlide, undo, registerPublishedCandidate, installPublishedCandidate, revertPublishedCandidate, view, noteHeld, commitHeld };
+  return { handle, snapshot, mutate, addSlide, replaceDrawn, registerDrawnArtifact, undo, registerPublishedCandidate, installPublishedCandidate, revertPublishedCandidate, view, noteHeld, commitHeld };
 }

@@ -46,9 +46,44 @@ export function planSlides(script) {
   return (script.steps || []).filter((s) => s && s.capture !== false && s.media?.pre).map((step, i) => ({ id: `s${String(i + 1).padStart(2, '0')}`, stepId: stepKey(step), step }));
 }
 
+// M5 Task 12 (trusted drawn seam): a drawn step is in the script as { action:'view', capture:false, drawn:true,
+// drawnReason, captureId:'drawn_<sha16>' } and becomes a slide ONLY when the server-made manifest (the internal
+// `preparedDrawn` dependency, never a request field) has a matching record for its key. Captured steps are planned
+// exactly as planSlides does; slide ids follow the final order once. A drawn step without a record fails, never drops.
+export const DRAWN_KEY = /^step_drawn_[0-9a-f]{16}\.png$/;
+export function planChatSlides(script, preparedDrawn) {
+  if (!(preparedDrawn instanceof Map) || !preparedDrawn.size) return planSlides(script);
+  const out = [];
+  for (const step of script.steps || []) {
+    if (!step) continue;
+    if (step.drawn === true) {
+      const key = stepKey(step);
+      if (step.capture !== false || !DRAWN_KEY.test(key) || !preparedDrawn.has(key)) throw refuse('No draft was made: a drawn screen in this recording was not drawn by Studio for this build.');
+      out.push({ stepId: key, step, drawn: preparedDrawn.get(key) });
+    } else if (step.capture !== false && step.media?.pre) out.push({ stepId: stepKey(step), step });
+  }
+  const keys = new Set(out.filter((p) => p.drawn).map((p) => p.stepId));
+  for (const key of preparedDrawn.keys()) if (!keys.has(key)) throw refuse('No draft was made: a drawn screen Studio made is not in the recording.');
+  return out.map((p, i) => ({ ...p, id: `s${String(i + 1).padStart(2, '0')}` }));
+}
+
+// The checks a manifest record must pass before its PNG is written into the draft (Task 9's output, re-proven here).
+const PNG_HEX = /^[0-9a-f]{64}$/;
+export function checkDrawnRecord(key, rec) {
+  const bad = (why) => refuse(`No draft was made: the drawn screen for ${key} is not usable (${why}).`);
+  if (!rec || typeof rec !== 'object' || !Buffer.isBuffer(rec.png) || !rec.png.subarray(0, 8).equals(PNG_SIGNATURE)) throw bad('no PNG');
+  if (!PNG_HEX.test(String(rec.sha256)) || crypto.createHash('sha256').update(rec.png).digest('hex') !== rec.sha256) throw bad('its hash does not match');
+  if (`step_drawn_${rec.sha256.slice(0, 16)}.png` !== key) throw bad('its key does not match its hash');
+  const w = rec.png.readUInt32BE(16), h = rec.png.readUInt32BE(20), v = rec.viewport || {}, t = rec.target || {};
+  if (w !== v.width || h !== v.height) throw bad('its size does not match');
+  if (![t.x, t.y, t.width, t.height].every(Number.isFinite) || t.x < 0 || t.y < 0 || t.width < 4 || t.height < 4 || t.x + t.width > w || t.y + t.height > h) throw bad('its highlight is outside the image');
+  if (typeof rec.html !== 'string' || !rec.html || typeof rec.reason !== 'string' || !rec.reason || !Array.isArray(rec.references)) throw bad('its provenance is missing');
+  return rec;
+}
+
 // The version 2 spec for what renderer/motion_build.py made. buildSpec stays the one place that knows the title badge
 // rule, unmeasured boxes and typed values; this adds what a project without a classic render needs.
-export function specFromBuild({ id, name, title, module, language, output, voice, script, plan, built }) {
+export function specFromBuild({ id, name, title, module, language, output, voice, script, plan, built, drawnMeta = null }) {
   const dir = ['out', '_motion', '_drafts', id].join('/'), at = (p) => `${dir}/${p}`;
   const made = new Map(built.slides.map((s) => [s.id, s]));
   const assembly = { slides: plan.map((p, i) => {
@@ -58,7 +93,11 @@ export function specFromBuild({ id, name, title, module, language, output, voice
   }) };
   const { version, notes, ...v1 } = buildSpec({ name, assembly, report: { title, module }, script: { ...script, voice }, outDir: at('assets') });
   const stepIds = new Map(plan.map((p) => [p.id, p.stepId]));
-  const scenes = v1.scenes.map((s) => (s.type === 'step' ? { ...s, image: at(made.get(s.id).image), audio: made.get(s.id).audio ? at(made.get(s.id).audio) : null, viewport: made.get(s.id).viewport, source: 'capture', stepId: stepIds.get(s.id) ?? null, overlays: [] }
+  // drawnMeta (Task 12): sceneId -> { html, reason, references, label, image } for proven drawn slides only.
+  const drawnOf = (sid) => (drawnMeta instanceof Map ? drawnMeta.get(sid) : null);
+  const scenes = v1.scenes.map((s) => (s.type === 'step' ? { ...s, image: at(made.get(s.id).image), audio: made.get(s.id).audio ? at(made.get(s.id).audio) : null, viewport: made.get(s.id).viewport,
+    source: drawnOf(s.id) ? 'drawn' : 'capture', stepId: stepIds.get(s.id) ?? null, overlays: [],
+    ...(drawnOf(s.id) ? { drawn: { html: drawnOf(s.id).html, reason: drawnOf(s.id).reason, references: drawnOf(s.id).references, label: drawnOf(s.id).label, image: at(drawnOf(s.id).image) } } : {}) }
     : { ...s, ...(built.moduleLabel && s.kicker !== 'Hadrius Academy' ? { kicker: built.moduleLabel } : {}) }));   // the module in the video's language
   return { version: 2, engine: 'motion', language, output, module: module || '', ...v1, bumpers: { pre: [at(built.cards.logo)], post: [at(built.cards.support), at(built.cards.logo)] }, scenes };
 }
@@ -298,7 +337,8 @@ export function pythonBuild(root, env = () => process.env) {
 // whose narration charges are unresolved is kept hidden as recovery evidence, with the journal.
 export async function buildDraft(req, deps = {}) {
   const { root = ROOT, id = newDraftId(), narrate = null, claude = null, fetchRecording = async () => 0, resolveModule = async () => '', safeName = safe,
-    formatHumanTitle = (t) => String(t).replace(/\s+/g, ' ').trim(), onProgress = () => {}, now = () => new Date().toISOString(), signal = null, alive = processAlive } = deps;
+    formatHumanTitle = (t) => String(t).replace(/\s+/g, ' ').trim(), onProgress = () => {}, now = () => new Date().toISOString(), signal = null, alive = processAlive,
+    preparedDrawn = null } = deps;   // M5 only (server-side): stepKey -> drawn record (checkDrawnRecord); never from a request body
   const runPython = deps.runPython || pythonBuild(root);
   const cancelled = () => Object.assign(refuse('The build was cancelled. No draft was made.'), { cancelled: true });
   const halt = () => { if (signal?.aborted) throw cancelled(); };
@@ -310,6 +350,13 @@ export async function buildDraft(req, deps = {}) {
   const final = path.join(draftsDir(root), id), staging = stagingOf(root, id);
   if (fs.existsSync(final) || fs.existsSync(staging)) throw refuse('No draft was made: that draft id cannot be used.');
   const language = normalizeLanguage(req.language), script = structuredClone(req.script);
+  const drawnRecords = preparedDrawn instanceof Map && preparedDrawn.size ? preparedDrawn : null;
+  // A drawn step only ever comes from Studio's own drawing (preparedDrawn); a request that merely claims one is refused.
+  if (!drawnRecords && script.steps.some((s) => s?.drawn === true)) throw refuse('No draft was made: this recording has a drawn screen, and drawn screens are only built from Studio\'s own drawing in Record with Claude.');
+  if (drawnRecords) {
+    for (const [key, rec] of drawnRecords) checkDrawnRecord(key, rec);
+    if (normalizeLanguage(req.language) !== 'en') throw refuse('No draft was made: a video with a drawn screen is English only for now.');
+  }
   const wantsArticle = req.output === 'video+article';
   const output = wantsArticle && language === 'en' ? 'video+article' : 'video';
   const notices = wantsArticle && language !== 'en' ? ['Spanish videos are video only, so no Pylon article will be made for this one.'] : [];
@@ -365,13 +412,15 @@ export async function buildDraft(req, deps = {}) {
   Object.assign(script, { name: baseName, title, module, engine: 'motion', updatedAt: now(), ...(language === 'en' ? { voice } : {}) });
   delete script.fx;
 
-  const plan = planSlides(source);
+  const plan = drawnRecords ? planChatSlides(source, drawnRecords) : planSlides(source);
   if (!plan.length || new Set(plan.map((p) => p.stepId)).size !== plan.length) throw refuse('No draft was made: the recording has no captured slides or repeats a capture key.');
-  const scriptByCapture = new Map(script.steps.filter((s) => s && s.capture !== false && s.media?.pre).map((step) => [stepKey(step), step]));
+  if (!plan.some((p) => !p.drawn)) throw refuse('No draft was made: every slide would be drawn; at least one real capture is needed.');
+  const scriptByCapture = new Map(script.steps.filter((s) => s && ((s.capture !== false && s.media?.pre) || s.drawn === true)).map((step) => [stepKey(step), step]));
   for (const p of plan) {
     const step = scriptByCapture.get(p.stepId);
     if (!step) throw refuse(`No draft was made: slide ${p.id} has no matching script step.`);
     step.motionSceneId = p.id;
+    if (p.drawn) { step.motionSource = 'drawn'; delete step.motionCapture; continue; }
     step.motionCapture = `assets/captures/${p.stepId}`;                       // project-relative: the original, unpadded screenshot
   }
   halt();
@@ -381,7 +430,17 @@ export async function buildDraft(req, deps = {}) {
   try {
     writeJson(path.join(staging, 'build.json'), { recordingId, buildId: id, ownerPid: process.pid });
     fs.mkdirSync(path.join(staging, 'assets', 'captures'), { recursive: true });
+    // Drawn screens: the server's PNG (hash re-checked above) into assets/drawn/<sha>.png; the builder fits it from there.
+    const drawnSources = {}, drawnMeta = new Map();
+    for (const p of plan.filter((x) => x.drawn)) {
+      const rel = `assets/drawn/${p.drawn.sha256}.png`;
+      fs.mkdirSync(path.join(staging, 'assets', 'drawn'), { recursive: true });
+      if (!fs.existsSync(path.join(staging, rel))) fs.writeFileSync(path.join(staging, rel), p.drawn.png, { flag: 'wx' });
+      drawnSources[p.id] = rel;
+      drawnMeta.set(p.id, { html: p.drawn.html, reason: p.drawn.reason, references: p.drawn.references, label: p.drawn.label || 'Drawn, not captured', image: rel });
+    }
     for (const p of plan) {
+      if (p.drawn) continue;
       const sourcePng = path.join(recordingDir, path.basename(p.step.media.pre)), targetPng = path.join(staging, 'assets', 'captures', p.stepId);
       const unsafe = () => refuse(`No draft was made: the original screenshot for ${p.id} could not be copied safely.`);
       try {
@@ -396,8 +455,13 @@ export async function buildDraft(req, deps = {}) {
     carried = unclaimedSpend(root, recordingId).reduce((n, e) => n + e.characters, 0);   // earlier builds' confirmed, unclaimed charges
     onProgress({ spent: carried, unresolvedCharges: 0 });
     workerRan = true;
+    // A drawn step reaches the builder with its measured box in the drawing's own pixels and its file named by
+    // drawnSources (relative to the draft); a captured step can never carry a drawn source.
+    const pySteps = plan.map((p) => (p.drawn
+      ? { ...p.step, id: p.id, media: { pre: path.basename(drawnSources[p.id]) }, target: { bbox: { x: p.drawn.target.x, y: p.drawn.target.y, w: p.drawn.target.width, h: p.drawn.target.height }, viewport: { w: p.drawn.viewport.width, h: p.drawn.viewport.height } } }
+      : { ...p.step, id: p.id }));
     const built = await runPython({ dir: staging, recordingDir, recordingId, buildId: id, spendFile: carryFile(root, recordingId), voice, language, module,
-      captionsFromNarration: !!source.captionsFromNarration, steps: plan.map((p) => ({ ...p.step, id: p.id })) },
+      captionsFromNarration: !!source.captionsFromNarration, steps: pySteps, ...(Object.keys(drawnSources).length ? { drawnSources } : {}) },
     { onLine: (line) => { const p = parseBuildLine(line); if (p) onProgress('spent' in p ? { ...p, spent: carried + p.spent } : p); }, signal });
     if (!built?.ok) throw built?.cancelled || signal?.aborted ? cancelled() : refuse(`No draft was made: ${built?.error || 'the build stopped without saying why'}`);
     halt();
@@ -407,7 +471,7 @@ export async function buildDraft(req, deps = {}) {
     matchReceipts(built, journal, id);
     onProgress({ phase: 'Putting the video together' });
     const name = localizedName(baseName, language);
-    const spec = specFromBuild({ id, name, title: language === 'en' ? title : source.title, module, language, output, voice, script, plan, built });
+    const spec = specFromBuild({ id, name, title: language === 'en' ? title : source.title, module, language, output, voice, script, plan, built, drawnMeta });
     const cacheOnly = spendEntries(built, now(), 'build', id).filter((e) => e.operationId.startsWith('cache:'));
     const unclaimed = unclaimedSpend(root, recordingId);
     const earlier = unclaimed.filter((e) => !journal.some((j) => j.operationId === e.operationId));

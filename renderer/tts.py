@@ -83,7 +83,8 @@ def elevenlabs_credits_left():
     if not ELEVEN_KEY: return 0
     try:
         req = urllib.request.Request('https://api.elevenlabs.io/v1/user/subscription', headers={'xi-api-key': ELEVEN_KEY})
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        # the endpoint often takes 2-5 s; a 5 s limit timed out several times in a row (2026-12-02)
+        with urllib.request.urlopen(req, timeout=15) as resp:
             d = json.loads(resp.read())
         return max(0, int(d.get('character_limit') or 0) - int(d.get('character_count') or 0))
     except Exception:

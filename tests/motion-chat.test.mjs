@@ -10,7 +10,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { createMotionStudio } from '../tools/motion-studio.mjs';
 import { createMotionReview } from '../tools/motion-review.mjs';
-import { createMotionChat, INTERRUPTED, SLIDE_CONFLICT, SLIDE_NO_RECAPTURE } from '../tools/motion-chat.mjs';
+import { createMotionChat, INTERRUPTED, SLIDE_CONFLICT, SLIDE_NO_RECAPTURE, SLIDE_NOT_DRAWN } from '../tools/motion-chat.mjs';
 import { DRAW_UNAVAILABLE } from '../tools/motion-chat-policy.mjs';
 
 const VOICE = 'el:vTckqxNLVCsRq5sZsOrw';
@@ -73,7 +73,8 @@ async function harness(t, over = {}) {
     shot({ action: 'navigate', planStepId: 'p01' });
     if (rec.mode === 'blocked' || rec.mode === 'login') {
       const reason = rec.mode === 'login' ? 'the Hadrius session expired during the take' : 'the Assign risk dialog never opened';
-      opts.onBlocked?.({ kind: rec.mode === 'login' ? 'login_required' : 'blocked_screen', attempted: true, planStepId: 'p02', reason, safetyHold: rec.mode === 'login', neighbors: [steps[0].captureId], lastSafeRoute: '/marketing' });
+      opts.onBlocked?.({ kind: rec.mode === 'login' ? 'login_required' : 'blocked_screen', attempted: true, planStepId: 'p02', reason, safetyHold: rec.mode === 'login', neighbors: [steps[0].captureId], lastSafeRoute: '/marketing',
+        partial: { recordingId: id, startUrl: 'https://app.hadrius.com/marketing?company_id=1150', steps: rec.noPartialSteps ? [] : structuredClone(steps) } });
       throw new Error(reason);
     }
     if (rec.mode === 'tenant') throw new Error('tenant fence: the browser requested company 7 (GET /x) while recording in company 1150; the run was stopped');
@@ -611,6 +612,9 @@ test('slide chat: other models, recapture/redraw and refusals change nothing; re
   assert.equal(g.error.code, 'model_refused');
   h.replies.push({ text: JSON.stringify({ kind: 'redraw', reason: 'x' }) });
   g = await h.until((await ask1(h, id, v, 'Redraw it.')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.error.message, SLIDE_NOT_DRAWN, 'a real capture is never redrawn');
+  h.replies.push({ text: JSON.stringify({ kind: 'recapture', reason: 'x' }) });
+  g = await h.until((await ask1(h, id, v, 'Capture it again.')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
   assert.equal(g.error.message, SLIDE_NO_RECAPTURE);
   h.replies.push({ text: JSON.stringify({ kind: 'refuse', message: 'Narration is edited in the review.' }) });
   g = await h.until((await ask1(h, id, v, 'Change the narration.')).body.chatId, h.stateIs('applied', 'refused', 'failed'));
@@ -749,4 +753,196 @@ test('the bridge mounts the chat first, wires strict Claude and Academy, and dec
   assert.match(ask, /MOTION_MODEL/);
   assert.match(ask, /MOTION_EFFORT/);
   assert.doesNotMatch(ask, /fallback/i);
+});
+
+// ---------- Task 10: the blocked screen is drawn from the app's code, then built with the real captures ----------
+const sizedPng = (w, h, salt) => { const b = Buffer.alloc(33); PNG.copy(b, 0, 0, 16); b.writeUInt32BE(w, 16); b.writeUInt32BE(h, 20); return Buffer.concat([b, Buffer.from(salt)]); };
+function fakeDraw(calls, { fail = null } = {}) {
+  return async (input) => {
+    calls.push(input);
+    if (fail) throw Object.assign(new Error(fail.message), { code: fail.code, evidence: [{ purpose: 'draw', requested: 'claude-opus-5-5', effort: 'high', actual: 'claude-opus-5-5', ok: true, turns: 30 }] });
+    const vp = { width: 160, height: 90 };   // the harness captures are 1x1 stand-ins; a drawing has a real size
+    const png = sizedPng(vp.width, vp.height, `drawn ${calls.length}`);
+    const sha256 = crypto.createHash('sha256').update(png).digest('hex');
+    return { png, sha256, target: { x: 10, y: 10, width: 60, height: 20 }, viewport: vp, html: '<p data-target>Assign risk</p>',
+      reason: `The capture could not reach this screen: ${input.blocked.reason}`, label: 'Drawn, not captured', references: [{ kind: 'source', file: 'apps/hadrius-app/src/pages/coreloop/marketing/Item.tsx', startLine: 40, endLine: 41, sha256: 'a'.repeat(64) }],
+      evidence: [{ purpose: 'draw', requested: 'claude-opus-5-5', effort: 'high', actual: 'claude-opus-5-5', ok: true, turns: 31, costUsd: 1.5 }] };
+  };
+}
+async function approveAndWait(h, states = ['ready', 'failed', 'cancelled']) {
+  const g = await toApproval(h);
+  await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  return h.until(g.id, h.stateIs(...states));
+}
+
+test('a server-proven blocked screen is drawn once, from a same-run capture of a different screen, and built as a labelled drawn slide', async (t) => {
+  const draws = [];
+  const h = await harness(t, { deps: { draw: fakeDraw(draws) } });
+  h.rec.mode = 'blocked';
+  const done = await approveAndWait(h);
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  assert.equal(draws.length, 1);
+  const d = draws[0];
+  // The reference is the p01 capture of this run (a different screen), never the blocked screen's own capture (none exists).
+  assert.equal(d.neighbors.length, 1);
+  assert.match(d.neighbors[0].file, /out\/_recordings\/[^/]+\/step_[0-9a-f]{12}\.png$/);
+  assert.equal(d.blocked.reason, 'the Assign risk dialog never opened');
+  assert.equal(d.blocked.step.id, 'p02');
+  assert.match(d.blocked.screen, /just BEFORE that action: nothing from that action has happened yet/);
+  assert.match(d.blocked.target, /"Assign risk"/);
+  assert.deepEqual(d.source.evidence, [{ file: 'apps/hadrius-app/src/pages/coreloop/marketing/Item.tsx', startLine: 40, endLine: 41 }]);
+  // Progress said so in plain words, and the step is marked drawn.
+  assert.ok(done.events.some((e) => e.kind === 'drawing' && e.message === "Screen 2 could not be reached in Academy — drawing it from the app's code"), JSON.stringify(done.events.map((e) => e.message)));
+  assert.equal(done.progress.steps.find((s) => s.id === 'p02').status, 'drawn');
+  assert.ok(done.modelEvidence.some((e) => e.purpose === 'draw' && e.actual === 'claude-opus-5-5'));
+  assert.ok(done.result.notices.some((n) => /drawn, not captured/.test(n)));
+  // The draft: one real capture slide and the drawn slide, with its provenance and the approved narration.
+  const spec = JSON.parse(fs.readFileSync(path.join(h.root, 'out', '_motion', '_drafts', done.projectId, 'spec.json'), 'utf8'));
+  const steps = spec.scenes.filter((s) => s.type === 'step');
+  assert.deepEqual(steps.map((s) => s.source), ['capture', 'drawn']);
+  assert.equal(steps[1].drawn.label, 'Drawn, not captured');
+  assert.match(steps[1].drawn.reason, /never opened/);
+  assert.equal(steps[1].narration, 'Click Assign risk to score the item.');
+  assert.ok(!('accepted' in steps[1].drawn));
+  assert.ok(fs.existsSync(path.join(h.root, steps[1].drawn.image)));
+  assert.equal(h.py.requests.length, 1);
+  assert.deepEqual(Object.keys(h.py.requests[0].drawnSources), ['s02']);
+  // The review lists it as drawn (the label the strip, Editor and publish sheet show).
+  const rv = await h.call('GET', `/motion/${done.projectId}`);
+  assert.deepEqual(rv.body.review.drawn.map((x) => x.label), ['Drawn, not captured']);
+  assert.equal(h.slots.taken, 0, 'the recording browser was given back');
+});
+
+test('holds never draw: login, tenant fence, wrong model; a finished capture never draws', async (t) => {
+  for (const mode of ['login', 'tenant', 'ok']) {
+    const draws = [];
+    const h = await harness(t, { deps: { draw: fakeDraw(draws) } });
+    h.rec.mode = mode;
+    const done = await approveAndWait(h);
+    assert.equal(draws.length, 0, mode);
+    if (mode === 'ok') assert.equal(done.state, 'ready'); else assert.equal(done.state, 'failed');
+  }
+  const draws = [];
+  const h = await harness(t, { deps: { draw: fakeDraw(draws) } });
+  h.rec.mode = 'blocked'; h.rec.models = ['claude-opus-5-5', 'gpt-6.1-sol'];
+  const done = await approveAndWait(h);
+  assert.equal(done.error.code, 'model_refused');
+  assert.equal(draws.length, 0, 'a capture answered by another model is never drawn');
+});
+
+test('no same-run reference capture: nothing is drawn or built', async (t) => {
+  const draws = [];
+  const h = await harness(t, { deps: { draw: fakeDraw(draws) } });
+  h.rec.mode = 'blocked'; h.rec.noPartialSteps = true;
+  const done = await approveAndWait(h);
+  assert.equal(done.state, 'failed');
+  assert.equal(done.error.code, 'no_reference');
+  assert.equal(draws.length, 0);
+  assert.equal(h.py.requests.length, 0);
+});
+
+test('a drawing that is refused stops with its plain sentence and the model evidence; nothing is built', async (t) => {
+  const draws = [];
+  const h = await harness(t, { deps: { draw: fakeDraw(draws, { fail: { code: 'refused', message: 'No screen was drawn: the dialog component could not be found in the source.' } }) } });
+  h.rec.mode = 'blocked';
+  const done = await approveAndWait(h);
+  assert.equal(done.state, 'failed');
+  assert.equal(done.error.message, 'No screen was drawn: the dialog component could not be found in the source. Nothing was built or published.');
+  assert.ok(done.modelEvidence.some((e) => e.purpose === 'draw'));
+  assert.equal(h.py.requests.length, 0);
+});
+
+test('steps after the drawn screen are not recorded or invented (the action never happened)', async (t) => {
+  const draws = [];
+  const h = await harness(t, { deps: { draw: fakeDraw(draws) } });
+  h.rec.mode = 'blocked';
+  const three = plan({ steps: [...plan().steps, { id: 'p03', instruction: 'Click Save.', label: 'Save', action: 'click', route: '', narration: 'Save the score.', caption: 'Save',
+    evidence: { verified: true, file: 'apps/hadrius-app/src/pages/coreloop/marketing/Item.tsx', startLine: 50, endLine: 51, quote: '<Button>Save</Button>' } }] });
+  h.replies.push({ text: planReply(three) });
+  const a = await h.call('POST', '/motion/chat', { message: 'Show how to assign a risk score.', requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('awaiting_approval'));
+  await h.call('POST', `/motion/chat/${g.id}/approve`, { revision: g.revision, planVersion: g.planVersion, settings: SETTINGS, requestId: rid() });
+  const done = await h.until(g.id, h.stateIs('ready', 'failed'));
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  assert.equal(draws.length, 1);
+  assert.equal(done.progress.steps.find((s) => s.id === 'p03').status, 'not_recorded');
+  assert.ok(done.result.notices.some((n) => /1 approved step after it was not recorded/.test(n)));
+  const spec = JSON.parse(fs.readFileSync(path.join(h.root, 'out', '_motion', '_drafts', done.projectId, 'spec.json'), 'utf8'));
+  assert.equal(spec.scenes.filter((s) => s.type === 'step').length, 2, 'no slide for the step after the drawn screen');
+  assert.ok(!JSON.stringify(spec).includes('Save the score.'));
+});
+
+test('slide chat redraw: a DRAWN slide is drawn again from its own HTML + the request, through an M3 artifact handle; one Undo restores it', async (t) => {
+  const draws = [];
+  const h = await harness(t, { deps: { draw: fakeDraw(draws) } });
+  h.rec.mode = 'blocked';
+  const done = await approveAndWait(h);
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  const id = done.projectId;
+  const v = (await h.call('GET', `/motion/${id}`)).body;
+  const before = v.spec.scenes.find((s) => s.id === 's02');
+  assert.equal(before.source, 'drawn');
+  h.replies.push({ text: JSON.stringify({ kind: 'redraw', reason: 'show five sample rows' }) });
+  const r2 = await h.call('POST', `/motion/${id}/slides/s02/chat`, { projectRevision: v.revision, projectVersion: v.version, message: 'Show five sample rows in the table.', requestId: rid() });
+  const g = await h.until(r2.body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.state, 'applied', JSON.stringify(g.error));
+  assert.equal(g.result.kind, 'redraw');
+  assert.ok(g.modelEvidence.some((e) => e.purpose === 'draw'));
+  const d = draws.at(-1);
+  assert.equal(draws.length, 2, 'one draw for the capture fallback, one for the redraw');
+  assert.equal(d.previousHtml, before.drawn.html);
+  assert.equal(d.request, 'Show five sample rows in the table.');
+  assert.deepEqual(d.neighbors.map((n) => n.sceneId), ['s01'], 'a real capture of ANOTHER slide, never the drawn one');
+  const after = (await h.call('GET', `/motion/${id}`)).body;
+  const s02 = after.spec.scenes.find((s) => s.id === 's02');
+  assert.notEqual(s02.image, before.image);
+  assert.match(s02.image, /assets\/drawn\/[0-9a-f]{64}\.png$/);
+  assert.equal(s02.drawn.label, 'Drawn, not captured');
+  assert.equal(s02.narration, before.narration);
+  assert.equal(s02.dur, before.dur);
+  assert.deepEqual(after.spec.scenes.find((s) => s.id === 's01'), v.spec.scenes.find((s) => s.id === 's01'));
+  assert.ok(after.history.canUndo);
+  const u = await h.call('POST', `/motion/${id}/undo`, { revision: after.revision, version: after.version, operationId: rid() });
+  assert.equal(u.status, 200, JSON.stringify(u.body));
+  assert.deepEqual(u.body.spec.scenes.find((s) => s.id === 's02'), before, 'Undo restores the previous drawing and its paths');
+  assert.ok(fs.existsSync(path.join(h.root, before.image)), 'the earlier image is kept');
+});
+
+test('M3 drawn artifacts: a forged, foreign or reused handle never adds or replaces a slide; a real one adds a labelled drawn slide', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const bogus = await h.call('POST', `/motion/${id}/slides`, { revision: v.revision, version: v.version, operationId: rid(), source: 'drawn', afterId: 's02', artifactId: 'a' + '0'.repeat(24) });
+  assert.equal(bogus.status, 409); assert.equal(bogus.body.code, 'artifact_unknown');
+  const png = sizedPng(160, 90, 'add'), sha256 = crypto.createHash('sha256').update(png).digest('hex');
+  const result = { png, sha256, target: { x: 10, y: 10, width: 40, height: 20 }, viewport: { width: 160, height: 90 }, html: '<p data-target>x</p>', reason: 'The capture could not reach this screen: x', references: [] };
+  assert.throws(() => h.review.registerDrawnArtifact(id, { operationId: rid(), result: { ...result, sha256: 'b'.repeat(64) } }), /hash/);
+  assert.throws(() => h.review.registerDrawnArtifact(id, { operationId: rid(), result: { ...result, viewport: { width: 160, height: 100 } } }), /size/);
+  const op = rid();
+  const art = h.review.registerDrawnArtifact(id, { operationId: op, result });
+  const wrongOp = await h.call('POST', `/motion/${id}/slides`, { revision: v.revision, version: v.version, operationId: rid(), source: 'drawn', afterId: 's02', artifactId: art });
+  assert.equal(wrongOp.body.code, 'artifact_unknown', 'the handle is bound to its operation id');
+  const ok = await h.call('POST', `/motion/${id}/slides`, { revision: v.revision, version: v.version, operationId: op, source: 'drawn', afterId: 's02', artifactId: art });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  const added = ok.body.spec.scenes.find((s) => s.id === ok.body.sceneId);
+  assert.equal(added.source, 'drawn'); assert.equal(added.drawn.label, 'Drawn, not captured'); assert.equal(added.narration, '');
+  assert.ok(ok.body.review.drawn.some((x) => x.sceneId === added.id));
+  const step = ok.body.script.steps.find((s) => s.motionSceneId === added.id);
+  assert.deepEqual([step.capture, step.drawn], [false, true]);
+  const again = await h.call('POST', `/motion/${id}/slides`, { revision: ok.body.revision, version: ok.body.version, operationId: rid(), source: 'drawn', afterId: 's02', artifactId: art });
+  assert.equal(again.body.code, 'artifact_unknown', 'single use');
+  await assert.rejects(h.review.replaceDrawn(id, { revision: ok.body.revision, version: ok.body.version, operationId: rid(), sceneId: added.id, artifactId: art }), (e) => e.code === 'artifact_unknown');
+  const op2 = rid(), art2 = h.review.registerDrawnArtifact(id, { operationId: op2, result });
+  await assert.rejects(h.review.replaceDrawn(id, { revision: ok.body.revision, version: ok.body.version, operationId: op2, sceneId: 's01', artifactId: art2 }), (e) => e.code === 'not_drawn');
+});
+
+test('the bridge wires drawing: drawScreen with the strict runner; the draw branch keeps ToolSearch (no --tools) and adds only the given permissions', () => {
+  const src = fs.readFileSync(new URL('../tools/ai-bridge.mjs', import.meta.url), 'utf8');
+  assert.match(src, /import \{ drawScreen \} from '\.\/motion-chat-drawn\.mjs';/);
+  const make = src.indexOf('const motionChat = createMotionChat(');
+  const wiring = src.slice(make, src.indexOf('\n});', make));
+  assert.match(wiring, /draw: \(input\) => drawScreen\(input, \{ ask: motionChatAsk \}\)/);
+  const ask = src.slice(src.indexOf('const motionChatAsk'), src.indexOf('async function motionRecorderSlot'));
+  const branch = ask.slice(ask.indexOf(': draw ?'), ask.indexOf('\n  : runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta,\n    ...(tools'));
+  assert.match(branch, /strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT/);
+  assert.match(branch, /allowedTools: draw\.allowedTools, permissionMode: draw\.permissionMode/);
+  assert.doesNotMatch(branch, /builtinTools|restricted|strictMcp|fallback/i);
 });

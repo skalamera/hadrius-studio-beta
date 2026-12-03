@@ -25,7 +25,7 @@
   const sentence = (t) => { const s = String(t || '').trim(); return !s || /[.!?]$/.test(s) ? s : `${s}.`; };
   const mmss = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
 
-  const ACTIVE = new Set(['thinking', 'capturing', 'building', 'cancelling', 'applying']);
+  const ACTIVE = new Set(['thinking', 'capturing', 'drawing', 'building', 'cancelling', 'applying']);
   const CONTINUABLE = new Set(['clarifying', 'awaiting_approval', 'failed', 'interrupted']);
   const SLIDE_DONE = new Set(['applied', 'refused', 'failed', 'cancelled', 'interrupted']);
   const OLD_BRIDGE = 'Record with Claude needs the bridge updated. Restart it to use the chat.';
@@ -33,8 +33,10 @@
   const NO_ANSWER = 'The bridge did not answer, so the message may not have arrived. Send it again: the same message is never handled twice.';
   const OFF = 'Studio v2 is switched off on this Mac, so the chat is not available.';
   const KEY = 'studioChat', SLIDES = 'studioSlideChats';
-  const FIELDS = { target: 'highlight', zoom: 'zoom', dur: 'timing', captionTop: 'caption position', transition: 'transition', voiceDelay: 'voice delay' };
-  const STATUS = { pending: 'Waiting', captured: 'Captured', blocked: 'Blocked', done: 'Done' };
+  const FIELDS = { target: 'highlight', zoom: 'zoom', dur: 'timing', captionTop: 'caption position', transition: 'transition', voiceDelay: 'voice delay', drawing: 'the drawing (still drawn, not captured)' };
+  // drawn: a screen the capture could not reach, drawn from the app's code (labelled "Drawn, not captured" everywhere);
+  // not_recorded: an approved step after that screen, which was neither performed nor invented.
+  const STATUS = { pending: 'Waiting', captured: 'Captured', blocked: 'Blocked', drawn: 'Drawn, not captured', not_recorded: 'Not recorded', done: 'Done' };
 
   // ---------------------------------------------------------------- the bridge
   const local = () => (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) || null;
@@ -207,7 +209,7 @@
   // The list is the bridge's (out/_motion/_chats), so a conversation stays there after "New conversation" and in any
   // browser profile. Every title is set as text.
   const CHIP = { thinking: ['Planning', 'work'], clarifying: ['Waiting for you', 'wait'], awaiting_approval: ['Waiting for you', 'wait'], capturing: ['Recording', 'work'],
-    drawing: ['Recording', 'work'], building: ['Building', 'work'], cancelling: ['Stopping', 'work'], ready: ['Ready', 'ok'], cancelled: ['Stopped', 'stop'], failed: ['Failed', 'bad'], interrupted: ['Failed', 'bad'] };
+    drawing: ['Drawing', 'work'], building: ['Building', 'work'], cancelling: ['Stopping', 'work'], ready: ['Ready', 'ok'], cancelled: ['Stopped', 'stop'], failed: ['Failed', 'bad'], interrupted: ['Failed', 'bad'] };
   const FINISHED = new Set(['ready', 'cancelled', 'failed', 'interrupted']);
   const GONE_VIDEO = 'That video is no longer on this Mac under this name. If it was saved, open it from the Library under its new name; if it was dismissed, it is gone. Nothing was changed.';
   const hs = { open: false, loading: false, items: null, error: '', more: false, opening: null };
@@ -400,7 +402,8 @@
         items.push(box);
       });
       if (c.state === 'thinking') { const t = el('div', 'cc-thinking'); t.append(claudeMark(), el('span', 'cc-dots'), el('span', 'cc-think-text', 'Claude is thinking')); t.dataset.since = c.updatedAt || ''; items.push(t); }
-      if (c.state === 'capturing' || c.state === 'building' || c.state === 'cancelling') items.push(el('div', 'cc-msg cc-sys', c.state === 'cancelling' ? 'Stopping…' : c.state === 'building' ? 'Building the video. The progress is on the right.' : 'Recording in Hadrius Academy. The progress is on the right.'));
+      if (c.state === 'capturing' || c.state === 'drawing' || c.state === 'building' || c.state === 'cancelling') items.push(el('div', 'cc-msg cc-sys', c.state === 'cancelling' ? 'Stopping…' : c.state === 'building' ? 'Building the video. The progress is on the right.'
+        : c.state === 'drawing' ? 'A screen could not be reached in Academy, so Claude is drawing it from the app\'s code. It will be labelled "Drawn, not captured". The progress is on the right.' : 'Recording in Hadrius Academy. The progress is on the right.'));
       if (['failed', 'interrupted', 'cancelled'].includes(c.state)) {
         const box = el('div', `cc-msg ${c.state === 'cancelled' ? 'cc-sys' : 'cc-err'}`);
         box.append(el('p', '', c.error?.message || (c.state === 'cancelled' ? 'Cancelled. Nothing was published.' : 'This stopped without saying why. Nothing was published.')));
@@ -540,7 +543,7 @@
     const card = el('section', 'cc-card cc-progress');
     card.setAttribute('aria-label', 'Progress');
     const head = el('div', 'cc-card-head');
-    const label = { capturing: 'Recording in Hadrius Academy', building: 'Building the video', cancelling: 'Stopping', ready: 'Ready', failed: 'Stopped', interrupted: 'Interrupted', cancelled: 'Cancelled', awaiting_approval: 'Plan' }[c.state] || 'Working';
+    const label = { capturing: 'Recording in Hadrius Academy', drawing: 'Drawing a screen from the app\'s code', building: 'Building the video', cancelling: 'Stopping', ready: 'Ready', failed: 'Stopped', interrupted: 'Interrupted', cancelled: 'Cancelled', awaiting_approval: 'Plan' }[c.state] || 'Working';
     head.append(el('span', `cc-kicker cc-state-${c.state}`, label), el('h1', 'cc-title', c.plan?.title || 'Record with Claude'));
     card.append(head);
     if (ACTIVE.has(c.state)) {
@@ -590,7 +593,7 @@
     if (ACTIVE.has(c.state) && c.state !== 'thinking') {
       const x = button(c.state === 'cancelling' ? 'Stopping…' : 'Cancel', 'secondary', cancel); x.id = 'ccCancel';
       x.disabled = c.state === 'cancelling' || cs.acting; row.append(x);
-      row.append(el('span', 'cc-hint', c.state === 'building' ? 'Cancel stops the build. Characters already voiced stay charged.' : 'Cancel stops the capture. Nothing is published.'));
+      row.append(el('span', 'cc-hint', c.state === 'building' ? 'Cancel stops the build. Characters already voiced stay charged.' : c.state === 'drawing' ? 'Cancel stops the drawing. Nothing is built or published.' : 'Cancel stops the capture. Nothing is published.'));
     }
     if (c.state === 'ready' && c.result?.projectId) row.append(button('Open it in the Editor', 'primary', () => openVideo(c.result.projectId)));
     if (c.state === 'ready' && Number.isSafeInteger(c.result?.spent)) row.append(el('span', 'cc-hint', `${count(c.result.spent)} ElevenLabs characters were used.`));
@@ -731,7 +734,7 @@
       for (const e of sc.entries) {
         const u = el('div', 'cc-msg cc-user'); u.append(el('span', 'cc-slide-tag', `Slide ${e.slide}`), document.createTextNode(e.text)); items.push(u);
         if (!SLIDE_DONE.has(e.state)) {
-          const t = el('div', 'cc-thinking'); t.append(...(e.state === 'applying' || e.state === 'saving' ? [] : [claudeMark()]), el('span', 'cc-dots'), el('span', 'cc-think-text', e.state === 'applying' ? 'Applying the change' : e.state === 'saving' ? 'Saving your edits first' : 'Claude is thinking'));
+          const t = el('div', 'cc-thinking'); t.append(...(e.state === 'applying' || e.state === 'saving' ? [] : [claudeMark()]), el('span', 'cc-dots'), el('span', 'cc-think-text', e.state === 'applying' ? 'Applying the change' : e.state === 'saving' ? 'Saving your edits first' : e.state === 'drawing' ? 'Claude is redrawing this slide from the app\'s code' : 'Claude is thinking'));
           t.dataset.since = e.since || e.at; items.push(t);
         } else if (e.state === 'applied') {
           const box = el('div', 'cc-msg cc-ok');

@@ -18,6 +18,7 @@ export const MOTION_EFFORT = 'high';
 export const ACADEMY = Object.freeze({ companyId: '1150', stagingBase: 'https://app.hadrius.com' });
 export const DRAWN_LABEL = 'Drawn, not captured';
 export const DRAW_UNAVAILABLE = 'This screen could not be captured, and drawing it is not available yet. Nothing was built.';
+export const drawingPhase = (n) => `Screen ${n} could not be reached in Academy — drawing it from the app's code`;
 
 export class PolicyError extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -189,7 +190,8 @@ export function validateSettings(s, { voices = [], pickModule = () => null } = {
 const LOOK = new Set(['view', 'hover', 'other']);
 export function attachNarration(script, plan) {
   const out = structuredClone(script);
-  const captured = (s) => s && s.capture !== false && s.media?.pre;
+  // A drawn step (M5 Task 10: Studio's own drawing of a blocked screen, capture:false + drawn:true) is a slide too.
+  const captured = (s) => s && ((s.capture !== false && s.media?.pre) || s.drawn === true);
   for (const s of out.steps) { s.narration = ''; s.caption = ''; }
   const slideOf = new Map();
   for (const p of plan.steps) { const st = out.steps.find((s) => captured(s) && s.planStepId === p.id); if (st) slideOf.set(p.id, st); }

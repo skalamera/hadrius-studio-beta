@@ -16,10 +16,14 @@
 //     faithful. The measurement and screenshot are Playwright driver calls, not page scripts.
 // Fonts: only font files the server names (fonts: [{family, weight, file}]) are embedded as data: fonts by trusted code;
 // the model's HTML cannot load fonts. Without them the page falls back to local system fonts.
+// Icons: the HTML may only NAME an icon, <span data-icon="users"></span> (span only, plain name, empty). After the whole
+// document passed validation, trusted code builds each <svg> with DOM calls from the server's vetted icon set
+// (tools/motion-drawn-icons.mjs); the model never writes SVG, and an unknown name refuses listing the closest names.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { iconSet, closeIconNames, ICON_ATTRS, ICON_TAGS, ICON_NAME, SVG_ATTRS } from './motion-drawn-icons.mjs';
 
 export const DRAWN_LABEL = 'Drawn, not captured';
 export const MAX_DRAWN_HTML = 512 * 1024;
@@ -55,6 +59,10 @@ const PROPERTY_RE = new RegExp('^(?:' + [
 const BAD_VALUE_RE = /url\(|image-set|image\(|element\(|cross-fade|expression|attr\(|var\(|env\(|paint\(|src\(/i;
 const SCHEME_RE = /\b(?:https?|ftp|file|data|javascript|vbscript|blob|wss?):/i;
 const CSP = (fonts) => `default-src 'none'; script-src 'none'; connect-src 'none'; img-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; font-src ${fonts ? 'data:' : "'none'"}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`;
+
+// Trusted default size for icon placeholders (the drawn CSS may resize or recolor them: width, height, color).
+const ICON_CSS = 'span[data-icon]{display:inline-block;width:16px;height:16px;flex:none;vertical-align:middle;line-height:0}span[data-icon]>svg{display:block;width:100%;height:100%}';
+const iconsOf = (icons) => (icons === undefined ? iconSet() : icons);
 
 const refuse = (why) => { const e = new Error(`The drawn screen was not rendered: ${why}`); e.code = 'drawn_refused'; return e; };
 
@@ -116,8 +124,8 @@ function checkInput({ html, viewport, deviceScaleFactor = 1, signal }) {
 
 // Runs in the validation page via the Playwright driver (the page itself has JavaScript disabled). Pure function of
 // its argument; returns {problem} or {head, body, styles}.
-function inspectInPage({ html, tags, globalAttrs, tagAttrs, inputTypes, propertySource, badValueSource, schemeSource }) {
-  const PROP = new RegExp(propertySource), BAD = new RegExp(badValueSource, 'i'), SCHEME = new RegExp(schemeSource, 'i');
+function inspectInPage({ html, tags, globalAttrs, tagAttrs, inputTypes, propertySource, badValueSource, schemeSource, iconNodes = {}, aliases = {}, svgAttrs = {}, iconTags = [], iconAttrSources = {}, iconNameSource }) {
+  const PROP = new RegExp(propertySource), BAD = new RegExp(badValueSource, 'i'), SCHEME = new RegExp(schemeSource, 'i'), ICON = new RegExp(iconNameSource);
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const allowedTags = new Set(tags);
   const declProblem = (decl, where) => {
@@ -136,6 +144,12 @@ function inspectInPage({ html, tags, globalAttrs, tagAttrs, inputTypes, property
     for (const a of el.attributes) {
       const name = a.name.toLowerCase();
       if (/^on/.test(name)) return { problem: `it uses the ${name} event attribute, which is not allowed.` };
+      if (name === 'data-icon') {
+        if (tag !== 'span') return { problem: `it puts data-icon on <${tag}>; icons are only <span data-icon="name"></span>.` };
+        if (!ICON.test(a.value) || a.value.length > 60) return { problem: 'a data-icon value is not a plain icon name (lowercase words joined by hyphens).' };
+        if (el.childNodes.length) return { problem: `the icon placeholder <span data-icon="${a.value}"> is not empty; leave it empty (the server draws the icon).` };
+        continue;
+      }
       if (!globalAttrs.includes(name) && !(tagAttrs[tag] || []).includes(name)) return { problem: `it uses the ${name} attribute on <${tag}>, which is not allowed.` };
       if (SCHEME.test(a.value)) return { problem: `the ${name} attribute contains a URL scheme such as javascript:, http: or data:.` };
       if (name !== 'style' && /url\s*\(/i.test(a.value)) return { problem: `the ${name} attribute contains url().` };
@@ -163,8 +177,31 @@ function inspectInPage({ html, tags, globalAttrs, tagAttrs, inputTypes, property
   }
   const targets = doc.querySelectorAll('[data-target]');
   if (targets.length !== 1) return { problem: `it must mark exactly one element with data-target (found ${targets.length}).`, styles };
+  // Icons (trusted data, never the model's markup): every <span data-icon="name"> was checked above (span only, plain
+  // name, empty); unknown names refuse; known ones get an <svg> built here with DOM calls from the vetted geometry.
+  const placeholders = [...doc.querySelectorAll('span[data-icon]')];
+  const unknown = [...new Set(placeholders.map((el) => el.getAttribute('data-icon')).filter((n) => !iconNodes[aliases[n] || n]))];
+  if (unknown.length) return { problem: 'unknown_icons', unknownIcons: unknown, styles };
+  const SVG = 'http://www.w3.org/2000/svg';
+  const ATTR = Object.fromEntries(Object.entries(iconAttrSources).map(([k, s]) => [k, new RegExp(s)]));
+  for (const el of placeholders) {
+    const name = aliases[el.getAttribute('data-icon')] || el.getAttribute('data-icon');
+    const svg = doc.createElementNS(SVG, 'svg');
+    for (const [k, v] of Object.entries(svgAttrs)) svg.setAttribute(k, v);
+    for (const [tag, attrs] of iconNodes[name]) {
+      if (!iconTags.includes(tag)) return { problem: 'the icon set is damaged.', styles };
+      const part = doc.createElementNS(SVG, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (!ATTR[k] || typeof v !== 'string' || !ATTR[k].test(v)) return { problem: 'the icon set is damaged.', styles };
+        part.setAttribute(k, v);
+      }
+      svg.appendChild(part);
+    }
+    el.setAttribute('data-icon', name);
+    el.appendChild(svg);
+  }
   const sheets = [...doc.querySelectorAll('style')].map((s) => { const t = s.textContent; s.remove(); return t; });
-  return { styles, sheets, title: doc.title, body: doc.body ? doc.body.outerHTML : '<body></body>' };
+  return { styles, sheets, title: doc.title, body: doc.body ? doc.body.outerHTML : '<body></body>', icons: placeholders.length };
 }
 
 async function launch(chromium) {
@@ -179,25 +216,32 @@ async function inertContext(browser, viewport, deviceScaleFactor) {
   return { ctx, counts };
 }
 
-async function validateWith(browser, html, fonts) {
+async function validateWith(browser, html, fonts, icons) {
   const { ctx } = await inertContext(browser, { width: 800, height: 600 }, 1);
   try {
     const page = await ctx.newPage();
     const r = await page.evaluate(inspectInPage, {
       html, tags: TAGS, globalAttrs: GLOBAL_ATTRS, tagAttrs: TAG_ATTRS, inputTypes: INPUT_TYPES,
       propertySource: PROPERTY_RE.source, badValueSource: BAD_VALUE_RE.source, schemeSource: SCHEME_RE.source,
+      iconNodes: icons ? icons.subset(icons.names) : {}, aliases: icons ? icons.aliases : {}, svgAttrs: SVG_ATTRS, iconTags: ICON_TAGS,
+      iconAttrSources: Object.fromEntries(Object.entries(ICON_ATTRS).map(([k, re]) => [k, re.source])), iconNameSource: ICON_NAME.source,
     });
     // Raw-text checks run on everything first so an escape trick gets its own plain reason.
     for (const s of [...(r.styles || []), ...(r.raw != null ? [{ raw: r.raw }] : [])]) { const p = cssTextProblem(s.raw); if (p) throw refuse(p); }
+    if (r.problem === 'unknown_icons') {
+      const list = r.unknownIcons.slice(0, 8).map((n) => `"${n}" (closest: ${icons ? closeIconNames(n, icons).join(', ') : 'none'})`).join('; ');
+      throw Object.assign(refuse(`it names icons that are not in the app's icon set: ${list}. Use only names from the icon list.`), { unknownIcons: r.unknownIcons.slice(0, 8) });
+    }
     if (r.problem) throw refuse(r.problem);
     const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
     const faces = fontFaces(fonts);
     const normalized = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${CSP(!!faces)}">`
       + (r.title ? `<title>${esc(r.title)}</title>` : '')
       + (faces ? `<style>${faces}</style>` : '')
+      + (r.icons ? `<style>${ICON_CSS}</style>` : '')
       + r.sheets.map((s) => `<style>${s}</style>`).join('')
       + `</head>${r.body}</html>`;
-    return { html: normalized };
+    return { html: normalized, icons: r.icons || 0 };
   } finally { await ctx.close().catch(() => {}); }
 }
 
@@ -241,20 +285,22 @@ async function withBrowser(chromium, signal, fn) {
 }
 
 /** Validate untrusted drawn HTML and return the normalized document that would be rendered (nothing is rendered). */
-export async function validateDrawnHtml(html, { fonts = [] } = {}, deps = {}) {
+export async function validateDrawnHtml(html, { fonts = [], icons } = {}, deps = {}) {
   checkInput({ html, viewport: { width: 800, height: 600 } });
-  return withBrowser(deps.chromium, null, (browser) => validateWith(browser, html, fonts));
+  return withBrowser(deps.chromium, null, (browser) => validateWith(browser, html, fonts, iconsOf(icons)));
 }
 
 /**
- * renderDrawn({html, viewport:{width,height}, deviceScaleFactor=1, fonts=[], signal}, {chromium}) ->
- *   {png, sha256, width, height, target:{x,y,width,height}, html (normalized), label}
+ * renderDrawn({html, viewport:{width,height}, deviceScaleFactor=1, fonts=[], icons, signal}, {chromium}) ->
+ *   {png, sha256, width, height, target:{x,y,width,height}, html (normalized), sourceHtml (the validated input), icons, label}
+ * icons: the server icon set (default: assets/drawn-icons, tools/motion-drawn-icons.mjs); null = no icons allowed.
  * width/height are the PNG's pixel size (viewport x deviceScaleFactor); target is in CSS pixels of the viewport.
  */
-export async function renderDrawn({ html, viewport, deviceScaleFactor = 1, fonts = [], signal } = {}, deps = {}) {
+export async function renderDrawn({ html, viewport, deviceScaleFactor = 1, fonts = [], icons, signal } = {}, deps = {}) {
   checkInput({ html, viewport, deviceScaleFactor, signal });
+  const set = iconsOf(icons);
   return withBrowser(deps.chromium, signal, async (browser) => {
-    const v = await validateWith(browser, html, fonts);
+    const v = await validateWith(browser, html, fonts, set);
     if (signal?.aborted) throw refuse('it was cancelled.');
     const r = await rasterize(browser, v.html, viewport, deviceScaleFactor);
     const { blocked, requests, popups, sockets } = r.counts;
@@ -267,7 +313,7 @@ export async function renderDrawn({ html, viewport, deviceScaleFactor = 1, fonts
     const size = pngSize(r.png);
     const want = { width: Math.round(viewport.width * deviceScaleFactor), height: Math.round(viewport.height * deviceScaleFactor) };
     if (size.width !== want.width || size.height !== want.height) throw refuse(`the image came out ${size.width}x${size.height} instead of ${want.width}x${want.height}.`);
-    return { png: r.png, sha256: crypto.createHash('sha256').update(r.png).digest('hex'), ...size, target, html: v.html, label: DRAWN_LABEL };
+    return { png: r.png, sha256: crypto.createHash('sha256').update(r.png).digest('hex'), ...size, target, html: v.html, sourceHtml: html, icons: v.icons, label: DRAWN_LABEL };
   });
 }
 

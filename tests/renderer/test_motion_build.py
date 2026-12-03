@@ -129,6 +129,29 @@ class BuildTest(unittest.TestCase):
         self.assertIn('the screenshot for step 2 could not be read', str(e.exception))
         self.assertEqual(self.calls, [])
 
+    def test_a_drawn_screen_named_by_the_builder_is_fitted_like_a_capture(self):
+        # M5 Task 12: Node writes the drawing to <draft>/assets/drawn/<sha>.png and names it in drawnSources.
+        self.capture(1)
+        sha = 'a' * 64
+        (self.dir / 'assets' / 'drawn').mkdir(parents=True)
+        Image.new('RGB', (320, 180), (250, 250, 250)).save(self.dir / 'assets' / 'drawn' / f'{sha}.png')
+        drawn = {**step(2, '', (320, 180), BOX), 'media': {'pre': f'{sha}.png'}, 'capture': False, 'drawn': True}
+        drawn['target'] = {'bbox': BOX, 'viewport': {'w': 320, 'h': 180}}
+        a, b = self.build([step(1, ''), drawn], credits=self.no_balance_check, drawnSources={'s02': f'assets/drawn/{sha}.png'})['slides']
+        self.assertEqual((b['image'], b['target'], b['viewport']), ('assets/slides/s02.png', {'x': 10, 'y': 20, 'width': 30, 'height': 40}, {'width': 320, 'height': 180}))
+        self.assertFalse((self.rec / f'{sha}.png').exists())   # never read from (or written to) the recording
+
+    def test_a_drawn_source_must_be_a_builder_named_file_inside_the_draft(self):
+        self.capture(1); self.capture(2)
+        for bad in ('../rec/step_2.png', 'assets/drawn/x.png', '/etc/passwd', 'assets/drawn/' + 'b' * 64 + '.png'):
+            with self.assertRaises(mv.Refused) as e:
+                self.build([step(1, ''), step(2, '')], credits=self.no_balance_check, drawnSources={'s02': bad})
+            self.assertIn('drawn screen for step 2', str(e.exception))
+        with self.assertRaises(mv.Refused) as e:
+            self.build([step(1, '')], credits=self.no_balance_check, drawnSources={'s09': 'assets/drawn/' + 'c' * 64 + '.png'})
+        self.assertIn('not one of its slides', str(e.exception))
+        self.assertEqual(self.calls, [])
+
     def test_a_line_already_in_the_cache_costs_nothing(self):
         self.capture(1)
         (self.cache / name(LINE)).write_bytes(b'ID3 cached take')
@@ -304,6 +327,28 @@ class PatientBalanceTest(unittest.TestCase):
         with self.assertRaises(mv.Refused):
             mb.patient_credits(no_key, wait=lambda _: None)()
         self.assertEqual(len(calls), 1)
+
+    def test_a_failed_read_mid_run_uses_the_last_read_minus_what_was_spent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            answers = iter([1000, None, None])
+            chars = len(mb.tp.tts_port()['normalize'](LINE.strip()))
+            provide = mb.journaled_provider(lambda *a, **kw: {'characters': chars, 'cached': False}, file=Path(tmp) / 'spend.json',
+                                            recording_id='rec-1', build_id='d0123456789ab', credits=lambda: next(answers), progress=lambda _: None)
+            provide(LINE, VOICE, Path(tmp), tag='s01')          # read 1000
+            provide(LINE, VOICE, Path(tmp), tag='s02')          # read fails: 1000 - chars is used
+            doc = json.loads((Path(tmp) / 'spend.json').read_text())
+            self.assertEqual([e['status'] for e in doc['entries']], ['committed', 'committed'])
+
+    def test_the_estimate_still_refuses_when_it_is_too_small(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chars = len(mb.tp.tts_port()['normalize'](LINE.strip()))
+            answers = iter([chars + 1, None])
+            provide = mb.journaled_provider(lambda *a, **kw: {'characters': chars, 'cached': False}, file=Path(tmp) / 'spend.json',
+                                            recording_id='rec-1', build_id='d0123456789ab', credits=lambda: next(answers), progress=lambda _: None)
+            provide(LINE, VOICE, Path(tmp), tag='s01')
+            with self.assertRaises(mb.Refused) as e:
+                provide(LINE, VOICE, Path(tmp), tag='s02')
+            self.assertIn('1 characters left', str(e.exception))
 
     def test_an_unreadable_balance_mid_build_says_so_and_names_no_shortage(self):
         with tempfile.TemporaryDirectory() as tmp:

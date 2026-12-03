@@ -87,5 +87,7 @@ body.motion-record-owned #steps,body.motion-record-owned #videoPreview,body.moti
 .rv-thumb:hover{border-color:#b9aef0}
 .rv-thumb.on{border-color:var(--purple,#4c3dab);box-shadow:0 0 0 2px var(--purple-border,#ddd6fe)}
 .rv-thumb-n{position:absolute;left:4px;top:4px;font-size:10px;font-weight:700;color:#fff;background:rgba(19,37,31,.72);border-radius:5px;padding:1px 5px}
+.rv-stage-drawn{position:absolute;right:10px;top:10px;z-index:2;pointer-events:none;font-size:11px;font-weight:700;color:#92400e;background:#fef3c7;border:1px solid #fde68a;border-radius:999px;padding:2px 9px}
+.rv-thumb-drawn{position:absolute;left:4px;right:4px;bottom:4px;font-size:9px;font-weight:700;line-height:1.3;text-align:center;color:#92400e;background:#fef3c7;border:1px solid #fde68a;border-radius:5px;padding:1px 3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rv-s-strip .rv-structure{flex-shrink:0;display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .rv-s-strip .rv-structure button{padding:6px 9px;font-size:11.5px}
