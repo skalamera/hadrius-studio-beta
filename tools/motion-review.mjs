@@ -922,6 +922,22 @@ export function createMotionReview(deps) {
       return ok(id);
     }));
   }
+  // The spec just before revision `revision` was committed and the spec AT that revision, from the review history only
+  // (read-only: no recovery, no write), or null when either side is no longer kept (trimmed, stepped back by Undo, or a
+  // later commit that kept no snapshot). The slide chat uses it to undo one older change on its own.
+  function revisionPair(id, revision) {
+    if (!Number.isSafeInteger(revision) || revision < 1) return null;
+    try {
+      const dir = projectDir(id);
+      if (fs.existsSync(path.join(dir, TXN))) return null;
+      const meta = read(path.join(dir, 'review.json'), null);
+      if (!meta || !Array.isArray(meta.history) || !meta.history.includes(`${revision}.json`)) return null;
+      const before = read(path.join(dir, 'history', `${revision}.json`), null)?.spec;
+      const after = meta.history.includes(`${revision + 1}.json`) ? read(path.join(dir, 'history', `${revision + 1}.json`), null)?.spec
+        : meta.revision === revision ? read(path.join(dir, 'spec.json'), null) : null;
+      return Array.isArray(before?.scenes) && Array.isArray(after?.scenes) ? { before, after } : null;
+    } catch { return null; }
+  }
   const addSlide = async (id, body) => unwrap(await addSlideRoute(id, body));
   const replaceDrawn = async (id, body) => unwrap(await replaceDrawnRoute(id, body));
   const undo = async (id, body) => unwrap(await undoRoute(id, body));
@@ -1054,5 +1070,5 @@ export function createMotionReview(deps) {
     return { revision: out.revision, version: out.version };
   }
 
-  return { handle, snapshot, mutate, addSlide, replaceDrawn, registerDrawnArtifact, undo, registerPublishedCandidate, installPublishedCandidate, revertPublishedCandidate, view, noteHeld, commitHeld };
+  return { handle, snapshot, mutate, revisionPair, addSlide, replaceDrawn, registerDrawnArtifact, undo, registerPublishedCandidate, installPublishedCandidate, revertPublishedCandidate, view, noteHeld, commitHeld };
 }

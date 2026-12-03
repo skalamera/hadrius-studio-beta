@@ -1104,6 +1104,231 @@ test('slide chat redraw: a DRAWN slide is drawn again from its own HTML + the re
   assert.ok(fs.existsSync(path.join(h.root, before.image)), 'the earlier image is kept');
 });
 
+// ---------- the inline Undo of ONE slide-chat change (POST /motion/:id/slides/:sceneId/chat/:chatId/undo) ----------
+const undoCall = (h, id, sceneId, chatId, tok, over = {}) => h.call('POST', `/motion/${id}/slides/${sceneId}/chat/${chatId}/undo`, { projectRevision: tok.revision, projectVersion: tok.version, requestId: rid(), ...over });
+async function applyPatch(h, id, tok, patch, { sceneId = 's03', scope } = {}) {
+  h.replies.push({ text: JSON.stringify({ kind: 'patch', patch, ...(scope ? { scope } : {}) }) });
+  const r = await h.call('POST', `/motion/${id}/slides/${sceneId}/chat`, { projectRevision: tok.revision, projectVersion: tok.version, message: 'Change it.', requestId: rid() });
+  assert.equal(r.status, 202, JSON.stringify(r.body));
+  const g = await h.until(r.body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.state, 'applied', JSON.stringify(g.error));
+  return g;
+}
+const project = async (h, id) => (await h.call('GET', `/motion/${id}`)).body;
+function filesOf(dir) {
+  const out = {};
+  const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const f = path.join(d, e.name); if (e.isDirectory()) walk(f); else out[path.relative(dir, f)] = crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex') + fs.statSync(f).mtimeMs; } };
+  walk(dir);
+  return out;
+}
+
+test('inline undo of the latest change: the same slides as the top-bar Undo, as a NEW revision; recorded before-values; idempotent; second undo refused', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const g = await applyPatch(h, id, v, { zoom: 2, target: { x: 100, y: 120, width: 300, height: 60 }, captionTop: true });
+  // The change's before-values are recorded on the entry when it is applied.
+  const was = v.spec.scenes.find((s) => s.id === 's03');
+  assert.equal(g.result.undo.revision, g.result.projectRevision);
+  assert.equal(g.result.undo.projectId, id);
+  assert.deepEqual(g.result.undo.slides.map((s) => s.sceneId), ['s03']);
+  assert.deepEqual(Object.keys(g.result.undo.slides[0].fields).sort(), ['captionTop', 'target', 'zoom']);
+  assert.deepEqual(g.result.undo.slides[0].fields.target, { before: was.target, after: { x: 100, y: 120, width: 300, height: 60 } });
+  assert.ok(!('before' in g.result.undo.slides[0].fields.zoom), 'zoom was absent (Auto) before');
+  const mid = await project(h, id);
+  const reqId = rid();
+  const u = await undoCall(h, id, 's03', g.id, mid, { requestId: reqId });
+  assert.equal(u.status, 200, JSON.stringify(u.body));
+  assert.deepEqual([u.body.undone, u.body.projectRevision], [true, mid.revision + 1]);
+  const after = await project(h, id);
+  assert.deepEqual([after.revision, after.version], [u.body.projectRevision, u.body.projectVersion]);
+  // Equal to what the top-bar Undo gives (the existing slide-chat test proves top-bar Undo === the spec before).
+  assert.deepEqual(after.spec.scenes, v.spec.scenes);
+  assert.deepEqual(after.script.steps, v.script.steps);
+  assert.ok(after.history.canUndo, 'recorded as a new revision: the top-bar Undo can step back over it');
+  // The same request again answers once; nothing more changes.
+  const again = await undoCall(h, id, 's03', g.id, mid, { requestId: reqId });
+  assert.deepEqual([again.status, again.body.replayed, again.body.projectRevision], [200, true, u.body.projectRevision]);
+  assert.equal((await project(h, id)).revision, after.revision);
+  // The entry says it is undone; a second undo is refused.
+  const c = (await h.call('GET', `/motion/chat/${g.id}`)).body;
+  assert.equal(c.result.undone.projectRevision, after.revision);
+  const second = await undoCall(h, id, 's03', g.id, after);
+  assert.deepEqual([second.status, second.body.code], [409, 'already_undone']);
+  const listed = (await h.call('GET', `/motion/chat?kind=slide&projectId=${id}`)).body.chats.find((x) => x.id === g.id);
+  assert.ok(listed.undone && listed.undo);
+  // The top-bar Undo still works normally: it steps back over the inline undo (the change is back).
+  const top = await h.call('POST', `/motion/${id}/undo`, { revision: after.revision, version: after.version, operationId: rid() });
+  assert.equal(top.status, 200);
+  assert.equal(top.body.spec.scenes.find((s) => s.id === 's03').zoom, 2);
+});
+
+test('inline undo of an OLDER change keeps later unrelated edits; refused (nothing applied) when the same field changed later', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const a = await applyPatch(h, id, v, { zoom: 2 });
+  // Later, unrelated: another slide's length in the review, and this slide's caption position from the chat.
+  let cur = await project(h, id);
+  const spec = structuredClone(cur.spec);
+  spec.scenes.find((s) => s.id === 's02').dur = 4.5;
+  const e = await h.call('POST', `/motion/${id}/spec`, { revision: cur.revision, version: cur.version, operationId: rid(), spec });
+  assert.equal(e.status, 200, JSON.stringify(e.body));
+  await applyPatch(h, id, e.body, { captionTop: true });
+  cur = await project(h, id);
+  const u = await undoCall(h, id, 's03', a.id, cur);
+  assert.equal(u.status, 200, JSON.stringify(u.body));
+  const after = await project(h, id);
+  const s03 = after.spec.scenes.find((s) => s.id === 's03');
+  assert.equal(s03.zoom, v.spec.scenes.find((s) => s.id === 's03').zoom, 'zoom back to before the change');
+  assert.equal(s03.captionTop, true, 'the later caption change is kept');
+  assert.equal(after.spec.scenes.find((s) => s.id === 's02').dur, 4.5, 'the later review edit is kept');
+  assert.equal(after.revision, cur.revision + 1);
+  // Conflict: a change whose field was changed again later.
+  const b = await applyPatch(h, id, after, { zoom: 2 });
+  const c = await applyPatch(h, id, await project(h, id), { zoom: 3 });
+  assert.ok(c.result.undo);
+  const before = await project(h, id);
+  const r = await undoCall(h, id, 's03', b.id, before);
+  assert.equal(r.status, 409);
+  assert.equal(r.body.code, 'changed_again');
+  const n = before.spec.scenes.filter((s) => s.type === 'step').findIndex((s) => s.id === 's03') + 1;
+  assert.equal(r.body.error, `Slide ${n}'s zoom was changed again after this, so this change can't be undone on its own. Use Undo in the top bar.`);
+  const still = await project(h, id);
+  assert.deepEqual([still.revision, still.version], [before.revision, before.version], 'nothing applied');
+  assert.ok(!(await h.call('GET', `/motion/chat/${b.id}`)).body.result.undone);
+  // The video changed underneath (stale tokens): refused like the other review routes.
+  const stale = await undoCall(h, id, 's03', c.id, { revision: before.revision, version: '0000000000000000' });
+  assert.deepEqual([stale.status, stale.body.code, stale.body.conflict], [409, 'conflict', true]);
+  // Stepped back by the top-bar Undo already: refused plainly.
+  const top = await h.call('POST', `/motion/${id}/undo`, { revision: before.revision, version: before.version, operationId: rid() });
+  const rv = await undoCall(h, id, 's03', c.id, top.body);
+  assert.deepEqual([rv.status, rv.body.code], [409, 'reverted']);
+  // A touched slide that was removed: refused.
+  const d = await applyPatch(h, id, top.body, { zoom: 1.5 }, { sceneId: 's02' });
+  cur = await project(h, id);
+  const removed = { ...structuredClone(cur.spec), scenes: cur.spec.scenes.filter((s) => s.id !== 's02') };
+  const rm = await h.call('POST', `/motion/${id}/spec`, { revision: cur.revision, version: cur.version, operationId: rid(), spec: removed });
+  assert.equal(rm.status, 200, JSON.stringify(rm.body));
+  const gone = await undoCall(h, id, 's02', d.id, rm.body);
+  assert.deepEqual([gone.status, gone.body.code], [409, 'slide_removed']);
+});
+
+test('inline undo of a scope "all" change reverts every slide it touched, in one new revision', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const steps = v.spec.scenes.filter((s) => s.type === 'step').map((s) => s.id);
+  const g = await applyPatch(h, id, v, { zoom: 1 }, { scope: 'all' });
+  assert.deepEqual(g.result.undo.slides.map((s) => s.sceneId), steps);
+  let cur = await project(h, id);
+  const spec = structuredClone(cur.spec);
+  spec.scenes.find((s) => s.id === 's02').dur = 5;
+  const e = await h.call('POST', `/motion/${id}/spec`, { revision: cur.revision, version: cur.version, operationId: rid(), spec });
+  const u = await undoCall(h, id, 's03', g.id, e.body);
+  assert.equal(u.status, 200, JSON.stringify(u.body));
+  cur = await project(h, id);
+  for (const s of cur.spec.scenes) {
+    const was = v.spec.scenes.find((x) => x.id === s.id);
+    assert.deepEqual(s.zoom, was.zoom, s.id);
+    if (s.id !== 's02') assert.deepEqual(s, was, s.id);
+  }
+  assert.equal(cur.spec.scenes.find((s) => s.id === 's02').dur, 5);
+  assert.equal(cur.revision, e.body.revision + 1);
+});
+
+test('inline undo of a redraw restores the earlier drawing; refused while that image is gone', async (t) => {
+  const draws = [];
+  const h = await harness(t, { deps: { draw: fakeDraw(draws) } });
+  h.rec.mode = 'blocked';
+  const done = await approveAndWait(h);
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  const id = done.projectId;
+  const v = await project(h, id);
+  const before = v.spec.scenes.find((s) => s.id === 's02');
+  h.replies.push({ text: JSON.stringify({ kind: 'redraw', reason: 'five rows' }) });
+  const r2 = await h.call('POST', `/motion/${id}/slides/s02/chat`, { projectRevision: v.revision, projectVersion: v.version, message: 'Show five rows.', requestId: rid() });
+  const g = await h.until(r2.body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.state, 'applied', JSON.stringify(g.error));
+  assert.ok(g.result.undo.slides[0].fields.image && g.result.undo.slides[0].fields.drawn);
+  const cur = await project(h, id);
+  const old = path.join(h.root, before.image), hidden = `${old}.away`;
+  fs.renameSync(old, hidden);
+  const refused = await undoCall(h, id, 's02', g.id, cur);
+  assert.deepEqual([refused.status, refused.body.code], [409, 'asset_missing']);
+  assert.match(refused.body.error, /earlier drawing is no longer in this project/);
+  assert.equal((await project(h, id)).revision, cur.revision, 'nothing applied');
+  fs.renameSync(hidden, old);
+  const u = await undoCall(h, id, 's02', g.id, cur);
+  assert.equal(u.status, 200, JSON.stringify(u.body));
+  const after = await project(h, id);
+  assert.deepEqual(after.spec.scenes.find((s) => s.id === 's02'), before, 'the earlier drawing, highlight and provenance');
+  assert.deepEqual(after.script.steps, v.script.steps, 'the script step (drawn reason) is back too');
+});
+test('inline undo: busy video refused before anything is written; GET writes nothing; an older entry without a record uses the review history or hides', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const g = await applyPatch(h, id, v, { zoom: 2 });
+  const cur = await project(h, id);
+  // Busy: whole-video voicing (M4 hold) and a held review reservation. Nothing is written (chat or project).
+  const chats = path.join(h.root, 'out', '_motion', '_chats'), before0 = [filesOf(h.studio.dirOf(id)), filesOf(chats)];
+  const chat = createMotionChat({ ...h.deps, projectHeld: () => 'revoice-all' });
+  const res = { writeHead(s) { this.status = s; }, end(b) { this.body = JSON.parse(b); }, headersSent: false };
+  const body = JSON.stringify({ projectRevision: cur.revision, projectVersion: cur.version, requestId: rid() });
+  const req = { method: 'POST', on(ev, fn) { if (ev === 'data') fn(body); if (ev === 'end') fn(); } };
+  await chat.handle(req, res, new URL(`http://x/motion/${id}/slides/s03/chat/${g.id}/undo`));
+  assert.deepEqual([res.status, res.body.code], [409, 'project_busy']);
+  const held = h.studio.reserve(id, 'test');
+  const busy = await undoCall(h, id, 's03', g.id, cur);
+  held.release();
+  assert.deepEqual([busy.status, busy.body.code], [409, 'project_busy']);
+  assert.deepEqual([filesOf(h.studio.dirOf(id)), filesOf(chats)], before0, 'a busy refusal writes nothing');
+  assert.equal((await project(h, id)).revision, cur.revision);
+  assert.equal((await h.call('GET', `/motion/chat/${g.id}`)).body.result.undone, null);
+  // An entry from before this feature: no record kept on it. GET computes it from the review history, writing nothing.
+  const file = path.join(h.root, 'out', '_motion', '_chats', g.id, 'chat.json');
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const kept = doc.result.undo;
+  delete doc.result.undo;
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const dir = h.studio.dirOf(id);
+  const snap = [filesOf(dir), filesOf(path.join(h.root, 'out', '_motion', '_chats'))];
+  const got = (await h.call('GET', `/motion/chat/${g.id}`)).body.result.undo;
+  assert.equal(got.computed, true);
+  assert.deepEqual(got.slides, kept.slides);
+  await h.call('GET', `/motion/chat?kind=slide&projectId=${id}`);
+  assert.deepEqual([filesOf(dir), filesOf(path.join(h.root, 'out', '_motion', '_chats'))], snap, 'GET wrote nothing');
+  // Bad or unknown ids answer plainly.
+  assert.equal((await undoCall(h, id, 's03', 'c000000000000', cur)).status, 404);
+  assert.equal((await undoCall(h, id, 's02', g.id, cur)).status, 404, 'the change belongs to another slide');
+  assert.equal((await h.call('POST', `/motion/${id}/slides/s03/chat/${g.id}/undo`, { projectRevision: cur.revision })).status, 400);
+  // Undo it from the computed record; then make the history unusable for another older entry -> no record, hidden.
+  const u = await undoCall(h, id, 's03', g.id, cur);
+  assert.equal(u.status, 200, JSON.stringify(u.body));
+  const g2 = await applyPatch(h, id, await project(h, id), { captionTop: true });
+  const doc2 = JSON.parse(fs.readFileSync(path.join(h.root, 'out', '_motion', '_chats', g2.id, 'chat.json'), 'utf8'));
+  delete doc2.result.undo;
+  fs.writeFileSync(path.join(h.root, 'out', '_motion', '_chats', g2.id, 'chat.json'), JSON.stringify(doc2));
+  const top = await project(h, id);
+  await h.call('POST', `/motion/${id}/undo`, { revision: top.revision, version: top.version, operationId: rid() });   // removes history/<R>.json
+  assert.equal((await h.call('GET', `/motion/chat/${g2.id}`)).body.result.undo, null);
+  const none = await undoCall(h, id, 's03', g2.id, await project(h, id));
+  assert.deepEqual([none.status, none.body.code], [409, 'no_record']);
+});
+
+test('inline undo: a commit whose answer was lost (Studio stopped before the chat recorded it) is settled from the review receipt, never undone twice', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  const g = await applyPatch(h, id, v, { zoom: 2 });
+  const mid = await project(h, id);
+  const u = await undoCall(h, id, 's03', g.id, mid);
+  assert.equal(u.status, 200, JSON.stringify(u.body));
+  const after = await project(h, id);
+  // As if the bridge stopped right after the review commit: the chat still says "started", nothing else.
+  const file = path.join(h.root, 'out', '_motion', '_chats', g.id, 'chat.json');
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+  doc.undo.status = 'started'; delete doc.result.undone;
+  for (const k of Object.keys(doc.requests)) if (doc.requests[k].ack?.undone) delete doc.requests[k];
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const again = await undoCall(h, id, 's03', g.id, after);
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  const now = await project(h, id);
+  assert.deepEqual([now.revision, now.version], [after.revision, after.version], 'the review answered from its receipt: no second revision');
+  assert.ok((await h.call('GET', `/motion/chat/${g.id}`)).body.result.undone);
+});
+
 test('M3 drawn artifacts: a forged, foreign or reused handle never adds or replaces a slide; a real one adds a labelled drawn slide', async (t) => {
   const { h, id, v } = await slideSetup(t);
   const bogus = await h.call('POST', `/motion/${id}/slides`, { revision: v.revision, version: v.version, operationId: rid(), source: 'drawn', afterId: 's02', artifactId: 'a' + '0'.repeat(24) });

@@ -11,7 +11,8 @@
 // history moves with a draft saved under a new name, and comes from GET /motion/chat?kind=slide&projectId= when this
 // browser has none stored for the video.
 // Routes (tools/motion-chat.mjs): POST /motion/chat, GET /motion/chat/:id[?after=seq], POST /motion/chat/:id/approve,
-// POST /motion/chat/:id/cancel, POST /motion/:id/slides/:sceneId/chat. One request in flight per poll loop; polling runs
+// POST /motion/chat/:id/cancel, POST /motion/:id/slides/:sceneId/chat, POST /motion/:id/slides/:sceneId/chat/:chatId/undo
+// (the inline Undo of one applied slide change). One request in flight per poll loop; polling runs
 // only while the bridge is working and stops on a terminal state. Everything Claude wrote is set as text, never HTML.
 // Started by studio.js once the flag is on (window.studioChat.start()); with the flag off nothing here runs.
 (() => {
@@ -789,6 +790,7 @@
     }
     sc.project = pid; sc.handle = h; sc.entries = pid ? [...(all[pid] || [])] : []; sc.sig = '';
     for (const e of sc.entries) if (!e.chatId && !SLIDE_DONE.has(e.state)) { e.state = 'failed'; e.sentence = 'Nothing was sent: the page closed before the request left.'; }
+    for (const e of sc.entries) e.undoing = false;             // an undo still on its way is answered again by its request id
     // Nothing stored in this browser for the video: its slide chats are read from the bridge (another browser profile).
     if (pid && !all[pid]) {
       const got = await bridgeSlides(pid, h);
@@ -804,6 +806,7 @@
     return (Array.isArray(r.chats) ? r.chats : []).filter((x) => x.kind === 'slide' && x.projectId === pid).reverse().map((x) => ({
       key: x.id, chatId: x.id, projectId: pid, sceneId: x.sceneId, slide: slideNo(h, x.sceneId) || '?', text: String(x.request || x.title || ''),
       state: x.state, sentence: x.error || '', changed: Array.isArray(x.changed) ? x.changed : [], slides: Array.isArray(x.slides) ? x.slides : [], scope: x.scope || null, notes: Array.isArray(x.notices) ? x.notices : [], at: x.createdAt, since: x.updatedAt,
+      undo: x.undo || null, undone: !!x.undone, undoChecked: true,
     }));
   }
   // From the left column's composer or the review's "Describe a change" box.
@@ -868,6 +871,7 @@
           entry.slides = Array.isArray(c.result?.slides) ? c.result.slides : [];
           entry.scope = c.result?.scope || null;
           entry.notes = [...(c.result?.warnings || []), ...(c.result?.notices || [])];
+          entry.undo = c.result?.undo || null; entry.undone = !!c.result?.undone; entry.undoChecked = true;
           if (c.result?.reconciled) entry.notes.push('Reload the video to see the change.');
           const h = review();
           if (h && h.id === entry.projectId) {
@@ -882,10 +886,74 @@
     } finally { slidePolls.delete(entry.key); }
   }
 
+  // ---- the inline Undo of one applied change ----
+  // A change applied before this Studio version has no record kept in this browser: its chat says, once, whether the
+  // review history still holds what the slide looked like before it (no record = no button, the top-bar Undo remains).
+  const undoChecks = new Set();
+  async function checkUndo(e) {
+    if (undoChecks.has(e.key)) return;
+    undoChecks.add(e.key);
+    try { const c = await call(`/motion/chat/${enc(e.chatId)}?after=${e.seq || 0}`); e.undo = c.result?.undo || null; e.undone = !!c.result?.undone; e.undoChecked = true; saveSlides(); paintSlides(); }
+    catch (err) { if (!err.network) { e.undoChecked = true; e.undo = null; saveSlides(); paintSlides(); } }
+  }
+  const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
+  const same = (a, b) => JSON.stringify(canon(a)) === JSON.stringify(canon(b));
+  const UNDO_WORDS = { ...FIELDS, typedTarget: 'typing box', image: 'drawing', drawn: 'drawing', viewport: 'drawing' };
+  // The same rule the bridge applies (tools/motion-chat-undo.mjs undoProblem), on the review's current spec, so the button
+  // is disabled with the reason before it is pressed; the bridge checks again under its lock.
+  function undoBlocked(e, h) {
+    if (!h?.state) return 'Open the video to undo this change.';
+    if (e.undo.projectId && h.id !== e.undo.projectId) return 'This change was made before the video was saved under its name, so it can\'t be undone on its own here. Use Undo in the top bar.';
+    if (sc.running) return 'Wait for Claude to finish the slide it is working on.';
+    if (h.state.review?.busy) return 'This video is busy. Try again when it finishes.';
+    const scenes = h.state.spec?.scenes || [], steps = scenes.filter((s) => s.type === 'step');
+    const holds = (scene, k, f, side) => (side in f ? k in scene && same(scene[k], f[side]) : !(k in scene) || scene[k] === undefined);
+    let atBefore = true, changed = null;
+    for (const s of e.undo.slides || []) {
+      const scene = scenes.find((x) => x.id === s.sceneId);
+      if (!scene) return 'A slide this change touched was removed after it, so this change can\'t be undone on its own. Use Undo in the top bar.';
+      for (const [k, f] of Object.entries(s.fields || {})) {
+        const after = holds(scene, k, f, 'after');
+        if (!holds(scene, k, f, 'before') || after) atBefore = false;
+        if (!after && !changed) changed = { sceneId: s.sceneId, key: k };
+      }
+    }
+    if (!changed) return null;
+    if (atBefore) return 'This change is already undone: the slide is back to how it was before it.';
+    const n = steps.findIndex((s) => s.id === changed.sceneId) + 1;
+    return `${n ? `Slide ${n}'s` : 'The slide\'s'} ${UNDO_WORDS[changed.key] || changed.key} was changed again after this, so this change can't be undone on its own. Use Undo in the top bar.`;
+  }
+  async function undoEntry(e) {
+    const h = review();
+    if (!h?.state || e.undoing || e.undone || undoBlocked(e, h)) return;
+    e.undoing = true; e.undoNote = ''; paintSlides();
+    try { await h.flush(); }
+    catch (err) { e.undoing = false; e.undoNote = `Nothing was undone: your edits could not be saved first (${sentence(err.message)})`; saveSlides(); paintSlides(); return; }
+    if (review() !== h || !h.state) { e.undoing = false; e.undoNote = 'Nothing was undone: the video was closed.'; paintSlides(); return; }
+    const st = h.state, body = { projectRevision: st.revision, projectVersion: st.version }, rk = `undo:${e.chatId}`;
+    try {
+      await call(`/motion/${enc(h.id)}/slides/${enc(e.sceneId)}/chat/${enc(e.chatId)}/undo`, { ...body, requestId: requestIdFor(rk, body) });
+      retryIds.delete(rk);
+      e.undone = true; e.undoing = false; e.undoNote = '';
+      saveSlides(); paintSlides();
+      // The preview and the settings show the slide as it was, like after a slide-chat change.
+      try { await h.reload(); } catch { /* the review shows why */ }
+      if (review() === h) h.select(e.sceneId);
+    } catch (err) {
+      if (!err.network) retryIds.delete(rk);
+      e.undoing = false;
+      if (err.code === 'already_undone') e.undone = true;
+      e.undoNote = err.old ? 'Undoing one change needs the bridge updated. Restart it to use it.' : err.message;
+    }
+    saveSlides(); paintSlides();
+  }
+
   function paintSlides() {
     const h = review(), log = q('#scLog');
     if (!log) return;
-    const sig = JSON.stringify([sc.project, sc.entries.map((e) => [e.key, e.state, e.sentence, e.changed, e.scope, e.slides, !!(e.activity?.items?.length || e.actN)])]);
+    for (const e of sc.entries) if (e.state === 'applied' && e.chatId && !e.undoChecked) checkUndo(e);
+    const sig = JSON.stringify([sc.project, sc.entries.map((e) => [e.key, e.state, e.sentence, e.changed, e.scope, e.slides, !!(e.activity?.items?.length || e.actN),
+      e.state === 'applied' ? [!!e.undo, e.undone, e.undoing, e.undoNote, e.undo && !e.undone ? undoBlocked(e, h) : null] : null])]);
     if (sig !== sc.sig) {
       sc.sig = sig;
       const items = [];
@@ -900,9 +968,23 @@
           const words = (e.changed || []).map((k) => FIELDS[k] || k);
           // scope "all" (zoom, caption position, transition, voice delay on every slide): say how many slides changed.
           const many = e.scope === 'all' ? (e.slides || []).length : 0;
-          box.append(el('p', '', many ? `Changed on ${many} slide${many > 1 ? 's' : ''}${words.length ? `: ${words.join(', ')}` : ''}` : words.length ? `Changed: ${words.join(', ')}` : 'The slide was changed.'));
+          const head = el('div', 'cc-ok-head');
+          head.append(el('p', '', many ? `Changed on ${many} slide${many > 1 ? 's' : ''}${words.length ? `: ${words.join(', ')}` : ''}` : words.length ? `Changed: ${words.join(', ')}` : 'The slide was changed.'));
+          // The inline Undo of THIS change (a new revision; the top-bar Undo still steps back over it).
+          if (e.undone) head.append(el('span', 'cc-undone', 'Undone'));
+          else if (e.undo) {
+            const why = undoBlocked(e, h);
+            const b = button(e.undoing ? 'Undoing…' : 'Undo', 'cc-undo', () => undoEntry(e));
+            b.disabled = !!why || !!e.undoing;
+            b.title = why || 'Undo this change only. Later changes are kept.';
+            b.setAttribute('aria-label', why ? `Undo this change (not available: ${why})` : 'Undo this change');
+            head.append(b);
+          }
+          box.append(head);
+          if (e.undone) box.classList.add('cc-ok-undone');
           for (const n of e.notes || []) box.append(el('p', 'cc-hint', n));
-          box.append(el('p', 'cc-hint', 'Undo in the top bar steps back.'));
+          if (e.undoNote) box.append(el('p', 'cc-hint cc-undo-note', e.undoNote));
+          if (!e.undo && !e.undone) box.append(el('p', 'cc-hint', 'Undo in the top bar steps back.'));
           if (e.activity?.items?.length || e.actN) box.append(activityBlock(`s:${e.key}`, false));
           items.push(box);
         } else {

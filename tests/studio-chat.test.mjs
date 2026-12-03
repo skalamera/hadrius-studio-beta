@@ -58,6 +58,18 @@ function fakeBridge() {
   s.toReady = (c = s.last) => { c.state = 'ready'; c.projectId = DRAFT; c.result = { projectId: DRAFT, spent: 120, notices: [] }; c.progress.build = { ...c.progress.build, lines: { done: 3, total: 3 }, spent: 120 }; ev(c, 'state', 'The video is ready to review.', { status: 'ready' }); };
   s.fail = (state, message, c = s.last) => { c.state = state; c.error = { code: state, message }; ev(c, 'state', message, { status: state }); };
   s.finishSlide = (outcome, c = s.last) => {
+    if (outcome === 'undoable') {
+      // like the real bridge: the change's before-values are recorded on the entry (result.undo)
+      const p = s.project, sc = p.spec.scenes.find((x) => x.id === c.sceneId), zoom = (s.zoomStep = (s.zoomStep || 1) + 0.5);
+      const fields = { zoom: { ...(sc.zoom == null ? {} : { before: sc.zoom }), after: zoom }, target: { ...(sc.target == null ? {} : { before: sc.target }), after: { x: 10, y: 10, width: 40, height: 20 } } };
+      if (sc.zoom === null) fields.zoom.before = null;
+      if (sc.target === null) fields.target.before = null;
+      sc.target = { x: 10, y: 10, width: 40, height: 20 }; sc.zoom = zoom; bump(p);
+      c.state = 'applied'; c.result = { projectRevision: p.revision, projectVersion: p.version, sceneId: c.sceneId, kind: 'patch', scope: 'slide', undoAvailable: true, changed: ['target', 'zoom'], slides: [c.sceneId], warnings: [],
+        undo: { revision: p.revision, projectId: DRAFT, slides: [{ sceneId: c.sceneId, fields }] } };
+      ev(c, 'state', 'The slide was changed.', { status: 'applied' });
+      return;
+    }
     if (outcome === 'applied') {
       const p = s.project, sc = p.spec.scenes.find((x) => x.id === c.sceneId);
       sc.target = { x: 10, y: 10, width: 40, height: 20 }; sc.zoom = 1.6; bump(p);
@@ -92,7 +104,7 @@ function fakeBridge() {
         const rows = Object.values(s.chats).filter((c) => !c.hidden && (!kind || c.kind === kind) && (!pid || c.projectId === pid)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         return { body: { ok: true, enabled: true, more: false, chats: rows.slice(0, 50).map((c) => ({ id: c.id, kind: c.kind, title: clip(c.plan?.title) || clip(c.messages.find((m) => m.role === 'user')?.text) || 'Untitled conversation',
           state: c.state, revision: c.revision, updatedAt: c.updatedAt, createdAt: c.createdAt, projectId: c.projectId || null, sceneId: c.sceneId || null, messages: c.messages.length,
-          ...(c.kind === 'slide' ? { request: c.messages[0].text, error: c.error?.message || null, changed: c.result?.changed || [], slides: c.result?.slides || [], scope: c.result?.scope || null, notices: c.result?.warnings || [] } : {}) })) } };
+          ...(c.kind === 'slide' ? { request: c.messages[0].text, error: c.error?.message || null, changed: c.result?.changed || [], slides: c.result?.slides || [], scope: c.result?.scope || null, notices: c.result?.warnings || [], undo: c.result?.undo || null, undone: c.result?.undone || null } : {}) })) } };
       }
       if (parts[0] === 'chat' && parts.length === 2 && method === 'DELETE') {
         const c = s.chats[parts[1]];
@@ -130,6 +142,21 @@ function fakeBridge() {
         const c = s.chats[parts[1]];
         c.revision++; c.cancelRequested = true; c.state = 'cancelling'; ev(c, 'state', 'Stopping…', { status: 'cancelling' });
         return { body: { ok: true, id: c.id, revision: c.revision, state: 'cancelling', projectId: null } };
+      }
+      // POST /motion/:id/slides/:sceneId/chat/:chatId/undo (the inline Undo of one change)
+      if (parts[1] === 'slides' && parts[3] === 'chat' && parts[5] === 'undo') {
+        const c = s.chats[parts[4]], p = s.project;
+        s.undos = (s.undos || 0) + 1;
+        if (!c?.result?.undo) return { status: 409, body: { ok: false, code: 'no_record', error: 'Nothing was undone.' } };
+        if (c.result.undone) return { status: 409, body: { ok: false, code: 'already_undone', error: 'Nothing was undone: this change was already undone.' } };
+        if (body.projectRevision !== p.revision || body.projectVersion !== p.version) return { status: 409, body: { ok: false, code: 'conflict', error: 'Nothing was undone: this video changed. Reload it and try again.' } };
+        const done = () => {
+          for (const sl of c.result.undo.slides) { const sc = p.spec.scenes.find((x) => x.id === sl.sceneId); for (const [k, f] of Object.entries(sl.fields)) { if ('before' in f) sc[k] = f.before; else delete sc[k]; } }
+          bump(p);
+          c.result.undone = { projectRevision: p.revision, projectVersion: p.version };
+          return { body: { ok: true, chatId: c.id, undone: true, projectRevision: p.revision, projectVersion: p.version } };
+        };
+        return s.undoGate ? s.undoGate.then(done) : done();
       }
       // POST /motion/:id/slides/:sceneId/chat
       const p = s.project;
@@ -183,7 +210,7 @@ async function launch(t, bridge) {
     if (/^(chrome-extension|data|blob):|^about:blank/.test(u)) return route.continue();
     if (!u.startsWith('http://127.0.0.1:8787/')) return route.abort();
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,DELETE' } });
-    const a = bridge.answer(req.method(), new URL(u), req.postData() ? JSON.parse(req.postData()) : undefined);
+    const a = await bridge.answer(req.method(), new URL(u), req.postData() ? JSON.parse(req.postData()) : undefined);
     return route.fulfill({ status: a.status || 200, headers: { 'Access-Control-Allow-Origin': '*' }, contentType: a.type || 'application/json', body: a.raw || (a.type ? a.body : JSON.stringify(a.body)) });
   });
   ctx.on('page', (p) => { p.on('pageerror', (e) => errors.push(e.message)); p.on('dialog', (d) => d.accept()); });
@@ -900,5 +927,78 @@ test('Editor slide chat shows Claude\'s activity live and What Claude did after 
   await studio.evaluate(() => window.studioTheme.set('dark'));
   await sleep(300);
   await studio.screenshot({ path: path.join(SHOTS, 'claude-activity-slide-done-dark-1440.png') });
+  assert.deepEqual(env.errors, []);
+});
+
+test('Editor slide chat: an inline Undo on each change reverts that change only (Undoing… -> Undone), disabled with the reason when it cannot (light and dark)', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page(`studio.html#editor=${DRAFT}`);
+  await studio.evaluate(() => window.studioTheme.set('light'));
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#svStrip .rv-thumb').length === 3 && !document.querySelector('[data-rv=describeText]').disabled);
+  const ask = async (n, message) => {
+    await studio.click(`#svStrip .rv-thumb:nth-child(${n})`);
+    await studio.fill('#scText', message);
+    await studio.press('#scText', 'Enter');
+    await until(studio, () => /^Claude is thinking/.test(document.querySelector('#scLog .cc-thinking')?.textContent || ''));
+    bridge.finishSlide('undoable');
+    await until(studio, (k) => document.querySelectorAll('#scLog .cc-ok').length === k && !document.querySelector('#scLog .cc-thinking'), await studio.locator('#scLog .cc-ok').count() + 1);
+  };
+  await ask(2, 'Zoom in on Add member');
+  // The button is inline in the green box, right of "Changed: …"; the top-bar hint is not repeated.
+  const box = studio.locator('#scLog .cc-ok').first();
+  assert.equal(await box.locator('.cc-ok-head > p').textContent(), 'Changed: highlight, zoom');
+  assert.equal(await box.locator('button.cc-undo').textContent(), 'Undo');
+  assert.equal(await box.locator('button.cc-undo').isDisabled(), false);
+  assert.doesNotMatch(await box.textContent(), /Undo in the top bar steps back/);
+  const g = await box.locator('.cc-ok-head > p').boundingBox(), b = await box.locator('button.cc-undo').boundingBox(), bx = await box.boundingBox();
+  assert.ok(b.x > g.x + 40 && Math.abs(bx.x + bx.width - (b.x + b.width)) < 20, `right-aligned: ${JSON.stringify([g, b, bx])}`);
+  await sleep(200);
+  await studio.locator('#scLog').screenshot({ path: path.join(SHOTS, 'slide-undo-light-ready.png') });
+  // Click: "Undoing…" while the bridge works, then "Undone"; the review reloads and shows the slide as it was.
+  let open; bridge.undoGate = new Promise((r) => { open = r; });
+  const loads = () => bridge.requests.filter((r) => r.method === 'GET' && r.path === `/motion/${DRAFT}`).length, before = loads();
+  const st0 = await studio.evaluate(() => ({ revision: window.studioCurrentReview().state.revision, version: window.studioCurrentReview().state.version }));
+  await box.locator('button.cc-undo').click();
+  await until(studio, () => document.querySelector('#scLog .cc-ok .cc-undo')?.textContent === 'Undoing…');
+  assert.equal(await box.locator('button.cc-undo').isDisabled(), true);
+  const req = env.muts().at(-1);
+  assert.match(req.path, new RegExp(`^/motion/${DRAFT}/slides/s02/chat/c\\d{12}/undo$`));
+  assert.deepEqual({ ...req.body, requestId: 'x' }, { projectRevision: st0.revision, projectVersion: st0.version, requestId: 'x' });
+  assert.match(req.body.requestId, /^[0-9a-f-]{36}$/);
+  bridge.undoGate = null; open();
+  await until(studio, () => document.querySelector('#scLog .cc-ok .cc-undone')?.textContent === 'Undone');
+  assert.equal(await box.locator('button.cc-undo').count(), 0);
+  assert.ok(await box.evaluate((x) => x.classList.contains('cc-ok-undone')));
+  await until(studio, (n) => window.studioCurrentReview().state.revision === n, st0.revision + 1);
+  assert.ok(loads() > before, 'the review reloaded (preview + settings)');
+  assert.equal(await studio.evaluate(() => window.studioCurrentReview().state.spec.scenes.find((s) => s.id === 's02').zoom), null);
+  assert.equal(await studio.evaluate(() => window.studioCurrentReview().selected), 's02');
+  assert.equal(await studio.locator('[data-rv=undo]').isDisabled(), false, 'the top-bar Undo still works');
+  // Two changes to slide 3's zoom: the older one is disabled with the reason, the newer one can be undone.
+  await ask(3, 'Zoom in a bit');
+  await ask(3, 'Zoom in more');
+  const boxes = studio.locator('#scLog .cc-ok');
+  assert.equal(await boxes.count(), 3);
+  const older = boxes.nth(1).locator('button.cc-undo'), newer = boxes.nth(2).locator('button.cc-undo');
+  await until(studio, () => document.querySelectorAll('#scLog .cc-ok')[1].querySelector('.cc-undo')?.disabled === true);
+  assert.equal(await older.getAttribute('title'), "Slide 3's zoom was changed again after this, so this change can't be undone on its own. Use Undo in the top bar.");
+  assert.match(await older.getAttribute('aria-label'), /not available/);
+  assert.equal(await newer.isDisabled(), false);
+  const undosBefore = bridge.undos;
+  await older.click({ force: true });
+  await sleep(300);
+  assert.equal(bridge.undos, undosBefore, 'a disabled Undo sends nothing');
+  await sleep(200);
+  await studio.locator('#scLog').screenshot({ path: path.join(SHOTS, 'slide-undo-light-states.png') });
+  await studio.screenshot({ path: path.join(SHOTS, 'slide-undo-light-1440.png') });
+  await studio.evaluate(() => window.studioTheme.set('dark'));
+  await sleep(300);
+  await studio.locator('#scLog').screenshot({ path: path.join(SHOTS, 'slide-undo-dark-states.png') });
+  await studio.screenshot({ path: path.join(SHOTS, 'slide-undo-dark-1440.png') });
+  // A reload keeps it: Undone stays undone, the older one stays disabled.
+  await studio.reload();
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#scLog .cc-ok').length === 3 && document.querySelectorAll('#scLog .cc-ok .cc-undo').length === 2);
+  assert.equal(await studio.locator('#scLog .cc-ok').first().locator('.cc-undone').textContent(), 'Undone');
+  assert.deepEqual(await studio.$$eval('#scLog .cc-ok .cc-undo', (x) => x.map((b) => b.disabled)), [true, false]);
   assert.deepEqual(env.errors, []);
 });

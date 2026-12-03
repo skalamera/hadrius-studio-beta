@@ -46,6 +46,7 @@ import {
 import { pngSize } from './motion-drawn.mjs';
 import { createActivity, publicActivity } from './motion-chat-activity.mjs';
 import { createChatStore, newChatId, fingerprint, pushEvent, writeAtomic, StoreError, CHAT_ID, UUID, ACTIVE, TERMINAL, MAX_MESSAGES } from './motion-chat-state.mjs';
+import { changeRecord, validRecord, revertChange, UndoRefusal, TOP_BAR } from './motion-chat-undo.mjs';
 
 const BODY_LIMIT = 64 * 1024;
 const DRAFT_ID = /^d[0-9a-f]{12}$/;
@@ -251,10 +252,29 @@ export function createMotionChat(deps) {
       settings: c.approval?.settings || null, approval: c.approval ? { planVersion: c.approval.planVersion, approvalVersion: c.approval.approvalVersion, at: c.approval.at } : null,
       progress: c.progress, events: events.slice(-100), eventsTruncated: !!truncated, lastSeq: c.nextSeq - 1,
       projectId: c.projectId, sceneId: c.sceneId, projectRevision: c.baseRevision, projectVersion: c.baseVersion,
-      result: c.result, error: c.error, rejectedPlan: c.rejectedPlan || null, modelEvidence: c.modelEvidence, cancelRequested: !!c.operation.cancelRequested,
+      result: slideResult(c), error: c.error, rejectedPlan: c.rejectedPlan || null, modelEvidence: c.modelEvidence, cancelRequested: !!c.operation.cancelRequested,
       activity: publicActivity(c),
       model: { name: MOTION_MODEL, effort: MOTION_EFFORT }, createdAt: c.createdAt, updatedAt: c.updatedAt,
     };
+  }
+
+  // ---------- the inline Undo of one slide-chat change ----------
+  // The record of what an applied change set: kept on the chat since it was applied, else computed (read-only) from the
+  // review history when both sides of that revision are still kept; null hides the inline Undo (no guessing).
+  function undoRecordOf(c) {
+    if (c?.kind !== 'slide' || c.state !== 'applied' || !c.result || !['patch', 'redraw'].includes(c.result.kind)) return null;
+    if (c.result.undo !== undefined) return validRecord(c.result.undo) ? c.result.undo : null;
+    const R = c.result.projectRevision;
+    if (!Number.isSafeInteger(R) || typeof review.revisionPair !== 'function' || !c.projectId) return null;
+    let pair = null;
+    try { pair = review.revisionPair(c.projectId, R); } catch { pair = null; }
+    const rec = pair ? changeRecord(pair.before, pair.after, { revision: R, projectId: c.projectId }) : null;
+    const touched = Array.isArray(c.result.slides) ? c.result.slides : [c.sceneId];
+    return rec && rec.slides.every((s) => touched.includes(s.sceneId)) ? { ...rec, computed: true } : null;
+  }
+  function slideResult(c) {
+    if (c.kind !== 'slide' || !c.result || c.state !== 'applied') return c.result;
+    return { ...c.result, undo: undoRecordOf(c), undone: c.result.undone || null };
   }
 
   function blank(id, kind, text, requestId, fp, ack) {
@@ -729,10 +749,10 @@ export function createMotionChat(deps) {
     const applyOp = uuid();
     const moved = step(id, opId, (x) => { addEv(x); x.state = 'applying'; x.apply = { operationId: applyOp, at: now() }; phase(x, 'Applying the change'); });
     if (!moved) return finish(id, opId, refuse('This slide was not changed: it was cancelled.', 'cancelled'));
-    let out, applied = null;
+    let out, applied = null, prior = null;
     try {
       out = await review.mutate(pid, { revision: c.baseRevision, version: c.baseVersion, operationId: applyOp, kind: all ? 'slide-chat-all' : 'slide-chat', signal },
-        ({ spec }) => { applied = candidate(spec); return { spec: applied.spec }; });   // the same proof again, on what is committed
+        ({ spec }) => { prior = structuredClone(spec); applied = candidate(spec); return { spec: applied.spec }; });   // the same proof again, on what is committed
     } catch (e) {
       if (e?.code === 'conflict') return finish(id, opId, refuse(SLIDE_CONFLICT, 'conflict', { conflict: true }));
       if (e?.code === 'project_busy') return finish(id, opId, refuse('This slide was not changed: this video is busy. Nothing was applied; ask again when that finishes.', 'project_busy'));
@@ -750,6 +770,8 @@ export function createMotionChat(deps) {
       x.state = 'applied'; x.error = null;
       x.result = { projectRevision: out.revision, projectVersion: out.version, sceneId, kind: 'patch', scope: all ? 'all' : 'slide', undoAvailable: !!out.history?.canUndo,
         changed: applied.changed, slides: applied.slides, warnings,
+        // What this change set, field by field, with the values before it: the inline Undo reverts exactly these.
+        undo: changeRecord(prior, out.spec, { revision: out.revision, projectId: pid }),
         ...(x.operation.cancelRequested ? { notices: ['The change was applied before the cancel arrived. Use Undo to step back.'] } : {}) };
       pushEvent(x, now(), { kind: 'state', message: all ? `Changed on ${applied.slides.length} slide${applied.slides.length > 1 ? 's' : ''}.` : 'The slide was changed.', status: 'applied' });
     }, { truth: true });
@@ -806,7 +828,9 @@ export function createMotionChat(deps) {
     }
     return finish(id, opId, (x) => {
       x.state = 'applied'; x.error = null;
+      // replaceDrawn commits only on the base tokens, so the snapshot taken before the drawing is the spec before it.
       x.result = { projectRevision: out.revision, projectVersion: out.version, sceneId, kind: 'redraw', scope: 'slide', undoAvailable: !!out.history?.canUndo, changed: ['drawing'], slides: [sceneId], warnings: [],
+        undo: changeRecord(snap.spec, out.spec, { revision: out.revision, projectId: pid }),
         notices: ['The slide was drawn again from the app\'s code. It is still labelled "Drawn, not captured".', ...(x.operation.cancelRequested ? ['The change was applied before the cancel arrived. Use Undo to step back.'] : [])] };
       pushEvent(x, now(), { kind: 'state', message: 'The slide was drawn again.', status: 'applied' });
     }, { truth: true });
@@ -964,6 +988,68 @@ export function createMotionChat(deps) {
     return { status: 202, body: ack };
   }
 
+  // POST /motion/:id/slides/:sceneId/chat/:chatId/undo { projectRevision, projectVersion, requestId }: revert exactly the
+  // fields that applied change set, on the slides it touched, as a NEW review revision (review.mutate, the one writer),
+  // so later unrelated edits are kept and the top-bar Undo can step back over it. Refused, with nothing applied, when
+  // any of those fields changed again, a touched slide is gone, the video changed underneath (tokens) or is busy. Never
+  // voices anything. Once undone the entry stays undone; a second undo is refused. requestId: an exact retry answers once.
+  const undoing = new Set();
+  async function undoSlideChange(projectId, sceneId, chatId, body) {
+    const extra = exactKeys(body, ['projectRevision', 'projectVersion', 'requestId']);
+    if (extra.length) return fail(400, 'bad_request', `Nothing was undone: the request has fields Studio does not use (${extra.join(', ')}).`);
+    if (!okRequestId(body.requestId) || !Number.isSafeInteger(body.projectRevision) || typeof body.projectVersion !== 'string') return fail(400, 'bad_request', 'Nothing was undone: the request does not say which version of the video it changes.');
+    const cur = CHAT_ID.test(chatId) ? store.get(chatId) : null;
+    if (!cur || cur.kind !== 'slide' || cur.sceneId !== sceneId) return fail(404, 'not_found', 'There is no slide change with that id for this slide.');
+    const fp = fingerprint({ route: 'undo', projectId, sceneId, projectRevision: body.projectRevision, projectVersion: body.projectVersion });
+    const prior = cur.requests?.[body.requestId.toLowerCase()];
+    if (prior) return prior.fingerprint === fp ? { status: 200, body: { ...prior.ack, replayed: true } } : fail(409, 'request_mismatch', 'Nothing was done: that request id was already used for a different request.');
+    if (cur.projectId !== projectId) return fail(409, 'other_video', `Nothing was undone: this change was made before the video was saved under its name, so it can't be undone on its own here. ${TOP_BAR}`);
+    if (cur.result?.undone) return fail(409, 'already_undone', 'Nothing was undone: this change was already undone.');
+    if (cur.state !== 'applied') return fail(409, 'not_applied', 'Nothing was undone: this change was never applied.');
+    const rec = undoRecordOf(cur);
+    if (!rec) return fail(409, 'no_record', `Nothing was undone: Studio no longer knows what the slide looked like before this change, so it can't be undone on its own. ${TOP_BAR}`);
+    if (undoing.has(chatId)) return fail(409, 'busy', 'Nothing was undone: this change is already being undone.');
+    const held = projectHeld(projectId) || (studio.rendering(projectId) ? 'rendering' : null) || (typeof studio.held === 'function' ? studio.held(projectId) : null);
+    if (held) return fail(409, 'project_busy', `Nothing was undone: this video is busy (${held}). Try again when that finishes.`);
+    // A started undo that never answered (lost response or a restart) is finished with ITS operation id and tokens: the
+    // review answers a committed one from its receipt, so the same change is never undone twice.
+    const started = cur.undo?.status === 'started' && UUID.test(String(cur.undo.operationId)) ? cur.undo : null;
+    const op = started || { requestId: body.requestId.toLowerCase(), operationId: uuid(), projectRevision: body.projectRevision, projectVersion: body.projectVersion, status: 'started', at: now() };
+    undoing.add(chatId);
+    let out;
+    try {
+      if (!started) store.update(chatId, (c) => { c.undo = op; return c; });
+      try {
+        out = await review.mutate(projectId, { revision: op.projectRevision, version: op.projectVersion, operationId: op.operationId, kind: 'slide-chat-undo' },
+          ({ spec, script }) => revertChange({ spec, script }, rec, { assetOk: (ref) => !!ownedImage(ref) && drawnIntact(ref) }));
+      } catch (e) {
+        const known = e instanceof UndoRefusal || (typeof e?.code === 'string' && Number.isInteger(e?.status));
+        if (!known) throw e;                                   // unknown: the started record stays, a retry settles it
+        try { store.update(chatId, (c) => { c.undo = null; return c; }); } catch { /* the refusal still answers */ }
+        if (e instanceof UndoRefusal) return fail(409, e.code, e.message);   // already says nothing changed and why
+        if (e.code === 'conflict') return fail(409, 'conflict', 'Nothing was undone: this video changed. Reload it and try again.', { conflict: true });
+        if (e.code === 'project_busy') return fail(409, 'project_busy', 'Nothing was undone: this video is busy. Try again when that finishes.');
+        return fail(e.status >= 400 && e.status < 600 ? e.status : 409, e.code, String(e.message || 'Nothing was undone.'));
+      }
+    } finally { undoing.delete(chatId); }
+    let ack;
+    store.update(chatId, (c) => {
+      ack = { ok: true, chatId, undone: true, projectId, sceneId, projectRevision: out.revision, projectVersion: out.version, revision: c.revision + 1 };
+      c.undo = { ...op, status: 'done' };
+      c.result = { ...c.result, undone: { at: now(), projectRevision: out.revision, projectVersion: out.version } };
+      c.requests[body.requestId.toLowerCase()] = { fingerprint: fp, ack };
+      pushEvent(c, now(), { kind: 'state', message: 'This change was undone.', status: 'applied' });
+      return c;
+    });
+    return { status: 200, body: ack };
+  }
+  // An image under assets/drawn/ is named by its own sha256: going back to one means going back to exactly that drawing.
+  function drawnIntact(ref) {
+    const m = /assets\/drawn\/([0-9a-f]{64})\.png$/.exec(String(ref));
+    if (!m) return true;
+    try { return crypto.createHash('sha256').update(fs.readFileSync(ownedImage(ref))).digest('hex') === m[1]; } catch { return false; }
+  }
+
   // ---------- past chats ----------
   // GET /motion/chat[?kind=create|slide][&projectId=<id>]: the conversations on this Mac, newest first, at most 50. A
   // summary only (no events, plan body or fingerprints); a damaged or linked journal is skipped, never rewritten.
@@ -983,7 +1069,8 @@ export function createMotionChat(deps) {
       if (c.kind === 'slide') {
         const first = msgs.find((m) => m?.role === 'user');
         Object.assign(row, { request: String(first?.text || '').slice(0, 2000), error: c.error?.message || null,
-          changed: Array.isArray(c.result?.changed) ? c.result.changed : [], slides: Array.isArray(c.result?.slides) ? c.result.slides : [], scope: c.result?.scope || null, notices: [...(c.result?.warnings || []), ...(c.result?.notices || [])].map(String) });
+          changed: Array.isArray(c.result?.changed) ? c.result.changed : [], slides: Array.isArray(c.result?.slides) ? c.result.slides : [], scope: c.result?.scope || null, notices: [...(c.result?.warnings || []), ...(c.result?.notices || [])].map(String),
+          undo: undoRecordOf(c), undone: c.result?.undone || null });
       }
       return row;
     });
@@ -1018,7 +1105,7 @@ export function createMotionChat(deps) {
   const rawParts = (u) => u.pathname.replace(/\/+$/, '').split('/').slice(2);
   function owns(u) {
     const p = rawParts(u).map((x) => { try { return decodeURIComponent(x); } catch { return '\u0000'; } });
-    return p[0] === 'chat' || (p.length === 4 && p[1] === 'slides' && p[3] === 'chat');
+    return p[0] === 'chat' || (p.length === 4 && p[1] === 'slides' && p[3] === 'chat') || (p.length === 6 && p[1] === 'slides' && p[3] === 'chat' && p[5] === 'undo');
   }
   async function handle(req, res, u) {
     try {
@@ -1057,6 +1144,11 @@ export function createMotionChat(deps) {
         if (m !== 'POST') out = fail(404, 'not_found', 'not found');
         else if (!/^[\w.-]+$/.test(parts[0]) || /^[._]/.test(parts[0])) out = fail(404, 'not_found', 'There is no Motion video with that id on this Mac.');
         else { const r = await body(); out = r.error || await slideChat(parts[0], parts[2], r.b); }
+      } else if (parts.length === 6 && parts[1] === 'slides' && parts[3] === 'chat' && parts[5] === 'undo') {
+        if (m !== 'POST') out = fail(404, 'not_found', 'not found');
+        else if (!/^[\w.-]+$/.test(parts[0]) || /^[._]/.test(parts[0])) out = fail(404, 'not_found', 'There is no Motion video with that id on this Mac.');
+        else if (!SCENE_ID.test(parts[2])) out = fail(404, 'scene_missing', 'This slide is not in this video.');
+        else { const r = await body(); out = r.error || await undoSlideChange(parts[0], parts[2], parts[4], r.b); }
       } else return false;
       send(res, out.status, out.body);
       return true;
