@@ -8,6 +8,7 @@ if (STUDIO_EMBED) document.body.classList.add('studio-embed', `studio-embed-${ST
 let state = { recording:false, steps:[], script:{}, recordingId:null };
 let catalog = { modules:[] };
 let pylon = { modules:{} };
+let pylonError = null;   // why the Pylon article list (the Library's Classic videos) did not load, or null
 let academy = null;       // GET /academy-lessons: the curriculum sheet, source of the To Record tab
 let academyError = null;
 var lastSheetRefreshFor = null;
@@ -229,6 +230,11 @@ async function refreshAll(fresh = false) {
     }
     updateScanStatus(catalog.scan);
   }
+  // The Library's Classic videos are the Pylon article list: when it does not load (the bridge restarting, a slow
+  // Pylon), say so instead of a silent "0 Classic", and try once more on the Studio page's Library.
+  pylonError = pylonResult.status === 'fulfilled' ? null : (pylonResult.reason?.message || 'bridge error');
+  if (pylonError && window.studioLibraryMotion instanceof Map && !refreshAll.retried) { refreshAll.retried = true; setTimeout(() => refreshAll(), 4000); }
+  else if (!pylonError) refreshAll.retried = false;
   if (pylonResult.status === 'fulfilled') {
     pylon = pylonResult.value;
     if (pylon?.syncedAt) {
@@ -758,7 +764,9 @@ function renderPylonArticles() {
   if (motionMap && syncStatusEl) {
     const total = totalArticles + [...extraByModule.values()].reduce((n, a) => n + a.length, 0);
     const motion = [...listEl.querySelectorAll('.video-kind.motion')].length;
-    syncStatusEl.textContent = `${total} ${total === 1 ? 'video' : 'videos'}: ${motion} Motion, ${total - motion} Classic`;
+    syncStatusEl.textContent = pylonError && !totalArticles
+      ? `${total} ${total === 1 ? 'video' : 'videos'}: ${motion} Motion. Classic videos did not load from Pylon (${pylonError}). Press Refresh to try again.`
+      : `${total} ${total === 1 ? 'video' : 'videos'}: ${motion} Motion, ${total - motion} Classic`;
   }
 
   refreshDriveProcessing();
