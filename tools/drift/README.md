@@ -181,7 +181,7 @@ same intent, the Motion adapter repairs it instead of holding:
    silent→spoken, spoken→silent, a drawn slide, a separate on-screen caption or a missing proof hold.
 2. *Exact control* first (as above). Then *voice only the changed lines* (`renderer/motion_voice_drift.py`): the published
    spec's voice, proven by EVERY frozen take's cache name (voice + model), never a default voice; cached lines cost 0;
-   the confirmed allowance (`voiceCharacters`, default **0** = only cached takes) and then the ElevenLabs balance are
+   the allowance (default **1,500 characters per video and 6,000 per weekly run**, about 15-25 lines per video; override with `KBS_DRIFT_MOTION_VOICE_CHARS_VIDEO` / `KBS_DRIFT_MOTION_VOICE_CHARS_RUN`, `0` = only cached takes) and then the ElevenLabs balance are
    checked before any paid call (`motion_voice_allowance_exceeded`, `motion_voice_credits_unavailable`); each paid call
    is journaled (`.drift-cache/automation/motion-voice/<name>/voice-journal.json`, pending → committed/uncertain); an
    unresolved charge refuses further voicing (`motion_voice_spend_unresolved`). Unchanged takes stay the frozen bytes.

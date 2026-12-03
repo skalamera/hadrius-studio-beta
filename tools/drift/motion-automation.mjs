@@ -26,6 +26,7 @@ import { sharedFingerprint, libraryScriptFor } from '../motion-script.mjs';
 import { rendererIdentity } from '../motion-publish.mjs';
 import { motionArticlePatch } from './motion-article.mjs';
 import { featureRemovedLine } from './slack.mjs';
+import { settingValue } from './motion-setting.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const check = (ok, code, detail) => { if (!ok) hold(code, detail); };
@@ -38,6 +39,16 @@ export const MOTION_QA_FILES = Object.freeze(['motion-qa.mjs', 'motion-scope.mjs
 export const motionQaVersion = () => sha256(canon(MOTION_QA_FILES.map((f) => [f, hashFile(path.join(HERE, f))])));
 
 /** A row for a held Motion video: plain English, never human_required, never no_change. */
+export const MOTION_VOICE_PER_VIDEO = 1500;
+export const MOTION_VOICE_PER_RUN = 6000;
+/** The ElevenLabs character allowance for Motion drift voicing: {perVideo, perRun}. Settings win, then injected values, then defaults. */
+export function motionVoiceBudget({ repo, perVideo, perRun, env = process.env, read = settingValue } = {}) {
+  const num = (v) => { const n = Number(String(v ?? '').trim()); return String(v ?? '').trim() !== '' && Number.isFinite(n) && n >= 0 ? Math.floor(n) : null; };
+  const opt = repo ? { env, repo } : { env };
+  return { perVideo: num(perVideo) ?? num(read('KBS_DRIFT_MOTION_VOICE_CHARS_VIDEO', opt)) ?? MOTION_VOICE_PER_VIDEO,
+    perRun: num(perRun) ?? num(read('KBS_DRIFT_MOTION_VOICE_CHARS_RUN', opt)) ?? MOTION_VOICE_PER_RUN };
+}
+
 export function holdRow(e, extra = {}) {
   const code = e instanceof MotionHold ? e.code : 'motion_result_invalid';
   const detail = e instanceof MotionHold ? e.detail : String(e?.message || e).slice(0, 300);
@@ -259,7 +270,13 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
   let renderDeps = deps.renderDeps || null;
   const depsFor = async () => (renderDeps ||= (await import('./motion-render-repairs.mjs')).defaultDeps(repo));
   const qaVersion = deps.qaVersion || motionQaVersion();
-  const counts = { renders: 0, certifications: 0, reused: 0 };
+  const counts = { renders: 0, certifications: 0, reused: 0, voiceCharacters: 0 };
+  // ElevenLabs allowance for narration / added-slide lines (owner: "whatever you think is best without being too strict").
+  // Per video up to MOTION_VOICE_PER_VIDEO characters (about 15-25 lines), per weekly run MOTION_VOICE_PER_RUN in total;
+  // both overridable (KBS_DRIFT_MOTION_VOICE_CHARS_VIDEO / _RUN). The balance check before any spend still applies, so
+  // no credits still holds (motion_voice_credits_unavailable). deps.voiceCharacters (tests) overrides the per-video cap.
+  const voiceBudget = motionVoiceBudget({ repo, perVideo: deps.voiceCharacters, perRun: deps.voiceCharactersPerRun });
+  const voiceAllowance = () => Math.max(0, Math.min(voiceBudget.perVideo, voiceBudget.perRun - counts.voiceCharacters));
   // Ext D: the classic review path for a NEW slide's line (author + independent verifier). deps.addedStepReview (tests:
   // a fake) or, when the automation hands over its review settings (deps.review: binary, model, effort, budget,
   // outputDir), the Codex adapter. Nothing else: without one an added slide holds (motion_added_step_unreviewed).
@@ -340,8 +357,8 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
       while (fs.existsSync(out)) out = path.join(stateRoot, 'results', inputKey, name, `motion-${cacheKey.slice(0, 16)}-retry-${n++}`);
       counts.renders++;
       const r = await render({ repo, name, changes, out, workers: MOTION_WORKERS,
-        ...(bound.length ? { narration, voiceCharacters: deps.voiceCharacters ?? 0, voiceJournal: path.join(stateRoot, 'motion-voice', name, 'voice-journal.json') } : {}),
-        ...(structure ? { structure: structure.plan, reach: structure.reach, voiceCharacters: deps.voiceCharacters ?? 0, voiceJournal: path.join(stateRoot, 'motion-voice', name, 'voice-journal.json') } : {}) }, await depsFor());
+        ...(bound.length ? { narration, voiceCharacters: voiceAllowance(), voiceJournal: path.join(stateRoot, 'motion-voice', name, 'voice-journal.json') } : {}),
+        ...(structure ? { structure: structure.plan, reach: structure.reach, voiceCharacters: voiceAllowance(), voiceJournal: path.join(stateRoot, 'motion-voice', name, 'voice-journal.json') } : {}) }, await depsFor());
       if (r.status !== 'rendered') hold(r.holdCode || 'motion_probe_render_failed', r.holdDetail || null);
       // An approved narration repair hands over the exact old/new narration text (contract: motion-contracts
       // articleTextForm); the article gets the same words where it contains the old ones verbatim, exactly once.
@@ -353,6 +370,7 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
       if (r.mode === 'structure' && r.article?.notes?.length) base.articleNotes = r.article.notes;
       counts.certifications++;
       const cert = await certify({ repo, name, out, release }, await depsFor());
+      counts.voiceCharacters += Math.max(0, Number(cert?.audio?.elevenLabsCharacters) || 0);
       const saved = retain({ out, cert, name, cacheKey, qaVersion, inputKey, snap });
       writeJsonReplace(index, { path: path.join(out, 'result.json') });
       log(`[auto-repair] ${name}: Motion repair certified (${cert.video.protectedCompared} protected frames identical, release ${saved.result.releaseSha256.slice(0, 12)})`);

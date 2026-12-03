@@ -329,14 +329,27 @@ test('weekly automation (flag on): a reviewed narration rewrite is voiced, retim
   assert.equal(again.reused, true); assert.equal(deps.calls.voice.length, 1, 'resume: nothing voiced again');
 });
 
-test('weekly automation: without a confirmed allowance (default 0) a paid line holds and nothing is voiced', async (t) => {
+test('weekly automation: the default allowance is 1500 characters per video; an allowance of 0 still holds and voices nothing', async (t) => {
   const { motionBatch, runBatch } = await import('./motion-world.mjs');
   const text = 'Line s01, in today\'s words.';
-  const b = motionBatch(t, { motionActions: [{ index: 0, action: 'replace_screenshot', newNarration: text, narrationChange: { oldText: 'Line s01.', newText: text } }] });
-  withProof(b, text);
-  const deps = narrationDeps({ voice: async ({ request }) => { assert.equal(request.maxCharacters, 0); throw new MotionHold('motion_voice_allowance_exceeded', 'needs 27, 0 confirmed'); } });
-  b.deps.motion = { renderDeps: deps };
-  const m = (await runBatch(b)).rows.find((x) => x.name === NAME);
-  assert.equal(m.reason, 'motion_voice_allowance_exceeded'); assert.equal(m.status, 'setup_required');
-  assert.ok(!/motion_/.test(m.message));
+  for (const [voiceCharacters, expect] of [[undefined, 1500], [0, 0]]) {
+    const b = motionBatch(t, { motionActions: [{ index: 0, action: 'replace_screenshot', newNarration: text, narrationChange: { oldText: 'Line s01.', newText: text } }] });
+    withProof(b, text);
+    let seen = null;
+    const deps = narrationDeps({ voice: async ({ request }) => { seen = request.maxCharacters; throw new MotionHold('motion_voice_allowance_exceeded', `needs 27, ${request.maxCharacters} confirmed`); } });
+    b.deps.motion = { renderDeps: deps, ...(voiceCharacters === undefined ? {} : { voiceCharacters }) };
+    const m = (await runBatch(b)).rows.find((x) => x.name === NAME);
+    assert.equal(seen, expect);
+    assert.equal(m.reason, 'motion_voice_allowance_exceeded'); assert.equal(m.status, 'setup_required');
+    assert.ok(!/motion_/.test(m.message));
+  }
+});
+
+test('motionVoiceBudget: defaults 1500 per video / 6000 per run; settings override; bad values fall back', async () => {
+  const { motionVoiceBudget } = await import('../../tools/drift/motion-automation.mjs');
+  const read = (vals) => (k) => vals[k] ?? '';
+  assert.deepEqual(motionVoiceBudget({ read: read({}) }), { perVideo: 1500, perRun: 6000 });
+  assert.deepEqual(motionVoiceBudget({ read: read({ KBS_DRIFT_MOTION_VOICE_CHARS_VIDEO: '800', KBS_DRIFT_MOTION_VOICE_CHARS_RUN: '0' }) }), { perVideo: 800, perRun: 0 });
+  assert.deepEqual(motionVoiceBudget({ read: read({ KBS_DRIFT_MOTION_VOICE_CHARS_VIDEO: 'lots', KBS_DRIFT_MOTION_VOICE_CHARS_RUN: '-5' }) }), { perVideo: 1500, perRun: 6000 });
+  assert.deepEqual(motionVoiceBudget({ perVideo: 200, read: read({ KBS_DRIFT_MOTION_VOICE_CHARS_VIDEO: '800' }) }), { perVideo: 200, perRun: 6000 });
 });
