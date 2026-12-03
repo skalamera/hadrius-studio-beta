@@ -73,8 +73,14 @@ def parse_frames(doc: dict) -> list[dict]:
         pts = f.get('pts')
         if not isinstance(pts, int):
             raise EvidenceError('motion_probe_evidence_invalid', f'frame {i} has no native pts')
-        rows.append({'index': i, 'pts': pts, 'bestEffort': f.get('best_effort_timestamp'), 'duration': f.get('duration'),
-                     'width': f.get('width'), 'height': f.get('height'), 'pixFmt': f.get('pix_fmt')})
+        row = {'index': i, 'pts': pts, 'bestEffort': f.get('best_effort_timestamp'), 'duration': f.get('duration'),
+               'width': f.get('width'), 'height': f.get('height'), 'pixFmt': f.get('pix_fmt')}
+        # M7 P5: the encoder's keyframes (GOP boundaries) bound how far a changed frame can alter its neighbours.
+        if 'key_frame' in f:
+            row['key'] = f.get('key_frame') == 1
+        if 'pict_type' in f:
+            row['pictType'] = f.get('pict_type')
+        rows.append(row)
     return rows
 
 
@@ -187,7 +193,7 @@ def collect(mp4: str, out: str, *, runner=subprocess.run, popen: object = subpro
     probe = json.loads(_run(['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(src)], runner=runner))
     meta = stream_metadata(probe)
     frames = parse_frames(json.loads(_run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_frames', '-show_entries',
-                                           'frame=pts,pkt_dts,best_effort_timestamp,duration,width,height,pix_fmt', '-of', 'json', str(src)], runner=runner)))
+                                           'frame=pts,pkt_dts,best_effort_timestamp,duration,width,height,pix_fmt,key_frame,pict_type', '-of', 'json', str(src)], runner=runner)))
     hashes = parse_framehash(_run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(src), '-map', '0:v:0', '-an', '-fps_mode', 'passthrough',
                                    '-pix_fmt', 'yuv420p', '-f', 'framehash', '-hash', 'sha256', '-'], runner=runner))
     packets = parse_packets(json.loads(_run(['ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_packets', '-show_data_hash', 'sha256',
@@ -210,7 +216,8 @@ def collect(mp4: str, out: str, *, runner=subprocess.run, popen: object = subpro
                   'lastPts': frames[-1]['pts'] if frames else None,
                   'framesSha256': _sha([f['sha256'] for f in frames]),
                   'timingSha256': _sha([[f['pts'], f['bestEffort'], f['duration']] for f in frames]),
-                  'listSha256': _sha(vbytes)},
+                  'listSha256': _sha(vbytes),
+                  'keyframes': [f['index'] for f in frames if f.get('key')]},
         'audio': {'packets': len(packets), 'timeBase': meta['audio']['time_base'],
                   'payloadSha256': _sha([[p['sha256'], p['size']] for p in packets]),
                   'timingSha256': _sha([[p['pts'], p['dts'], p['duration']] for p in packets]),

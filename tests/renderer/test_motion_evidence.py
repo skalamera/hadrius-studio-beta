@@ -59,6 +59,15 @@ class Parsers(unittest.TestCase):
         self.assertEqual(ev.check_coverage(frames, hashes, packets, meta), [])
         self.assertEqual(packets[0]['sideData'][0]['skip_samples'], 1024)
 
+    def test_keyframe_flags_are_kept(self):
+        doc = frames_doc(3)
+        for i, f in enumerate(doc['frames']):
+            f.update(key_frame=1 if i == 0 else 0, pict_type='I' if i == 0 else 'P')
+        rows = ev.parse_frames(doc)
+        self.assertEqual([r['key'] for r in rows], [True, False, False])
+        self.assertEqual(rows[1]['pictType'], 'P')
+        self.assertNotIn('key', ev.parse_frames(frames_doc(1))[0], 'older evidence without flags is not invented')
+
     def test_incomplete_evidence_is_named(self):
         meta = ev.stream_metadata(streams_doc())
         packets = ev.parse_packets(packets_doc(4))

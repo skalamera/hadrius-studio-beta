@@ -228,7 +228,7 @@ function copyFileExact(src, dest) {
  * Motion copies the verified snapshot into a NEW `outDir` (repo-shaped render root, exact baseline bytes, original MP4)
  * and writes an input manifest; it never enrolls a classic baseline, renders or publishes.
  */
-export async function resolveMotionInputs({ name, repo, shared, outDir, fetchPublished = null, allowRendererChange = false }) {
+export async function resolveMotionInputs({ name, repo, shared, outDir, fetchPublished = null }) {
   const { engine, baseline: localBaseline } = publishedEngine({ shared, repo, name });
   if (engine === 'classic') return { engine: 'classic', name };
   check(shared.motionPublish && shared.motionPublish.publishId === localBaseline.publishId, 'motion_baseline_stale',
@@ -236,7 +236,12 @@ export async function resolveMotionInputs({ name, repo, shared, outDir, fetchPub
   check(!shared.driveVideoId || shared.driveVideoId === localBaseline.drive?.fileId, 'motion_baseline_stale', 'shared Drive video differs from the baseline');
   check(sharedFingerprint(shared) === localBaseline.script?.fingerprint, 'motion_script_fingerprint_drift', 'the shared script changed since this publication');
   const snap = await resolvePublishedSnapshot({ repo, name, fetchPublished });
-  if (snap.renderer.changed && !allowRendererChange) hold('motion_renderer_changed', `published renderer ${snap.renderer.baseline.slice(0, 12)}, this Mac ${String(snap.renderer.current).slice(0, 12)}`);
+  // Owner decision 2026-12-03 (3): a renderer that changed on this Mac is NOT held outright. The repair renders the
+  // FROZEN published renderer files, and the per-job exact control render is the gate: if the control reproduces the
+  // published MP4 exactly, the changed environment is acceptable; if it does not, motion_control_not_baseline holds.
+  // Both identities travel to the certificate. (The motion_renderer_changed code remains for callers that cannot run a
+  // control.)
+  const requalification = snap.renderer.changed ? 'exact_control_required' : 'unchanged';
 
   check(typeof outDir === 'string' && path.isAbsolute(outDir), 'motion_unsafe_path', 'outDir must be absolute');
   check(!lstatOrNull(outDir), 'motion_output_exists', outDir);
@@ -268,7 +273,7 @@ export async function resolveMotionInputs({ name, repo, shared, outDir, fetchPub
     projectDir: path.join(baselineDir, 'root', 'out', '_motion', name), scriptPath: path.join(baselineDir, 'root', prefix, 'script.json'),
     specPath: path.join(baselineDir, 'root', prefix, 'spec.json'), renderRoot: path.join(baselineDir, 'root'),
     originalVideo: path.join(baselineDir, 'original.mp4'), inputManifest: manifestPath, inputHash: sha256(canon(inputManifest)),
-    scenes: snap.scenes, drawn: snap.drawn, localEdited: snap.localEdited, renderer: snap.renderer,
+    scenes: snap.scenes, drawn: snap.drawn, localEdited: snap.localEdited, renderer: { ...snap.renderer, requalification },
   };
   verifyMotionInputs(result);
   return result;

@@ -217,6 +217,9 @@ export function classifyStepSignals(sig,T=THRESHOLDS){
 
 /** Video verdict = worst step, plus the mixed-old/new-UI rule. */
 export function videoVerdict(steps){
+  // M7 P3: drawn Motion slides are neither verified nor "other unverified": they are reported separately and never
+  // vote (no unchanged claim, no healthy recapture). A video with any drawn slide is never "all steps checked".
+  const drawn=steps.filter(s=>s.verdict==='drawn_not_checked');steps=steps.filter(s=>s.verdict!=='drawn_not_checked');
   const verified=steps.filter(s=>s.verdict!=='unverified');const unverified=steps.filter(s=>s.verdict==='unverified');
   let verdict=worst(verified.map(s=>s.verdict));const reasons=[];
   for(const s of steps)for(const r of s.reasons)if(r.verdict===verdict&&verdict!=='unchanged')reasons.push({step:s.index,...r});
@@ -226,11 +229,14 @@ export function videoVerdict(steps){
     reasons.unshift({step:null,verdict:'full_rerecord',code:'mixed_old_new_ui',detail:`persistent chrome (sidebar/header) changed on slide(s) ${chromeSteps.map(i=>i+1).join(', ')}; slide(s) ${kept.map(i=>i+1).join(', ')} cannot be updated (unchanged or unverified), so a partial update would mix old and new UI`});
     verdict='full_rerecord';
   }else if(chromeSteps.length&&kept.length)reasons.push({step:null,verdict:'full_rerecord',code:'mixed_old_new_ui',detail:`persistent chrome changed on slide(s) ${chromeSteps.map(i=>i+1).join(', ')}; slide(s) ${kept.map(i=>i+1).join(', ')} would keep the old UI`});
-  const complete=unverified.length===0;
-  const label={unchanged:'No visible drift',unchanged_with_data_drift:'No UI drift; only shared-tenant data differs (rows/records/counts)',slide_update:'Screenshots changed; narration still accurate: slide update',moved_highlight:'Click target moved: re-plan highlight',narration_review:'Screenshot changed and narration may be inaccurate: human narration review',full_rerecord:'Needs a FULL RE-RECORD'}[verdict];
+  const complete=unverified.length===0&&drawn.length===0;
+  const coverage={checkedCaptured:verified.length,drawnNotChecked:drawn.length,unverified:unverified.length};
+  // No captured coverage at all (every slide drawn): never complete, never no-change.
+  if(drawn.length&&!verified.length){verdict='unverified';reasons.unshift({step:null,verdict:'unverified',code:'no_captured_coverage',detail:`all ${drawn.length} slide(s) are drawn, not checked`});}
+  const label={unchanged:'No visible drift',unchanged_with_data_drift:'No UI drift; only shared-tenant data differs (rows/records/counts)',slide_update:'Screenshots changed; narration still accurate: slide update',moved_highlight:'Click target moved: re-plan highlight',narration_review:'Screenshot changed and narration may be inaccurate: human narration review',full_rerecord:'Needs a FULL RE-RECORD',unverified:'No captured slide could be checked'}[verdict];
   const top=reasons.slice(0,6).map(r=>`${r.step==null?'video':`slide ${r.step+1}`}: ${r.code} (${r.detail})`);
-  const summary=`${label}.${top.length?' '+top.join('; ')+'.':''}${complete?'':` ${unverified.length} step(s) not verified (${[...new Set(unverified.flatMap(s=>s.reasons.map(r=>r.code)))].join(', ')}).`}`;
-  return {verdict,complete,reasons,summary,unverifiedSteps:unverified.map(s=>s.index),chromeChangedSteps:chromeSteps};
+  const summary=`${label}.${top.length?' '+top.join('; ')+'.':''}${unverified.length?` ${unverified.length} step(s) not verified (${[...new Set(unverified.flatMap(s=>s.reasons.map(r=>r.code)))].join(', ')}).`:''}${drawn.length?` Partial coverage: ${verified.length} captured slide(s) checked, ${drawn.length} drawn, not checked.`:''}`;
+  return {verdict,complete,reasons,summary,unverifiedSteps:unverified.map(s=>s.index),chromeChangedSteps:chromeSteps,...(drawn.length?{coverage,drawnSteps:drawn.map(s=>s.index)}:{})};
 }
 
 export const EMPTY_STATE_RE=/(you(?:'|’| a)re up to date|all projects are archived|no (?:projects|results|items|records|documents|data|flags)(?: found| yet)?\b|nothing (?:here|to show)|you don't have access|not authori[sz]ed|access denied|page not found|\b0 of 0(?: results)?\b|showing 0 (?:results|items|records)\b|\b0 results\b|no matching (?:results|records|items)\b|\bno [a-z]+(?: [a-z]+)? (?:found|yet)\b)/i;
@@ -270,6 +276,12 @@ export async function classifyRun({runDir,script,recordingsDir,judge=null,thresh
   const recImgs=new Map(recorded.map(r=>[r.index,r.img]));
   for(const st of script.steps){
     const c=cmpBy.get(st.index)??{};const r=byIdx.get(st.index)??{};const img=today.get(st.index);
+    // M7 P3: drawn slide (never replayed): explicit row at its original index, excluded from every metric and vote.
+    if(r.status==='drawn_not_checked'||c.classification==='drawn_not_checked'){
+      steps.push({index:st.index,action:st.action,verdict:'drawn_not_checked',label:'drawn, not checked',checked:false,reasons:[{verdict:'drawn_not_checked',code:'drawn_not_checked',detail:r.reason??c.reason??'drawn slide'}],
+        narration:st.narration??'',judge:null,metrics:null,compareClass:'drawn_not_checked',chromeChanged:false,chromeFraction:0,uiReleaseEvidence:null,target:null,dataOnly:false,guard:null,pageState:null,emptyState:null,errorState:null,
+        prerequisiteUnverified:false,evidence:{recorded:null,today:null,diff:null}});
+      continue;}
     // Ambiguous target in a run captured before capture-time disambiguation (or without the recording): identify the
     // recorded element offline from the recorded + today frames. The capture never clicked it, so later steps keep
     // whatever the capture saw; only this step's ambiguity verdict changes.
@@ -343,7 +355,7 @@ export async function classifyRun({runDir,script,recordingsDir,judge=null,thresh
   }
   const video=videoVerdict(steps);
   const report={schema:1,script:script.name,title:script.title??null,classifiedAt:new Date().toISOString(),thresholds,verdict:video.verdict,complete:video.complete,summary:video.summary,reasons:video.reasons,
-    unverifiedSteps:video.unverifiedSteps,chrome:{available:chrome.available,reason:chrome.reason??null,cells:chrome.cells??null,bbox:chrome.bbox??null,perStep:chrome.perStep},
+    unverifiedSteps:video.unverifiedSteps,...(video.coverage?{coverage:video.coverage,drawnSteps:video.drawnSteps}:{}),chrome:{available:chrome.available,reason:chrome.reason??null,cells:chrome.cells??null,bbox:chrome.bbox??null,perStep:chrome.perStep},
     captureStatus:run.status,mutationStop:run.mutationStop??null,releaseEvidence:releaseEvidence?.summary??{status:'unavailable'},steps,contactSheet:cmp.contactSheet?join(runDir,cmp.contactSheet):null};
   if(write)writeFileSync(join(runDir,'classify.json'),JSON.stringify(report,null,2)+'\n',{flag:'wx'});
   return report;

@@ -128,7 +128,7 @@ function validCert() {
     candidate: '/retained/candidate.mp4', candidate_sha256: H('a'), candidate_script: '/retained/script.json', baseline_sha256: H('b'),
     release_sha256: H('c'), profile_sha256: H('d'), inputs: { inputHash: H('e'), files: [{ path: 'spec.json' }] },
     scope: { frames: 100, dirty: [[10, 20]], protected: [[0, 10], [20, 100]], policyHash: H('f') },
-    control: { policy: 'exact', framesCompared: 100, framesEqual: 100, timestampsEqual: true, audioEqual: true },
+    control: { policy: 'exact', framesCompared: 100, framesEqual: 100, timestampsEqual: true, audioEqual: true, workers: 4, renderer: { published: H('a'), current: H('a'), changed: false } },
     video: { frames: 100, protectedCompared: 90, protectedMismatches: 0, ptsEqual: true },
     audio: { packetPayloadEqual: true, packetTimingEqual: true, primingEqual: true, pcmEqual: true, complete: true }, transcript: null };
 }
@@ -146,6 +146,10 @@ test('certificate: ok:true alone never certifies; every section must be complete
   c = validCert(); c.audio.pcmEqual = 'yes'; holds(() => validateMotionCertificate(c), 'motion_certificate_inconsistent');
   c = validCert(); c.noop = true; holds(() => validateMotionCertificate(c), 'motion_certificate_inconsistent');
   c = validCert(); c.ok = false; holds(() => validateMotionCertificate(c), 'motion_certificate_inconsistent');
+  c = validCert(); c.control.workers = 2; holds(() => validateMotionCertificate(c), 'motion_workers_unpinned');
+  c = validCert(); delete c.control.renderer; holds(() => validateMotionCertificate(c), 'motion_certificate_evidence_missing');
+  c = validCert(); c.control.renderer.current = H('9'); holds(() => validateMotionCertificate(c), 'motion_certificate_evidence_missing');
+  c = validCert(); c.control.renderer.current = H('9'); c.control.renderer.changed = true; assert.ok(validateMotionCertificate(c), 'a changed renderer requalified by the exact control is recorded, not held');
   c = validCert(); c.scope.excludeFrames = [[0, 1]]; holds(() => validateMotionCertificate(c), 'motion_caller_scope_forbidden');
   c = validCert(); c.audio = { soundtrackIdentical: true }; c.transcript = { sha256: H('1') };
   holds(() => validateMotionCertificate(c, { mode: 'narration' }), 'motion_certificate_inconsistent');

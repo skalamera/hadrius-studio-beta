@@ -107,14 +107,18 @@ test('missing music/take/card, a symlinked asset, a changed frozen spec or rende
   await holds(resolve(fx), 'motion_live_record_mismatch');
 });
 
-test('a changed renderer on this Mac holds the repair unless explicitly allowed (the probe renders the frozen renderer)', async () => {
+test('a changed renderer on this Mac is requalified by the exact control, not held outright (owner decision 3)', async () => {
   const fx = makeMotionRepo();
   fs.appendFileSync(path.join(fx.repo, 'renderer/tts.py'), '# changed\n');
-  await holds(resolve(fx), 'motion_renderer_changed');
-  const r = await resolve(fx, { allowRendererChange: true });
+  const r = await resolve(fx);
   assert.equal(r.renderer.changed, true);
+  assert.equal(r.renderer.requalification, 'exact_control_required');
+  assert.equal(r.renderer.baseline, fx.baseline.renderer.sha256);
+  assert.notEqual(r.renderer.current, r.renderer.baseline, 'both identities are recorded');
   const snap = await resolvePublishedSnapshot({ repo: fx.repo, name: NAME });
   assert.equal(snap.renderer.snapshot, fx.baseline.renderer.sha256);
+  const same = await resolve(makeMotionRepo());
+  assert.equal(same.renderer.requalification, 'unchanged');
 });
 
 test('duplicate scene mapping and Spanish baselines hold; the scene map never uses array position', async () => {

@@ -38,6 +38,13 @@ export function recordedStepViewport(step){
   const vp=step?.target?.hint?.viewport??step?.target?.viewport,w=Number(vp?.w??vp?.width),h=Number(vp?.h??vp?.height);
   return Number.isInteger(w)&&Number.isInteger(h)&&w>0&&h>0?{w,h}:null;
 }
+// M7 P3: a Motion drawn slide's script step (tools/motion-script.mjs `inert`: drawn:true, capture:false). Classic scripts
+// never carry `drawn`, so classic replay (including capture:false actions) is unchanged.
+export const DRAWN_LABEL='drawn, not checked';
+export function isDrawnStep(step){return step?.drawn===true;}
+export function drawnRow(step){return {index:step.index,action:step.action,url:step.url??null,route:step.route??null,recordedMedia:null,
+  status:'drawn_not_checked',label:DRAWN_LABEL,checked:false,source:'drawn',motionSceneId:step.motionSceneId??null,
+  reason:step.drawnReason?`drawn slide: ${String(step.drawnReason).slice(0,200)}`:'drawn slide: no interface to replay'};}
 export function recordedGeometry(script,{frameSize=null}={}){
   const fallback=(reason)=>({viewport:{...VIEWPORT},deviceScaleFactor:1,source:'default',reason});
   const count=new Map(),inc=(k,v)=>{const m=count.get(k)??new Map();m.set(v,(m.get(v)??0)+1);count.set(k,m);};
@@ -627,7 +634,12 @@ export async function captureRun({scriptPath,profileDir=null,outDir,base=APP_BAS
     if(fixture){net.setStep('prepare');await page.goto(script.environment.startUrl,{waitUntil:'domcontentloaded',timeout:30000});const p=await probe(page);
       if(!p.signedIn||companyIdOf(page.url())!==expectedCompany||!tenantNameVisible(p,T.key))throw new Error('aborted: fixture_tenant_check_failed');
       await settle();checkAbort();await fixture.prepare(page);checkAbort();run.fixture.prepared=true;}
-    for(const step of script.steps){net.setStep(step.index);
+    for(const step of script.steps){
+      // Motion drawn slide (motion-script.mjs inert step): there is no interface to replay. Skipped BEFORE any network
+      // step marker, navigation, target query, action or screenshot; kept at its original index as an explicit
+      // "drawn, not checked" row. Ordinary capture:false actions are NOT drawn and still replay below.
+      if(isDrawnStep(step)){run.steps.push(drawnRow(step));(run.coverage??={drawnNotChecked:[]}).drawnNotChecked.push(step.index);save();continue;}
+      net.setStep(step.index);
       const rec={index:step.index,action:step.action,url:step.url,route:step.route??null,recordedMedia:step.media?.pre??null,mutation:plan.find(p=>p.index===step.index)??null};run.steps.push(rec);
       const toleratedBefore=net.tolerated();
       if(readPrerequisite){

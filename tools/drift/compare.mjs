@@ -154,6 +154,8 @@ export function compareRun({runDir,recordingsDir,thresholds=DEFAULT_THRESHOLDS})
   for(const s of run.steps){
     const entry={index:s.index,action:s.action,url:s.url,todayUrl:s.todayUrl??null,recordedMedia:s.recordedMedia??null,todayScreenshot:s.screenshot??null,
       mutationGuard:s.mutationGuard??null,prerequisiteUnverified:!!s.prerequisiteUnverified};
+    // M7 P3: a Motion drawn slide was never replayed (capture.mjs drawnRow): reported, not compared, never a missing image.
+    if(s.status==='drawn_not_checked'){Object.assign(entry,{classification:'drawn_not_checked',label:s.label,checked:false,reason:s.reason});steps.push(entry);continue;}
     if(!s.screenshot||!s.recordedMedia){entry.classification=s.mutationGuard?.status==='needs_fixture'?'needs_fixture':s.target?.status&&s.target.status!=='resolved'?'target_missing':'not_captured';
       entry.reason=s.mutationGuard?.reason??s.error??'no screenshot';steps.push(entry);continue;}
     const rec=decodePng(readFileSync(join(recordingsDir,s.recordedMedia))),today=decodePng(readFileSync(join(runDir,s.screenshot)));

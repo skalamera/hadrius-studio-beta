@@ -34,7 +34,10 @@ export function makeMotionRepo({ language = 'en', narrationMismatch = false, dup
   const prefix = `out/_motion/${NAME}/`;
   const projectDir = path.join(repo, prefix);
   const snap = path.join(projectDir, 'publish', PUBLISH_ID, 'inputs');
-  for (const f of MOTION_RENDER_IDENTITY_FILES) put(path.join(repo, f), `// renderer ${f}\n`);
+  for (const f of MOTION_RENDER_IDENTITY_FILES) put(path.join(repo, f), f === 'tools/motion-render.mjs'
+    // The encoder arguments motion-scope.mjs pins (as text only: this fake renderer never runs).
+    ? `// renderer ${f}\nconst VOICE_LUFS = -16, BUMPER_XF = 0.65;\nconst per = Math.ceil(frames / n);\n'-c:v', 'libx264', '-preset', 'veryfast', '-crf', '15'\n'-c:v', 'libx264', '-preset', 'medium', '-crf', '18'\n`
+    : `// renderer ${f}\n`);
   put(path.join(repo, 'assets/fonts/Satoshi-Regular.otf'), 'font-bytes');
   put(path.join(repo, 'assets/music_upbeat.wav'), 'music-bytes');
   put(path.join(repo, 'package.json'), '{"type":"module"}');
@@ -87,7 +90,7 @@ export function fakeDecode({ truncate = false } = {}) {
   const canonRow = (o) => JSON.stringify(Object.fromEntries(Object.keys(o).sort().map((k) => [k, o[k]])));
   return async (mp4, dir) => {
     const bytes = fs.readFileSync(mp4), v = JSON.parse(bytes.toString('utf8'));
-    const frames = v.frames.map((f, i) => ({ index: i, pts: f.pts, bestEffort: f.pts, duration: f.duration, width: 1920, height: 1080, pixFmt: 'yuv420p', sha256: f.sha256 }));
+    const frames = v.frames.map((f, i) => ({ index: i, pts: f.pts, bestEffort: f.pts, duration: f.duration, width: 1920, height: 1080, pixFmt: 'yuv420p', sha256: f.sha256, ...(f.key !== undefined ? { key: f.key } : {}) }));
     const packets = v.packets.map((p, i) => ({ index: i, ...p, flags: 'K__' }));
     const issues = [];
     for (let i = 1; i < frames.length; i++) if (frames[i].pts !== frames[i - 1].pts + frames[i - 1].duration) { issues.push(`video pts not contiguous at frame ${i}`); break; }

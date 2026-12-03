@@ -28,7 +28,21 @@ export const MOTION_HOLD_CODES = Object.freeze([
   // probe / control (P1)
   'motion_probe_revoice_required', 'motion_probe_render_failed', 'motion_probe_evidence_invalid', 'motion_probe_not_repeatable',
   'motion_control_not_baseline', 'motion_render_source_changed', 'motion_policy_unapproved', 'motion_profile_mismatch',
+  // detection / replay (P3)
+  'motion_replay_prerequisite_unverified', 'motion_structure_mismatch', 'motion_drawn_change_unproved',
+  // patch / M2 geometry (P4)
+  'motion_patch_invalid', 'motion_invalid_geometry_changes', 'motion_capture_geometry_unverified', 'motion_geometry_mapping_conflict',
+  'motion_candidate_spec_tampered', 'motion_noop',
+  // scope (P5)
+  'motion_trace_invalid', 'motion_scope_expansion_required', 'motion_scope_out_of_bounds', 'motion_no_protected_frames',
+  'motion_encoder_guard_unmeasured', 'motion_retime_scope_unproved',
+  // certificate gate (P6)
+  'motion_frame_coverage_missing', 'motion_frame_or_timing_evidence_invalid', 'motion_duplicate_frame_evidence',
+  'motion_protected_frame_changed', 'motion_soundtrack_changed_or_unproved', 'motion_floor_unapproved', 'motion_candidate_not_adopted',
+  'motion_workers_unpinned',
 ]);
+/** Owner decision 2026-12-03: every probe/control/candidate render uses exactly this many workers (2 workers differed). */
+export const MOTION_WORKERS = 4;
 const CODES = new Set(MOTION_HOLD_CODES);
 
 /** Every failure is an operational hold: retryable once the evidence/setup exists, never a human re-record verdict. */
@@ -268,6 +282,12 @@ export function validateMotionCertificate(cert, { mode = 'visual-only' } = {}) {
   check(MOTION_POLICIES.includes(cert.control.policy), 'motion_policy_unapproved', `certificate.control.policy=${String(cert.control.policy)}`);
   check(cert.control.framesCompared === total && cert.control.framesEqual === total && cert.control.timestampsEqual === true
     && cert.control.audioEqual === true, 'motion_control_not_baseline', 'certificate.control');
+  // Owner decisions 2026-12-03: pinned worker count; a changed renderer on this Mac is requalified by this exact control,
+  // and both identities are recorded.
+  check(cert.control.workers === MOTION_WORKERS, 'motion_workers_unpinned', `certificate.control.workers=${String(cert.control.workers)}`);
+  check(isObj(cert.control.renderer) && SHA256.test(cert.control.renderer.published || '')
+    && (cert.control.renderer.current === null || SHA256.test(cert.control.renderer.current || ''))
+    && cert.control.renderer.changed === (cert.control.renderer.current !== cert.control.renderer.published), 'motion_certificate_evidence_missing', 'certificate.control.renderer');
   // video: complete coverage, every protected frame compared
   check(isObj(cert.video), 'motion_certificate_evidence_missing', 'certificate.video');
   check(cert.video.frames === total && cert.video.protectedCompared === nProt && cert.video.protectedMismatches === 0 && cert.video.ptsEqual === true,
