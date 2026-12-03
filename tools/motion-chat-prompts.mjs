@@ -40,6 +40,17 @@ END_SLIDE_DATA`;
 
 // One repair turn for a plan whose shape failed validation (a field too long, markup, a missing field). No tools: the
 // evidence must come back byte-identical (the caller checks), so only wording and shape can change.
+// Claude's planning answer could not be read as the required JSON (prose, a cut-off object, two objects, a code fence
+// with commentary...). One tool-free turn: return the SAME answer in the required shape; nothing is re-researched.
+export function replyFormatPrompt(previous) {
+  return `Your previous answer could not be read by Hadrius Studio: it must be exactly ONE JSON object, either {"kind":"plan","plan":{...}} or {"kind":"clarify","questions":["..."]}, with no other text, no markdown fences and no comments.
+Here is your previous answer (it may be cut off at 60,000 characters):
+<<<
+${String(previous ?? '').slice(0, 60000)}
+>>>
+Return the same content as that single JSON object. Do not change any step, label, narration, route or evidence object (file, startLine, endLine, quote, verified) you already gave, and do not add new claims. If the answer was cut off before the plan was complete, reply {"kind":"clarify","questions":["The plan was too long to finish. Which part of the workflow should the video focus on?"]}.`;
+}
+
 export function planRepairPrompt(plan, problem) {
   return `Your plan JSON below was rejected by Hadrius Studio's validator: ${problem}.
 Return the same plan with ONLY that problem fixed. Keep every step id, action, route, label and every evidence object (file, startLine, endLine, quote, verified) exactly as they are. Plain text only: no HTML or JSX tags anywhere outside evidence quotes. Length limits (characters): title 120, summary 600, each prerequisite 300, instruction 400, label 200, narration 600, caption 200, completion 400.

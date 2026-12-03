@@ -373,6 +373,27 @@ test('an ungrounded step gets ONE grounded step repair (tools, strict model); fi
   assert.deepEqual(g.modelEvidence.map((e) => [e.purpose, e.ok]), [['plan', true], ['plan-step-repair', true]]);
   assert.equal(g.rejectedPlan, null);
 });
+test('an answer that is not the required JSON gets ONE tool-free format turn; still unreadable -> failed, the answer is kept', async (t) => {
+  const h = await harness(t);
+  const plan = fixedStep5();
+  h.replies.push({ text: `Here is my plan for the video:\n${JSON.stringify({ kind: 'plan', plan }).slice(0, 400)}` }, { text: planReply(plan), meta: { model: 'claude-opus-5-5', turns: 1 } });
+  let a = await h.call('POST', '/motion/chat', { message: 'How to send an attestation campaign', requestId: rid() });
+  let g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+  assert.equal(g.state, 'awaiting_approval', JSON.stringify(g.error));
+  assert.deepEqual([h.asks.length, h.asks[1].opts.purpose, h.asks[1].opts.tools], [2, 'plan-format', false]);
+  assert.match(h.asks[1].prompt, /Here is my plan for the video/);
+  assert.deepEqual(g.modelEvidence.map((e) => [e.purpose, e.ok]), [['plan', true], ['plan-format', true]]);
+  // still prose after the format turn: fails once, no loop, and the answer is readable afterwards
+  h.replies.push({ text: 'I could not finish the plan because the campaign send flow is behind a feature flag.' }, { text: 'Sorry, still prose.' });
+  a = await h.call('POST', '/motion/chat', { message: 'How to send an attestation campaign', requestId: rid() });
+  g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+  assert.equal(g.state, 'failed');
+  assert.equal(g.error.code, 'invalid_reply');
+  assert.match(g.error.message, /even after it was asked to send it again in the required format/);
+  assert.equal(h.asks.length, 4);
+  assert.match(journal(h, a.body.id).rejectedReply.text, /behind a feature flag/);
+});
+
 const validatedSteps = (p) => p.steps.map((s) => ({ id: s.id, instruction: s.instruction, label: s.label, action: s.action, route: s.route, narration: s.narration, caption: s.caption, evidence: { verified: true, file: s.evidence.file, startLine: s.evidence.startLine, endLine: s.evidence.endLine, quote: s.evidence.quote } }));
 
 test('a step repair may rewrite or remove the named step, never touch another step, add steps or change the plan', async (t) => {

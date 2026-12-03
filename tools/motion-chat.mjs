@@ -37,7 +37,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { extractJson } from './coverage-scan.mjs';
-import { planPrompt, planRepairPrompt, routeRepairPrompt, stepRepairPrompt, slidePrompt } from './motion-chat-prompts.mjs';
+import { planPrompt, replyFormatPrompt, planRepairPrompt, routeRepairPrompt, stepRepairPrompt, slidePrompt } from './motion-chat-prompts.mjs';
 import {
   MOTION_MODEL, MOTION_EFFORT, ACADEMY, DRAW_UNAVAILABLE, PolicyError, modelEvidence, modelRefusal, checkMessage, validatePlan, validateQuestions,
   planVersionOf, approvalVersionOf, validateSettings, stepRepairProblem, rejectedPlanOf, attachNarration, applyOneSlide, applyAllSlides, slideAnswer, captureFallback, holdSentence, drawingPhase,
@@ -274,10 +274,22 @@ export function createMotionChat(deps) {
     try { text = await ask(planPrompt(c.messages), { signal, onMeta: (m) => { meta = m; }, tools: true, purpose: 'plan' }); }
     catch (e) { return finish(id, opId, failWith(holdSentence('Nothing was planned', signal.aborted ? new Error('cancelled') : e), 'model_error')); }
     const ev = modelEvidence('plan', meta, now());
-    const withEvidence = (fn) => Object.assign((x) => { x.modelEvidence = [...x.modelEvidence, ev].slice(-50); fn(x); }, { onCancel: (x) => { x.modelEvidence = [...x.modelEvidence, ev].slice(-50); } });
+    const formatEv = [];   // the format turn's evidence (below), recorded with the plan's
+    const withEvidence = (fn) => Object.assign((x) => { x.modelEvidence = [...x.modelEvidence, ev, ...formatEv].slice(-50); fn(x); }, { onCancel: (x) => { x.modelEvidence = [...x.modelEvidence, ev, ...formatEv].slice(-50); } });
     if (!ev.ok) return finish(id, opId, withEvidence(failWith(modelRefusal('Nothing was planned', ev.actual), 'model_refused')));
     let reply;
     try { reply = extractJson(String(text || '')); } catch { reply = null; }
+    // An answer that is not the required JSON gets ONE tool-free format turn (same strict model) before failing; a
+    // still-unreadable answer is kept on the chat (capped) so the failure can be read afterwards.
+    if (reply?.kind !== 'plan' && reply?.kind !== 'clarify' && !signal.aborted) {
+      let fmeta = null, ftext = null;
+      try { ftext = await ask(replyFormatPrompt(text), { signal, onMeta: (m) => { fmeta = m; }, tools: false, purpose: 'plan-format' }); } catch { ftext = null; }
+      if (fmeta || ftext != null) {
+        const fev = modelEvidence('plan-format', fmeta, now()); formatEv.push(fev);
+        if (fev.ok) { try { const r2 = extractJson(String(ftext || '')); if (r2?.kind === 'plan' || r2?.kind === 'clarify') reply = r2; } catch { /* still unreadable */ } }
+      }
+    }
+    if (formatEv.length) ev.reformatted = true;
     try {
       if (reply?.kind === 'clarify') {
         const questions = validateQuestions(reply.questions);
@@ -337,7 +349,11 @@ export function createMotionChat(deps) {
         if (steps) x.error.steps = steps.slice(0, 30).map((st) => ({ n: st.n, id: st.id, instruction: String(st.instruction || st.label || '').slice(0, 400), problem: String(st.problem || '').slice(0, 200) }));
       }));
     }
-    return finish(id, opId, withEvidence(failWith('Nothing was planned: Claude\'s answer was not understood. Send the request again.', 'invalid_reply')));
+    const seen = String(text || '').slice(0, 4000);
+    return finish(id, opId, withEvidence((x) => {
+      x.rejectedReply = { at: now(), text: seen, truncated: String(text || '').length > 4000, reformatTried: formatEv.length > 0 };
+      failWith(`Nothing was planned: Claude's answer was not understood${formatEv.length ? ', even after it was asked to send it again in the required format' : ''}. Send the request again.`, 'invalid_reply')(x);
+    }));
   }
 
   const evidenceKey = (p) => JSON.stringify([p?.start_route_evidence ?? null, ...(Array.isArray(p?.steps) ? p.steps : []).map((st) => [st?.id ?? null, st?.evidence ?? null])]);
