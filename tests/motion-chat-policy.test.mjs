@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import {
   MOTION_MODEL, ACADEMY, DRAW_UNAVAILABLE, modelEvidence, checkMessage, appRoute, validatePlan, validateQuestions, validateSettings, attachNarration,
   visualPatch, applyOneSlide, applyAllSlides, ALL_SLIDE_FIELDS, zoomMode, slideAnswer, captureFallback, HOLD_KINDS, PATCH_FIELDS, planVersionOf, approvalVersionOf, holdSentence,
+  PolicyError, stepRepairProblem, stepsSentence, rejectedPlanOf, REJECTED_PLAN_MAX,
 } from '../tools/motion-chat-policy.mjs';
 
 export const VOICE = 'el:vTckqxNLVCsRq5sZsOrw';
@@ -290,4 +291,66 @@ test('hold sentences are plain and never leak links, home paths or tokens', () =
   assert.match(holdSentence('Nothing was built', new Error('tenant fence: the browser requested company 7 (GET /x) while recording in company 1150; the run was stopped')), /Hadrius Academy company/);
   const s = holdSentence('Nothing was done', new Error('failed at https://x.example/a?token=1 in /Users/someone/secret/file abcdefghijklmnopqrstuvwxyz0123456789ABCD'));
   assert.doesNotMatch(s, /https?:|\/Users\/|abcdefghijklmnopqrstuvwxyz0123456789ABCD/);
+});
+
+test('ungrounded steps: every one is reported (id, instruction, why) with a sentence naming them; the route is scoped apart', () => {
+  const p = goodPlan();
+  p.steps[0].evidence = { ...p.steps[0].evidence, verified: false };
+  p.steps[1].evidence = { ...p.steps[1].evidence, quote: 'nothing' };
+  let err;
+  try { validatePlan(p, { turns: 5 }); } catch (e) { err = e; }
+  assert.ok(err instanceof PolicyError);
+  assert.deepEqual([err.code, err.scope], ['ungrounded', 'steps']);
+  assert.deepEqual(err.steps.map((s) => [s.n, s.id, s.instruction]), [[1, 'p01', 'Open the marketing list.'], [2, 'p02', 'Click Assign risk.']]);
+  assert.match(err.steps[0].problem, /was not verified in the source/);
+  assert.match(err.steps[1].problem, /label "Assign risk" is not in its quoted source/);
+  assert.equal(err.message, "steps 1 ('Open the marketing list.') and 2 ('Click Assign risk.') could not be confirmed in the app's code");
+  // a shape problem anywhere still wins (shape repair first); never reading the source is not a step problem
+  const q = goodPlan(); q.steps[0].evidence.verified = false; q.steps[1].action = 'dance';
+  assert.throws(() => validatePlan(q, { turns: 5 }), (e) => e.code === 'invalid_plan');
+  const r = goodPlan(); r.steps[0].evidence.verified = false;
+  assert.throws(() => validatePlan(r, { turns: 1 }), (e) => e.code === 'ungrounded' && !e.scope && /without reading/.test(e.message));
+  const route = goodPlan(); route.start_route_evidence.file = 'apps/hadrius-app/src/nav.ts';
+  assert.throws(() => validatePlan(route, { turns: 5 }), (e) => e.scope === 'route');
+  // one step: its reason; markup-free, shortened instruction; more than three are counted
+  assert.equal(stepsSentence([{ n: 5, instruction: 'Click "Send campaign"', problem: 'its evidence was not verified in the source' }]), "step 5 ('Click \"Send campaign\"') could not be confirmed in the app's code (its evidence was not verified in the source)");
+  assert.match(stepsSentence([1, 2, 3, 4, 5].map((n) => ({ n, instruction: `Step ${n}`, problem: 'x' }))), /^steps 1 \('Step 1'\), 2 \('Step 2'\), 3 \('Step 3'\) and 2 more could not/);
+  assert.ok(stepsSentence([{ n: 1, instruction: 'a '.repeat(200), problem: 'x' }]).length < 200);
+});
+
+test('step repair proof: only the named steps may change (or go); everything else stays identical', () => {
+  const base = goodPlan(); base.steps.push({ ...structuredClone(base.steps[1]), id: 'p03', instruction: 'Click Save.', label: 'Save', evidence: { ...base.steps[1].evidence, quote: '<Button>Save</Button>', verified: false } });
+  const ok = (f) => { const p = structuredClone(base); f(p); return stepRepairProblem(base, p, ['p03']); };
+  assert.equal(ok((p) => { p.steps[2].evidence.verified = true; }), null);
+  assert.equal(ok((p) => { p.steps.pop(); }), null, 'the named step may be removed');
+  assert.equal(ok((p) => { Object.assign(p.steps[2], { instruction: 'Click Done.', label: 'Done', action: 'click', narration: 'Done.', caption: 'Done' }); }), null);
+  assert.equal(ok((p) => { p.title = 'x'; }), 'its title changed');
+  assert.equal(ok((p) => { p.summary = 'x'; }), 'its summary changed');
+  assert.equal(ok((p) => { p.start_route = '/other'; }), 'its start_route changed');
+  assert.equal(ok((p) => { p.start_route_evidence.startLine = 9; }), 'its start_route_evidence changed');
+  assert.equal(ok((p) => { p.steps[0].caption = 'x'; }), 'step p01 changed');
+  assert.equal(ok((p) => { p.steps.splice(1, 1); }), 'step p02 was removed or moved');
+  assert.equal(ok((p) => { p.steps.push({ ...p.steps[2], id: 'p04' }); }), 'it added or renumbered a step');
+  assert.equal(ok((p) => { p.steps[2].id = 'p04'; }), 'it added or renumbered a step');
+  assert.equal(ok((p) => { p.steps[2].route = '/x'; }), "step p03's route changed");
+  assert.equal(ok((p) => { p.steps.reverse(); }) !== null, true);
+  assert.equal(ok((p) => { p.steps[2].extra = 1; }), "step p03's extra changed");
+  // key order alone is not a change
+  assert.equal(ok((p) => { p.steps[0] = Object.fromEntries(Object.entries(p.steps[0]).reverse()); }), null);
+});
+
+test('rejected plan: sanitized, only id/instruction/label/action/evidence per step, capped at 64 KB', () => {
+  const p = goodPlan(); p.steps[1].evidence.verified = false; p.steps[1].secret = 'nope'; p.steps[1].instruction = 'Click\u0000 it';
+  let err; try { validatePlan(p, { turns: 5 }); } catch (e) { err = e; }
+  const r = rejectedPlanOf(p, err, 't');
+  assert.deepEqual([r.at, r.code, r.ungrounded.map((u) => u.id)], ['t', 'ungrounded', ['p02']]);
+  assert.deepEqual(Object.keys(r.steps[1]).sort(), ['action', 'evidence', 'id', 'instruction', 'label']);
+  assert.equal(r.steps[1].instruction, 'Click it');
+  assert.equal(r.steps[1].evidence.verified, false);
+  const big = goodPlan(); big.steps = Array.from({ length: 40 }, (_, i) => ({ id: `p${String(i + 1).padStart(2, '0')}`, instruction: 'i'.repeat(5000), label: 'l'.repeat(5000), action: 'click', evidence: { verified: false, file: 'f'.repeat(5000), startLine: 1, endLine: 2, quote: 'q'.repeat(5000) } }));
+  const capped = rejectedPlanOf(big, new PolicyError('ungrounded', 'm'.repeat(10000)), 't');
+  assert.ok(Buffer.byteLength(JSON.stringify(capped)) <= REJECTED_PLAN_MAX);
+  assert.equal(capped.truncated, true);
+  assert.ok(capped.steps.length >= 1);
+  assert.deepEqual(rejectedPlanOf(null, null, 't').steps, []);
 });

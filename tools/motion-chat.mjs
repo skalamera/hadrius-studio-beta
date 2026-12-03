@@ -34,10 +34,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { extractJson } from './coverage-scan.mjs';
-import { planPrompt, planRepairPrompt, routeRepairPrompt, slidePrompt } from './motion-chat-prompts.mjs';
+import { planPrompt, planRepairPrompt, routeRepairPrompt, stepRepairPrompt, slidePrompt } from './motion-chat-prompts.mjs';
 import {
   MOTION_MODEL, MOTION_EFFORT, ACADEMY, DRAW_UNAVAILABLE, PolicyError, modelEvidence, modelRefusal, checkMessage, validatePlan, validateQuestions,
-  planVersionOf, approvalVersionOf, validateSettings, attachNarration, applyOneSlide, applyAllSlides, slideAnswer, captureFallback, holdSentence, drawingPhase,
+  planVersionOf, approvalVersionOf, validateSettings, stepRepairProblem, rejectedPlanOf, attachNarration, applyOneSlide, applyAllSlides, slideAnswer, captureFallback, holdSentence, drawingPhase,
 } from './motion-chat-policy.mjs';
 import { pngSize } from './motion-drawn.mjs';
 import { createChatStore, newChatId, fingerprint, pushEvent, writeAtomic, StoreError, CHAT_ID, UUID, ACTIVE, TERMINAL, MAX_MESSAGES } from './motion-chat-state.mjs';
@@ -205,7 +205,7 @@ export function createMotionChat(deps) {
       settings: c.approval?.settings || null, approval: c.approval ? { planVersion: c.approval.planVersion, approvalVersion: c.approval.approvalVersion, at: c.approval.at } : null,
       progress: c.progress, events: events.slice(-100), eventsTruncated: !!truncated, lastSeq: c.nextSeq - 1,
       projectId: c.projectId, sceneId: c.sceneId, projectRevision: c.baseRevision, projectVersion: c.baseVersion,
-      result: c.result, error: c.error, modelEvidence: c.modelEvidence, cancelRequested: !!c.operation.cancelRequested,
+      result: c.result, error: c.error, rejectedPlan: c.rejectedPlan || null, modelEvidence: c.modelEvidence, cancelRequested: !!c.operation.cancelRequested,
       model: { name: MOTION_MODEL, effort: MOTION_EFFORT }, createdAt: c.createdAt, updatedAt: c.updatedAt,
     };
   }
@@ -254,24 +254,33 @@ export function createMotionChat(deps) {
         }));
       }
       if (reply?.kind === 'plan') {
-        let plan, extra = [];
-        try { plan = validatePlan(reply.plan, { turns: ev.turns }); }
-        catch (e) {
-          // A grounded plan with a shape problem (too long, markup, a missing field) gets ONE repair turn instead of being
-          // thrown away: no tools, same strict model, and every evidence object must come back byte-identical, so the
-          // repair can change wording and shape but never what the plan claims the source says. Ungrounded or
-          // off-app plans are never repaired.
-          const routeOnly = e instanceof PolicyError && e.code === 'ungrounded' && /start route/.test(e.message);
-          if (!(e instanceof PolicyError) || !(e.code === 'invalid_plan' || routeOnly) || signal.aborted) throw e;
-          const fixed = routeOnly ? await repairRoute(reply.plan, e.message, ev.turns, signal) : await repairPlan(reply.plan, e.message, ev.turns, signal);
-          if (!fixed) throw e;
-          plan = fixed.plan; extra = [fixed.ev];
+        // A plan that fails validation may get repair turns, at most ONE of each kind and never a loop (owner decisions):
+        //  - shape (a field too long, markup, a missing field): no tools, every evidence object must come back identical;
+        //  - route (the start route proven by a non-route file): tools, only start_route + its evidence may change;
+        //  - steps (one or more steps' evidence missing, invalid or unverified): tools, only the named steps may change
+        //    (find verified evidence, rewrite them to what the source shows, or remove them).
+        // A repaired plan is validated in full again; a different problem may then use its own (unused) repair kind.
+        // Off-app routes, "never read the source" and anything else are never repaired.
+        let plan, raw = reply.plan, turns = ev.turns;
+        const extra = [], tried = [], used = new Set();
+        for (;;) {
+          try { plan = validatePlan(raw, { turns }); break; }
+          catch (e) {
+            const kind = !(e instanceof PolicyError) ? null : e.code === 'invalid_plan' ? 'shape' : e.code === 'ungrounded' && e.scope === 'route' ? 'route' : e.code === 'ungrounded' && e.scope === 'steps' ? 'steps' : null;
+            if (!kind || used.has(kind) || signal.aborted) { Object.assign(e, { rejected: raw, repairEvidence: tried, repairsTried: [...used] }); throw e; }
+            used.add(kind);
+            const fixed = kind === 'route' ? await repairRoute(raw, e.message, signal) : kind === 'steps' ? await repairSteps(raw, e.steps, signal) : await repairPlan(raw, e.message, signal);
+            if (fixed?.ev) tried.push(fixed.ev);
+            if (!fixed?.raw) { Object.assign(e, { rejected: raw, repairEvidence: tried, repairsTried: [...used] }); throw e; }
+            extra.push(fixed.ev); raw = fixed.raw;
+            if (kind !== 'shape') turns = (turns || 0) + (fixed.ev.turns || 0);
+          }
         }
         const planVersion = planVersionOf(plan, [ev, ...extra]);
         if (extra.length) ev.repaired = true;
         return finish(id, opId, withEvidence((x) => {
           if (extra.length) x.modelEvidence = [...x.modelEvidence, ...extra].slice(-50);
-          x.state = 'awaiting_approval'; x.error = null; x.plan = plan; x.planVersion = planVersion; x.planEvidence = ev;
+          x.state = 'awaiting_approval'; x.error = null; x.rejectedPlan = null; x.plan = plan; x.planVersion = planVersion; x.planEvidence = ev;
           x.messages.push({ role: 'assistant', kind: 'plan', text: 'Here is the plan. Check the steps and narration, choose the settings, then approve it to start the capture in Hadrius Academy.', at: now() });
           x.progress = { phase: 'Waiting for your approval', steps: plan.steps.map((s) => ({ id: s.id, instruction: s.instruction, status: 'pending' })) };
           pushEvent(x, now(), { kind: 'phase', message: 'Waiting for your approval' });
@@ -279,37 +288,45 @@ export function createMotionChat(deps) {
       }
     } catch (e) {
       if (!(e instanceof PolicyError)) throw e;
-      const why = e.code === 'invalid_route' ? `it named a page outside the Hadrius app (${e.message})` : e.code === 'ungrounded' ? `it could not be proven from the source code (${e.message})` : `its answer was not usable (${e.message})`;
-      return finish(id, opId, withEvidence(failWith(`Nothing was planned: ${why}. Add detail and send it again.`, e.code)));
+      const repairEv = Array.isArray(e.repairEvidence) ? e.repairEvidence : [];
+      const steps = e.scope === 'steps' && Array.isArray(e.steps) ? e.steps : null;
+      const why = e.code === 'invalid_route' ? `it named a page outside the Hadrius app (${e.message})`
+        : steps ? `${e.message}${(e.repairsTried || []).includes('steps') ? `, even after Claude was asked to check ${steps.length === 1 ? 'it' : 'them'} in the code again` : ''}`
+        : e.code === 'ungrounded' ? `it could not be proven from the source code (${e.message})` : `its answer was not usable (${e.message})`;
+      const sentence = steps ? `Nothing was planned: ${why}. Add detail about ${steps.length === 1 ? 'that step' : 'those steps'} and send it again.` : `Nothing was planned: ${why}. Add detail and send it again.`;
+      // The rejected plan itself is kept on the chat (sanitized, size-capped) so a failure can be read afterwards.
+      const rejectedPlan = reply?.kind === 'plan' ? rejectedPlanOf(e.rejected ?? reply.plan ?? null, e, now()) : null;
+      return finish(id, opId, withEvidence((x) => {
+        x.modelEvidence = [...x.modelEvidence, ...repairEv].slice(-50);
+        if (rejectedPlan) x.rejectedPlan = rejectedPlan;
+        failWith(sentence, e.code)(x);
+        if (steps) x.error.steps = steps.slice(0, 30).map((st) => ({ n: st.n, id: st.id, instruction: String(st.instruction || st.label || '').slice(0, 400), problem: String(st.problem || '').slice(0, 200) }));
+      }));
     }
     return finish(id, opId, withEvidence(failWith('Nothing was planned: Claude\'s answer was not understood. Send the request again.', 'invalid_reply')));
   }
 
   const evidenceKey = (p) => JSON.stringify([p?.start_route_evidence ?? null, ...(Array.isArray(p?.steps) ? p.steps : []).map((st) => [st?.id ?? null, st?.evidence ?? null])]);
+  // Every repair turn answers { raw, ev } (raw: the repaired plan JSON for the caller to validate in full, or null when
+  // the answer is not usable) or null when no answer came back. ev is always recorded; only ev.ok answers are used.
+  async function repairTurn(prompt, purpose, tools, signal, accept) {
+    let meta = null, text;
+    try { text = await ask(prompt, { signal, onMeta: (m) => { meta = m; }, tools, purpose }); }
+    catch { return null; }
+    const rev = modelEvidence(purpose, meta, now());
+    if (!rev.ok) return { raw: null, ev: rev };
+    let r; try { r = extractJson(String(text || '')); } catch { return { raw: null, ev: rev }; }
+    return { raw: r?.kind === 'plan' && accept(r.plan) ? r.plan : null, ev: rev };
+  }
   // The start route must be proven by apps/hadrius-app/pages/** or a next.config.js rewrite; Claude sometimes cites the
   // sidebar config or the src/ component instead. One grounded turn (same tools, same strict model) may replace ONLY the
   // start route and its evidence; every step and its evidence must come back unchanged.
   const stepsKey = (p) => JSON.stringify((Array.isArray(p?.steps) ? p.steps : []).map((st) => [st?.id ?? null, st?.evidence ?? null, st?.narration ?? null, st?.label ?? null]));
-  async function repairRoute(raw, problem, turns, signal) {
-    let meta = null, text;
-    try { text = await ask(routeRepairPrompt(raw, problem), { signal, onMeta: (m) => { meta = m; }, tools: true, purpose: 'plan-route' }); }
-    catch { return null; }
-    const rev = modelEvidence('plan-route', meta, now());
-    if (!rev.ok) return null;
-    let r; try { r = extractJson(String(text || '')); } catch { return null; }
-    if (r?.kind !== 'plan' || stepsKey(r.plan) !== stepsKey(raw)) return null;
-    try { return { plan: validatePlan(r.plan, { turns: (turns || 0) + (rev.turns || 0) }), ev: rev }; } catch { return null; }
-  }
-  async function repairPlan(raw, problem, turns, signal) {
-    let meta = null, text;
-    try { text = await ask(planRepairPrompt(raw, problem), { signal, onMeta: (m) => { meta = m; }, tools: false, purpose: 'plan-repair' }); }
-    catch { return null; }
-    const rev = modelEvidence('plan-repair', meta, now());
-    if (!rev.ok) return null;
-    let r; try { r = extractJson(String(text || '')); } catch { return null; }
-    if (r?.kind !== 'plan' || evidenceKey(r.plan) !== evidenceKey(raw)) return null;
-    try { return { plan: validatePlan(r.plan, { turns }), ev: rev }; } catch { return null; }
-  }
+  const repairRoute = (raw, problem, signal) => repairTurn(routeRepairPrompt(raw, problem), 'plan-route', true, signal, (p) => stepsKey(p) === stepsKey(raw));
+  const repairPlan = (raw, problem, signal) => repairTurn(planRepairPrompt(raw, problem), 'plan-repair', false, signal, (p) => evidenceKey(p) === evidenceKey(raw));
+  // Steps whose evidence could not be verified: one grounded turn (same tools as the route repair) naming exactly those
+  // steps; stepRepairProblem proves nothing else changed (other steps, title, module, start route and its evidence...).
+  const repairSteps = (raw, steps, signal) => repairTurn(stepRepairPrompt(raw, steps), 'plan-step-repair', true, signal, (p) => stepRepairProblem(raw, p, steps.map((st) => st.id)) === null);
 
   // ---------- approved: capture in Academy, then build with M2 ----------
   async function produce(id, opId, signal) {

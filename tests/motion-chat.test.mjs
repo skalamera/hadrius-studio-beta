@@ -339,6 +339,174 @@ test('a start route proven by a non-route file gets one grounded route repair; s
   }
 });
 
+// The reported failure (chat c36e74a622873): a five-step plan whose step 5 evidence came back verified:false.
+function campaignPlan() {
+  const p = plan({ title: 'Send an attestation campaign' });
+  const ev = (line, quote) => ({ verified: true, file: 'apps/hadrius-app/src/pages/coreloop/attestations/Campaigns.tsx', startLine: line, endLine: line + 1, quote });
+  p.steps = [
+    { id: 'p01', instruction: 'Open the attestation campaigns.', label: '', action: 'navigate', route: '/marketing', narration: 'Start on the campaigns list.', caption: 'Campaigns', evidence: ev(10, '<PageTitle>Campaigns</PageTitle>') },
+    { id: 'p02', instruction: 'Click New campaign.', label: 'New campaign', action: 'click', route: '', narration: 'Click New campaign.', caption: 'New campaign', evidence: ev(20, '<Button>New campaign</Button>') },
+    { id: 'p03', instruction: 'Type a campaign name.', label: 'Name', action: 'type', route: '', narration: 'Name the campaign.', caption: 'Name it', evidence: ev(30, '<Input label="Name" />') },
+    { id: 'p04', instruction: 'Pick the recipients.', label: 'Recipients', action: 'select', route: '', narration: 'Choose who receives it.', caption: 'Recipients', evidence: ev(40, '<Select label="Recipients" />') },
+    { id: 'p05', instruction: 'Click "Send campaign"', label: 'Send campaign', action: 'click', route: '', narration: 'Send the campaign.', caption: 'Send', evidence: { ...ev(50, '<Button>Send campaign</Button>'), verified: false } },
+  ];
+  return p;
+}
+const fixedStep5 = () => { const p = campaignPlan(); p.steps[4].evidence = { ...p.steps[4].evidence, verified: true, file: 'apps/hadrius-app/src/pages/coreloop/attestations/SendDialog.tsx', startLine: 77, endLine: 78 }; return p; };
+const journal = (h, id) => JSON.parse(fs.readFileSync(path.join(h.root, 'out', '_motion', '_chats', id, 'chat.json'), 'utf8'));
+const stepsData = (prompt) => JSON.parse(prompt.match(/\nSTEPS_DATA\n([\s\S]*?)\nEND_STEPS_DATA/)[1]);
+
+test('an ungrounded step gets ONE grounded step repair (tools, strict model); fixed evidence -> plan ready', async (t) => {
+  const h = await harness(t);
+  h.replies.push({ text: planReply(campaignPlan()) }, { text: planReply(fixedStep5()), meta: { model: 'claude-opus-5-5', turns: 5 } });
+  const a = await h.call('POST', '/motion/chat', { message: 'How to send an attestation campaign', requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+  assert.equal(g.state, 'awaiting_approval', JSON.stringify(g.error));
+  assert.equal(h.asks.length, 2);
+  assert.deepEqual([h.asks[1].opts.purpose, h.asks[1].opts.tools], ['plan-step-repair', true]);
+  const data = stepsData(h.asks[1].prompt);
+  assert.deepEqual(data.map((s) => [s.step, s.id, s.instruction, s.label]), [[5, 'p05', 'Click "Send campaign"', 'Send campaign']]);
+  assert.equal(data[0].evidence.verified, false);
+  assert.match(data[0].problem, /not verified in the source/);
+  assert.equal(g.plan.steps[4].evidence.file, 'apps/hadrius-app/src/pages/coreloop/attestations/SendDialog.tsx');
+  assert.deepEqual(g.plan.steps.slice(0, 4), validatedSteps(campaignPlan()).slice(0, 4), 'the other steps are untouched');
+  assert.deepEqual(g.modelEvidence.map((e) => [e.purpose, e.ok]), [['plan', true], ['plan-step-repair', true]]);
+  assert.equal(g.rejectedPlan, null);
+});
+const validatedSteps = (p) => p.steps.map((s) => ({ id: s.id, instruction: s.instruction, label: s.label, action: s.action, route: s.route, narration: s.narration, caption: s.caption, evidence: { verified: true, file: s.evidence.file, startLine: s.evidence.startLine, endLine: s.evidence.endLine, quote: s.evidence.quote } }));
+
+test('a step repair may rewrite or remove the named step, never touch another step, add steps or change the plan', async (t) => {
+  // removing the named step is accepted
+  {
+    const h = await harness(t);
+    const removed = campaignPlan(); removed.steps.splice(4, 1);
+    h.replies.push({ text: planReply(campaignPlan()) }, { text: planReply(removed) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+    assert.equal(g.state, 'awaiting_approval', JSON.stringify(g.error));
+    assert.deepEqual(g.plan.steps.map((s) => s.id), ['p01', 'p02', 'p03', 'p04']);
+    assert.equal(h.asks.length, 2);
+  }
+  // rewriting the named step to what the source shows (new label + verified quote) is accepted
+  {
+    const h = await harness(t);
+    const rewritten = campaignPlan();
+    Object.assign(rewritten.steps[4], { instruction: 'Click Send now.', label: 'Send now', narration: 'Click Send now.', caption: 'Send now', evidence: { verified: true, file: 'apps/hadrius-app/src/pages/coreloop/attestations/SendDialog.tsx', startLine: 90, endLine: 90, quote: '<Button>Send now</Button>' } });
+    h.replies.push({ text: planReply(campaignPlan()) }, { text: planReply(rewritten) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+    assert.equal(g.state, 'awaiting_approval', JSON.stringify(g.error));
+    assert.equal(g.plan.steps[4].label, 'Send now');
+  }
+  // refused: another step changed, a step added, a step renumbered, the title changed, the named step's route changed
+  const mutations = {
+    'another step changed': (p) => { p.steps[1].narration = 'Something else.'; },
+    'a new step': (p) => { p.steps.push({ ...structuredClone(p.steps[4]), id: 'p06' }); },
+    'renumbered': (p) => { p.steps.splice(3, 1); p.steps[3].id = 'p04'; },
+    'an unnamed step removed': (p) => { p.steps.splice(1, 1); },
+    'the title': (p) => { p.title = 'Another title'; },
+    'the start route evidence': (p) => { p.start_route_evidence = { ...p.start_route_evidence, startLine: 3, endLine: 3 }; },
+    'the named step route': (p) => { p.steps[4].route = '/marketing'; },
+  };
+  for (const [what, mutate] of Object.entries(mutations)) {
+    const h = await harness(t);
+    const bad = fixedStep5(); mutate(bad);
+    h.replies.push({ text: planReply(campaignPlan()) }, { text: planReply(bad) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+    assert.equal(g.state, 'failed', what);
+    assert.equal(g.error.code, 'ungrounded', what);
+    assert.match(g.error.message, /^Nothing was planned: step 5 \('Click "Send campaign"'\) could not be confirmed in the app's code/, what);
+    assert.equal(h.asks.length, 2, `${what}: one repair turn, no loop`);
+    assert.equal(g.plan, null);
+  }
+});
+
+test('a step repair that is still ungrounded fails naming the step; the rejected plan is kept on the chat', async (t) => {
+  const h = await harness(t);
+  h.replies.push({ text: planReply(campaignPlan()) }, { text: planReply(campaignPlan()) }, { text: planReply(fixedStep5()) });
+  const a = await h.call('POST', '/motion/chat', { message: 'How to send an attestation campaign', requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('failed'));
+  assert.equal(h.asks.length, 2, 'one step repair, never a second');
+  assert.equal(g.error.code, 'ungrounded');
+  assert.equal(g.error.message, 'Nothing was planned: step 5 (\'Click "Send campaign"\') could not be confirmed in the app\'s code (its evidence was not verified in the source), even after Claude was asked to check it in the code again. Add detail about that step and send it again.');
+  assert.deepEqual(g.error.steps, [{ n: 5, id: 'p05', instruction: 'Click "Send campaign"', problem: 'its evidence was not verified in the source' }]);
+  for (const r of [g.rejectedPlan, journal(h, g.id).rejectedPlan]) {
+    assert.equal(r.code, 'ungrounded');
+    assert.deepEqual(r.ungrounded.map((u) => u.id), ['p05']);
+    assert.deepEqual(r.steps.map((s) => s.id), ['p01', 'p02', 'p03', 'p04', 'p05']);
+    assert.deepEqual(Object.keys(r.steps[4]).sort(), ['action', 'evidence', 'id', 'instruction', 'label']);
+    assert.equal(r.steps[4].evidence.verified, false);
+    assert.equal(r.steps[4].instruction, 'Click "Send campaign"');
+    assert.ok(JSON.stringify(r).length < 64 * 1024);
+  }
+  assert.deepEqual(g.modelEvidence.map((e) => [e.purpose, e.ok]), [['plan', true], ['plan-step-repair', true]]);
+  // several ungrounded steps are named together, in one repair turn
+  const h2 = await harness(t);
+  const two = campaignPlan(); two.steps[1].evidence = { ...two.steps[1].evidence, quote: 'nothing here' };
+  h2.replies.push({ text: planReply(two) }, { text: planReply(two) });
+  const b = await h2.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+  const g2 = await h2.until(b.body.id, h2.stateIs('failed'));
+  assert.equal(h2.asks.length, 2);
+  assert.deepEqual(stepsData(h2.asks[1].prompt).map((s) => s.id), ['p02', 'p05']);
+  assert.match(g2.error.message, /^Nothing was planned: steps 2 \('Click New campaign\.'\) and 5 \('Click "Send campaign"'\) could not be confirmed in the app's code, even after Claude was asked to check them/);
+  assert.deepEqual(g2.error.steps.map((s) => s.n), [2, 5]);
+});
+
+test('a step repair from another model is refused and recorded; nothing is used', async (t) => {
+  const h = await harness(t);
+  h.replies.push({ text: planReply(campaignPlan()) }, { text: planReply(fixedStep5()), meta: { model: 'claude-sonnet-5', turns: 5 } });
+  const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('failed'));
+  assert.equal(h.asks.length, 2);
+  assert.equal(g.plan, null);
+  assert.match(g.error.message, /step 5 \('Click "Send campaign"'\)/);
+  assert.deepEqual(g.modelEvidence.map((e) => [e.purpose, e.actual, e.ok]), [['plan', 'claude-opus-5-5', true], ['plan-step-repair', 'claude-sonnet-5', false]]);
+  assert.equal(g.rejectedPlan.steps[4].evidence.verified, false);
+});
+
+test('repairs combine: route then steps, shape then steps, at most one turn of each kind', async (t) => {
+  const badRoute = (p) => { p.start_route_evidence = { ...p.start_route_evidence, file: 'apps/hadrius-app/src/config/nav.ts' }; return p; };
+  // route repair (only the route changes) -> step repair -> ready
+  {
+    const h = await harness(t);
+    h.replies.push({ text: planReply(badRoute(campaignPlan())) }, { text: planReply(campaignPlan()) }, { text: planReply(fixedStep5()) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+    assert.equal(g.state, 'awaiting_approval', JSON.stringify(g.error));
+    assert.deepEqual(h.asks.map((x) => [x.opts.purpose, x.opts.tools]), [['plan', true], ['plan-route', true], ['plan-step-repair', true]]);
+    assert.deepEqual(g.modelEvidence.map((e) => e.purpose), ['plan', 'plan-route', 'plan-step-repair']);
+  }
+  // shape repair (evidence identical) -> step repair -> ready
+  {
+    const h = await harness(t);
+    const shape = campaignPlan(); shape.steps[0].caption = 'x '.repeat(150);
+    h.replies.push({ text: planReply(shape) }, { text: planReply(campaignPlan()) }, { text: planReply(fixedStep5()) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+    assert.equal(g.state, 'awaiting_approval', JSON.stringify(g.error));
+    assert.deepEqual(h.asks.map((x) => [x.opts.purpose, x.opts.tools]), [['plan', true], ['plan-repair', false], ['plan-step-repair', true]]);
+  }
+  // a step repair that breaks the route again is not repaired a second time
+  {
+    const h = await harness(t);
+    h.replies.push({ text: planReply(badRoute(campaignPlan())) }, { text: planReply(campaignPlan()) }, { text: planReply(badRoute(fixedStep5())) }, { text: planReply(fixedStep5()) });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('failed'));
+    assert.equal(h.asks.length, 3, 'the step repair changed the route, so it was refused; no fourth turn');
+    assert.equal(g.error.code, 'ungrounded');
+  }
+  // never read the source (one turn): no repair at all
+  {
+    const h = await harness(t);
+    h.replies.push({ text: planReply(campaignPlan()), meta: { model: 'claude-opus-5-5', turns: 1 } });
+    const a = await h.call('POST', '/motion/chat', { message: 'Make a video.', requestId: rid() });
+    const g = await h.until(a.body.id, h.stateIs('failed'));
+    assert.equal(h.asks.length, 1);
+    assert.match(g.error.message, /without reading the source code/);
+  }
+});
+
 test('approve -> Academy capture -> M2 build (narrate:false, approved lines) -> ready draft in the shared review', async (t) => {
   const h = await harness(t);
   const g = await toApproval(h);

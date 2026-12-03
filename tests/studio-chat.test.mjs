@@ -334,6 +334,33 @@ test('cancel, interrupted and failed: the sentence and a way to continue', async
   assert.deepEqual(env.errors, []);
 });
 
+test('an unconfirmed plan step: the error box names the step and its instruction as text, never markup', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => window.studioChat && !document.querySelector('#svCreate').hidden);
+  await studio.fill('#ccText', 'How to send an attestation campaign');
+  await studio.click('#ccSend');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  const instruction = `Click "Send campaign" ${EVIL}`;
+  const c = bridge.last;
+  c.state = 'failed';
+  c.error = { code: 'ungrounded', message: `Nothing was planned: step 5 ('${instruction}') could not be confirmed in the app's code (its evidence was not verified in the source), even after Claude was asked to check it in the code again. Add detail about that step and send it again.`,
+    steps: [{ n: 5, id: 'p05', instruction, problem: 'its evidence was not verified in the source' }] };
+  c.updatedAt = new Date().toISOString(); c.events.push({ seq: ++c.seq, at: c.updatedAt, kind: 'state', stepId: null, message: c.error.message, status: 'failed' });
+  await until(studio, () => document.querySelector('#ccLog .cc-err .cc-unproven li'));
+  const box = await studio.evaluate(() => ({ items: [...document.querySelectorAll('#ccLog .cc-err .cc-unproven li')].map((li) => li.textContent), instr: document.querySelector('#ccLog .cc-err .cc-unproven-instr').textContent,
+    imgs: document.querySelectorAll('#ccLog img:not(.cc-claude-mark)').length, msg: document.querySelector('#ccLog .cc-err p').textContent }));
+  assert.deepEqual(box.items, [`Step 5: ${instruction}`]);
+  assert.equal(box.instr, instruction);
+  assert.equal(box.imgs, 0, 'the instruction is text, not markup');
+  assert.match(box.msg, /^Nothing was planned: step 5 \('Click "Send campaign"/);
+  assert.equal(await studio.evaluate(() => window.__xss), undefined);
+  assert.match(await text(studio, '#ccLog .cc-err'), /Send a message to continue/);
+  assert.equal(await studio.locator('#ccSend').isDisabled(), false);
+  await shots(studio, 'unconfirmed-step');
+  assert.deepEqual(env.errors, []);
+});
+
 test('older bridge without the chat routes: a plain sentence, nothing breaks', async (t) => {
   const bridge = fakeBridge(); bridge.old = true;
   const env = await launch(t, bridge);

@@ -407,6 +407,18 @@
       if (['failed', 'interrupted', 'cancelled'].includes(c.state)) {
         const box = el('div', `cc-msg ${c.state === 'cancelled' ? 'cc-sys' : 'cc-err'}`);
         box.append(el('p', '', c.error?.message || (c.state === 'cancelled' ? 'Cancelled. Nothing was published.' : 'This stopped without saying why. Nothing was published.')));
+        // The plan steps Claude could not confirm in the app's code, by number and instruction (text only, never markup).
+        const unproven = Array.isArray(c.error?.steps) ? c.error.steps.filter((s) => s && (s.instruction || s.id)).slice(0, 10) : [];
+        if (unproven.length) {
+          const ul = el('ul', 'cc-unproven');
+          ul.setAttribute('aria-label', 'Steps that could not be confirmed in the app\'s code');
+          for (const s of unproven) {
+            const li = el('li', '');
+            li.append(el('strong', '', `Step ${Number.isSafeInteger(s.n) ? s.n : s.id}: `), el('span', 'cc-unproven-instr', String(s.instruction || s.id)));
+            ul.append(li);
+          }
+          box.append(ul);
+        }
         box.append(el('p', 'cc-hint', c.state === 'cancelled' ? 'Send a message to start a new conversation.' : 'Send a message to continue: add detail, or ask Claude to try again.'));
         items.push(box);
       }

@@ -21,7 +21,8 @@ export const DRAW_UNAVAILABLE = 'This screen could not be captured, and drawing 
 export const drawingPhase = (n) => `Screen ${n} could not be reached in Academy — drawing it from the app's code`;
 
 export class PolicyError extends Error {
-  constructor(code, message) { super(message); this.code = code; }
+  // extra: { scope: 'route' | 'steps', steps: [ungrounded step reports] } when the problem is only grounding.
+  constructor(code, message, extra = null) { super(message); this.code = code; if (extra) Object.assign(this, extra); }
 }
 const no = (code, message) => { throw new PolicyError(code, message); };
 
@@ -104,6 +105,17 @@ function evidenceOf(e, what) {
   return { verified: true, file, startLine: e.startLine, endLine: e.endLine, quote };
 }
 
+// "step 5 ('Click \"Send campaign\"') could not be confirmed in the app's code (its evidence was not verified in the
+// source)"; several steps are listed (up to three by name). Instructions are plain text (never markup) and shortened.
+const quoteOf = (t) => { const x = String(t ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim(); return x.length > 100 ? `${x.slice(0, 99).replace(/\s+\S*$/, '')}…` : x; };
+export function stepsSentence(steps) {
+  const named = steps.slice(0, 3).map((s) => `${s.n} ('${quoteOf(s.instruction || s.label || s.id)}')`);
+  const more = steps.length > 3 ? ` and ${steps.length - 3} more` : '';
+  const list = named.length === 1 ? named[0] : `${named.slice(0, -1).join(', ')}${more ? ', ' : ' and '}${named.at(-1)}${more}`;
+  const why = steps.length === 1 ? ` (${steps[0].problem})` : '';
+  return `step${steps.length > 1 ? 's' : ''} ${list} could not be confirmed in the app's code${why}`;
+}
+
 // Shape + grounding. `meta.turns` > 1 is the only CLI evidence that the model read the source at all (supplementary).
 // Returns the normalized plan with a server-computed `grounding`. Throws PolicyError (code invalid_plan | ungrounded).
 export function validatePlan(raw, { turns = null } = {}) {
@@ -121,10 +133,16 @@ export function validatePlan(raw, { turns = null } = {}) {
   if (!plan.start_route) no('invalid_route', 'the start route is not a relative Hadrius app path');
   if (!Array.isArray(raw.prerequisites) || raw.prerequisites.length > 12) no('invalid_plan', 'the prerequisites are not a short list');
   plan.prerequisites = raw.prerequisites.map((p, i) => clip(p, 300, `prerequisite ${i + 1}`));
-  plan.start_route_evidence = evidenceOf(raw.start_route_evidence, 'the start route');
-  if (!/^apps\/hadrius-app\/(pages\/|next\.config\.js$)/.test(plan.start_route_evidence.file)) no('ungrounded', 'the start route is not proven by a route file');
+  try {
+    plan.start_route_evidence = evidenceOf(raw.start_route_evidence, 'the start route');
+    if (!/^apps\/hadrius-app\/(pages\/|next\.config\.js$)/.test(plan.start_route_evidence.file)) no('ungrounded', 'the start route is not proven by a route file');
+  } catch (e) { if (e instanceof PolicyError) e.scope = 'route'; throw e; }
   if (!Array.isArray(raw.steps) || raw.steps.length < 1 || raw.steps.length > 30) no('invalid_plan', 'the plan needs between 1 and 30 steps');
   const ids = new Set();
+  // A step whose evidence is missing, invalid, unverified or does not contain its label is collected (every such step,
+  // not only the first) and reported once all shape checks passed, so the caller can ask for ONE grounded repair of
+  // exactly those steps (tools/motion-chat.mjs repairSteps).
+  const ungrounded = [];
   for (const [i, s] of raw.steps.entries()) {
     const what = `step ${i + 1}`;
     if (!s || typeof s !== 'object' || Array.isArray(s)) no('invalid_plan', `${what} is not an object`);
@@ -137,17 +155,87 @@ export function validatePlan(raw, { turns = null } = {}) {
       id: s.id, instruction: clip(s.instruction, 400, `${what}'s instruction`), label: typeof s.label === 'string' ? str(s.label, 200, `${what}'s label`, { empty: true }) : '',
       action, route, narration: typeof s.narration === 'string' ? str(s.narration, 600, `${what}'s narration`, { empty: true }) : '',
       caption: typeof s.caption === 'string' ? str(s.caption, 200, `${what}'s caption`, { empty: true }) : '',
-      evidence: evidenceOf(s.evidence, what),
+      evidence: null,
     };
-    if (step.label && !step.evidence.quote.toLowerCase().includes(step.label.toLowerCase())) no('ungrounded', `${what}'s label "${step.label.slice(0, 60)}" is not in its quoted source`);
+    try {
+      step.evidence = evidenceOf(s.evidence, 'its evidence');
+      if (step.label && !step.evidence.quote.toLowerCase().includes(step.label.toLowerCase())) no('ungrounded', `its label "${step.label.slice(0, 60)}" is not in its quoted source`);
+    } catch (e) {
+      if (!(e instanceof PolicyError)) throw e;
+      ungrounded.push({ n: i + 1, id: s.id, instruction: step.instruction, label: step.label, problem: e.message });
+    }
     plan.steps.push(step);
   }
   if (!plan.steps.some((s) => s.narration)) no('invalid_plan', 'the plan has no narration to approve');
   if (turns !== null && !(turns > 1)) no('ungrounded', 'Claude answered without reading the source code');
-  const g = assessGrounding({ steps: plan.steps.map((s) => ({ instruction: s.instruction, evidence: s.evidence })), confidence: 'high' });
-  if (g.unverified.length) no('ungrounded', `${g.unverified.length} step(s) are not proven in the source`);
-  plan.grounding = { verified: true, steps: g.totalSteps, turns, routeFile: plan.start_route_evidence.file };
+  if (!ungrounded.length) {
+    const g = assessGrounding({ steps: plan.steps.map((s) => ({ instruction: s.instruction, evidence: s.evidence })), confidence: 'high' });
+    for (const u of g.unverified) { const s = plan.steps[u.step - 1]; ungrounded.push({ n: u.step, id: s.id, instruction: s.instruction, label: s.label, problem: 'its evidence was not verified in the source' }); }
+  }
+  if (ungrounded.length) throw new PolicyError('ungrounded', stepsSentence(ungrounded), { scope: 'steps', steps: ungrounded });
+  plan.grounding = { verified: true, steps: plan.steps.length, turns, routeFile: plan.start_route_evidence.file };
   return plan;
+}
+
+// The proof that a step repair (stepRepairPrompt) changed ONLY the named steps: every top-level field except steps is
+// identical (canonical JSON, so key order alone does not count), the step ids are the original ids in the original order
+// with only named ones possibly removed (no additions, no renumbering), every other step is identical, and a named step
+// that stays keeps its id and route and changes only instruction/label/action/narration/caption/evidence.
+// Returns null when the repair is acceptable, else a short reason.
+const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
+const sameCanon = (a, b) => JSON.stringify(canon(a ?? null)) === JSON.stringify(canon(b ?? null));
+const STEP_REPAIRABLE = new Set(['instruction', 'label', 'action', 'narration', 'caption', 'evidence']);
+export function stepRepairProblem(original, repaired, namedIds) {
+  const named = new Set(namedIds);
+  if (!repaired || typeof repaired !== 'object' || Array.isArray(repaired)) return 'the answer is not a plan';
+  const keys = new Set([...Object.keys(original || {}), ...Object.keys(repaired)]);
+  keys.delete('steps');
+  for (const k of keys) if (!sameCanon(original?.[k], repaired[k])) return `its ${k} changed`;
+  const was = Array.isArray(original?.steps) ? original.steps : [], now = Array.isArray(repaired.steps) ? repaired.steps : null;
+  if (!now) return 'it has no steps';
+  const byId = new Map(was.map((s) => [s?.id, s]));
+  let j = 0;
+  for (const s of now) {
+    const id = s?.id;
+    if (!byId.has(id)) return 'it added or renumbered a step';
+    while (j < was.length && was[j]?.id !== id) { if (!named.has(was[j]?.id)) return `step ${was[j]?.id} was removed or moved`; j++; }
+    if (j >= was.length) return 'it reordered the steps';
+    const orig = was[j]; j++;
+    if (!named.has(id)) { if (!sameCanon(orig, s)) return `step ${id} changed`; continue; }
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return `step ${id} is not an object`;
+    for (const k of new Set([...Object.keys(orig || {}), ...Object.keys(s)])) {
+      if (!STEP_REPAIRABLE.has(k) && !sameCanon(orig?.[k], s[k])) return `step ${id}'s ${k} changed`;
+    }
+  }
+  for (; j < was.length; j++) if (!named.has(was[j]?.id)) return `step ${was[j]?.id} was removed`;
+  return null;
+}
+
+// What is kept of a rejected plan on the chat (chat.rejectedPlan), so a failure can be read later: plain, size-capped
+// text only (never the whole raw answer). err: the PolicyError it was rejected with.
+export const REJECTED_PLAN_MAX = 64 * 1024;
+export function rejectedPlanOf(raw, err, at) {
+  const txt = (v, max) => (typeof v === 'string' ? v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max) : null);
+  const int = (v) => (Number.isSafeInteger(v) ? v : null);
+  const ev = (e) => (e && typeof e === 'object' && !Array.isArray(e)
+    ? { verified: typeof e.verified === 'boolean' ? e.verified : null, file: txt(e.file, 300), startLine: int(e.startLine), endLine: int(e.endLine), quote: txt(e.quote, 500), ...(typeof e.reason === 'string' ? { reason: txt(e.reason, 300) } : {}) }
+    : null);
+  const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {
+    at, code: typeof err?.code === 'string' ? err.code : 'rejected', message: txt(String(err?.message || ''), 2000) || '',
+    ungrounded: Array.isArray(err?.steps) ? err.steps.map((s) => ({ n: int(s.n), id: txt(s.id, 20), problem: txt(s.problem, 300) })).slice(0, 30) : [],
+    title: txt(p.title, 300), start_route: txt(p.start_route, 300), start_route_evidence: ev(p.start_route_evidence),
+    steps: (Array.isArray(p.steps) ? p.steps : []).slice(0, 40).map((s) => (s && typeof s === 'object' && !Array.isArray(s)
+      ? { id: txt(s.id, 20), instruction: txt(s.instruction, 600), label: txt(s.label, 300), action: txt(s.action, 40), evidence: ev(s.evidence) }
+      : { id: null, instruction: null, label: null, action: null, evidence: null })),
+    truncated: false,
+  };
+  // Size cap: drop quotes first, then trailing steps.
+  const size = () => Buffer.byteLength(JSON.stringify(out));
+  if (size() > REJECTED_PLAN_MAX) { out.truncated = true; for (const s of out.steps) if (s.evidence) s.evidence.quote = s.evidence.quote ? s.evidence.quote.slice(0, 80) : s.evidence.quote; }
+  while (size() > REJECTED_PLAN_MAX && out.steps.length) { out.truncated = true; out.steps.pop(); }
+  if (size() > REJECTED_PLAN_MAX) { out.message = out.message.slice(0, 200); out.title = null; }
+  return out;
 }
 
 // Clarifying questions: one to three short questions.
