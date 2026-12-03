@@ -806,5 +806,17 @@
     }
   }
 
-  window.studioChat = { start, describe, get state() { return cs.chat; }, get slideEntries() { return sc.entries; } };
+  // A draft was saved under a new name and is reopened as that saved video (a new review): its slide-chat history moves
+  // with it (the same-review rename in syncProject only covers a review that stays open).
+  async function projectRenamed(from, to) {
+    if (!from || !to || from === to) return;
+    const all = await slideStore();
+    const moved = [...(all[to] || []), ...(sc.project === from ? sc.entries : all[from] || [])];
+    for (const e of moved) e.projectId = to;
+    delete all[from];
+    if (sc.project === from || sc.project === to) { sc.project = to; sc.entries = moved; sc.sig = ''; } else all[to] = moved.slice(-40);
+    if (sc.project === to) saveSlides(); else keep(SLIDES, all);
+    paintSlides();
+  }
+  window.studioChat = { start, describe, projectRenamed, get state() { return cs.chat; }, get slideEntries() { return sc.entries; } };
 })();

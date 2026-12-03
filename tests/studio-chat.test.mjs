@@ -81,7 +81,7 @@ function fakeBridge() {
     if (p0 === '/version') return { body: { ok: true, version: '0.1.0+7.abcdef0' } };
     if (p0 === '/pylon/articles') return { body: { ok: true, modules: {} } };
     if (!p0.startsWith('/motion')) return { status: 503, body: { ok: false, error: 'offline' } };
-    if (p0 === '/motion') return { body: { ok: true, enabled: s.enabled, items: [] } };
+    if (p0 === '/motion') return { body: { ok: true, enabled: s.enabled, items: [], job: s.savedAs && (s.savePolls || 0) <= 3 ? { name: 'Demo', status: 'rendering', phase: 'Rendering', frames: { done: 120 * (s.savePolls || 1), total: 480 } } : { status: 'idle' } } };
     if (!s.enabled) return { body: { ok: true, enabled: false } };
     const parts = p0.split('/').slice(2);
     if (parts[0] === 'chat' || (parts[1] === 'slides' && parts[3] === 'chat')) {
@@ -138,11 +138,18 @@ function fakeBridge() {
       Object.assign(c, { projectId: parts[0], sceneId: parts[2], projectRevision: p.revision, projectVersion: p.version, progress: { phase: 'Asking Claude about this slide', steps: [] } });
       return { status: 202, body: { ok: true, chatId: c.id, revision: 1, state: 'thinking', projectId: parts[0], sceneId: parts[2], projectRevision: p.revision, projectVersion: p.version } };
     }
+    if (p0 === '/motion/open' && method === 'GET' && !url.searchParams.get('name')) return { body: { ok: true, enabled: true, items: [] } };
+    if (p0 === '/motion/open' && s.savedAs) return { body: method === 'GET' ? { ok: true, outcome: 'ready', name: s.savedAs } : { ok: true, outcome: 'opened', id: s.savedAs, sentence: 'The Motion project of this video is on this Mac.' } };
+    if (s.savedAs && parts[0] === s.savedAs && parts[1] === 'revoice-all') return { body: { ok: true, voice: A, locked: null, voices: [] } };
     const [id, action] = parts;
     if (action === 'preview') return { type: 'text/html', body: '<!doctype html><title>Silent preview fixture</title>' };
     if (action === 'img') return { type: 'image/png', raw: PNG };
     // Save on this Mac: the draft is renamed to its title; the draft id then redirects to the saved name.
-    if (id === DRAFT && s.savedAs && method === 'GET' && !action) return { body: { ok: true, redirect: s.savedAs } };
+    if (id === DRAFT && s.savedAs && method === 'GET' && !action) {
+      // the first polls while saving show the render running (frames from GET /motion), then the redirect
+      if ((s.savePolls = (s.savePolls || 0) + 1) <= 3) return { body: { ...s.project, save: { operationId: 'op-save', status: 'running', phase: 'Rendering' } } };
+      return { body: { ok: true, redirect: s.savedAs } };
+    }
     if (id === DRAFT && action === 'save') { s.savedAs = 'Demo'; return { body: { ok: true, operationId: body.operationId || 'op-save', save: { operationId: body.operationId || 'op-save', status: 'running' } } }; }
     if (s.savedAs && id === s.savedAs && method === 'GET' && !action) return { body: { ...s.project, id: s.savedAs, video: { ...s.project.video, kind: 'saved' } } };
     if (id !== DRAFT) return { status: 404, body: { ok: false, error: 'not found' } };
@@ -656,9 +663,15 @@ test('Editor slide chat history: moves with a draft saved under a new name, and 
   await until(studio, () => /Changed: highlight, zoom/.test(document.querySelector('#scLog').textContent));
   assert.equal(await studio.evaluate(() => window.__xss), undefined);
   assert.deepEqual(await env.sw.evaluate(async () => Object.keys((await chrome.storage.local.get('studioSlideChats')).studioSlideChats)), [DRAFT]);
-  // Save on this Mac renames the draft to "Demo"
-  await studio.evaluate(() => window.studioCurrentReview().save());
-  await until(studio, () => window.studioCurrentReview()?.id === 'Demo');
+  // Save on this Mac renames the draft to "Demo": the render progress shows (bar + frames), then the saved video opens in
+  // the Editor like one opened from the Library (Render/Publish…, no second "Save on this Mac").
+  await studio.evaluate(() => { window.__saveCard = []; new MutationObserver(() => { const c = document.querySelector('#edDraftSave'); if (c && !c.hidden) window.__saveCard.push(document.querySelector('#edDraftPhase').textContent); }).observe(document.body, { subtree: true, attributes: true, childList: true, characterData: true }); });
+  await studio.evaluate(() => { window.studioCurrentReview().save(); });
+  await until(studio, () => window.studioCurrentReview()?.id === 'Demo' && document.querySelector('#edOpen').dataset.mode === 'edit');
+  assert.ok((await studio.evaluate(() => window.__saveCard)).some((x) => /Rendering · \d+ of 480 frames/.test(x)), 'the save showed the render progress');
+  assert.equal(await studio.locator('#edDraftSave').isVisible(), false);
+  assert.equal(await studio.locator('#edPublish').isVisible(), true);
+  assert.equal(await studio.locator('[data-rv=save]:visible').count(), 0, 'no second Save on this Mac');
   await until(studio, () => document.querySelectorAll('#scLog .cc-msg').length === 2);
   for (let i = 0; i < 20; i++) { const keys = await env.sw.evaluate(async () => Object.keys((await chrome.storage.local.get('studioSlideChats')).studioSlideChats || {})); if (keys.join() === 'Demo') break; await sleep(250); }
   const store = await env.sw.evaluate(async () => (await chrome.storage.local.get('studioSlideChats')).studioSlideChats);

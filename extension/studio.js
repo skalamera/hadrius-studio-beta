@@ -86,10 +86,39 @@ async function openDraft(id) {
   history.replaceState(null, '', `#editor=${encodeURIComponent(id)}`);
   const done = (to) => { sv.draft = null; $('#edOpen').hidden = true; show(to); };
   sv.draft = await window.StudioReview.mount($('#edReview'), { ...window.studioReviewLayout(), id, mode: 'draft',
-    onSaved: (savedId) => { history.replaceState(null, '', `#editor=${encodeURIComponent(savedId)}`); toast(`Saved on this Mac as ${savedId}. Nothing was published.`); },
+    onSaving: (g) => draftSaveProgress(g),
+    // Saved: the draft is now a saved video. Open it in the Editor like one opened from the Library (rendered video,
+    // Render, Publish…), so there is no second "Save on this Mac" to wonder about.
+    onSaved: (savedId) => {
+      draftSaveProgress(null);
+      history.replaceState(null, '', `#editor=${encodeURIComponent(savedId)}`);
+      toast(`Saved on this Mac as ${savedId}. Nothing was published.`);
+      setTimeout(async () => {
+        try { await window.studioChat?.projectRenamed?.(id, savedId); } catch (_) { /* the history is a convenience */ }
+        if (window.studioEdit?.enabled) window.studioEdit.open(savedId);
+      }, 0);
+    },
     onDismiss: () => { done('create'); toast('The draft was dismissed. Your recording was not deleted.'); },
     onClose: () => done('library') });
   return sv.draft;
+}
+// A draft's Save renders the video: the same bar and "phase · N of M frames" line as Render in the Editor. The render
+// job is read from GET /motion (the save renders under the video's saved name, not the draft id). g = null hides it.
+let draftSaveFrames = 0;
+function draftSaveProgress(g) {
+  const card = $('#edDraftSave');
+  if (!card) return;
+  if (!g) { card.hidden = true; draftSaveFrames++; return; }
+  card.hidden = false;
+  const tick = ++draftSaveFrames;
+  const phase = g.save?.phase || 'Rendering';
+  fetch(`${BRIDGE}/motion`, { cache: 'no-store' }).then((r) => r.json()).then((d) => {
+    if (tick !== draftSaveFrames || card.hidden) return;
+    const j = d?.job || {}, f = j.status === 'rendering' ? j.frames : null;
+    const n = (x) => Number(x || 0).toLocaleString('en-US');
+    $('#edDraftPhase').textContent = [j.status === 'rendering' ? j.phase || phase : phase, f?.total ? `${n(f.done)} of ${n(f.total)} frames` : ''].filter(Boolean).join(' · ');
+    $('#edDraftFill').style.width = f?.total ? `${Math.round((f.done / f.total) * 100)}%` : '5%';
+  }).catch(() => { if (tick === draftSaveFrames) $('#edDraftPhase').textContent = phase; });
 }
 // The recording is in the draft now, so the side panel's list is cleared (PANEL_CLEAR, as the panel's own review did on
 // close), unless a newer recording has started since: only the recording this draft was built from is cleared.

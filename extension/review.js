@@ -358,6 +358,7 @@
         });
       } catch { /* the reason is on screen */ } finally {
         saving = false; setBusy(''); paint();
+        try { opts.onSaving?.(null); } catch (_) { /* host display only */ }
         if (nameError && !disposed) q('titleText').focus();   // the name to change is the title
       }
       return saved;
@@ -371,6 +372,7 @@
         let g;
         try { g = await call(P()); } catch (e) { if (e.network) continue; say(e.message); return; }
         if (disposed) return;
+        try { opts.onSaving?.(g); } catch (_) { /* the host's progress display only */ }
         if (g.redirect) {
           let saved;
           try { saved = await call(`/motion/${enc(g.redirect)}`); } catch (e) { say(`The video was saved as ${g.redirect}, but it could not be opened here: ${e.message}`); return; }
