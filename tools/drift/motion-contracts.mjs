@@ -50,6 +50,9 @@ export const MOTION_HOLD_CODES = Object.freeze([
   'motion_narration_review_unverified', 'motion_narration_mapping_invalid', 'motion_voice_unproven', 'motion_voice_credits_unavailable',
   'motion_voice_allowance_exceeded', 'motion_voice_spend_unresolved', 'motion_narration_audio_unproved', 'motion_take_format_mismatch',
   'motion_transcript_failed', 'motion_asr_unavailable', 'motion_candidate_not_reproducible',
+  // M7 extension C: drawn unreachable screens, added/removed/reordered slides, features removed from the app
+  'motion_feature_removed', 'motion_unreachable_unconfirmed', 'motion_draw_limit', 'motion_draw_failed', 'motion_structure_unproved',
+  'motion_added_step_unreviewed',
 ]);
 /** Owner decision 2026-12-03: every probe/control/candidate render uses exactly this many workers (2 workers differed). */
 export const MOTION_WORKERS = 4;
@@ -230,6 +233,7 @@ export function validateMotionRelease(rel) {
   } else check(rel.output === 'video', 'motion_job_binding_mismatch', 'release.pylon is null but output includes an article');
   check(isObj(rel.narration), 'motion_missing_field', 'release.narration');
   if (rel.narration.mode === 'visual-only') strictKeys(rel.narration, ['mode'], [], 'release.narration');
+  else if (rel.narration.mode === 'structure') validateStructureNarration(rel.narration);
   else if (rel.narration.mode === 'same-intent') {
     strictKeys(rel.narration, ['mode', 'changes'], ['textReplacements'], 'release.narration');
     check(Array.isArray(rel.narration.changes) && rel.narration.changes.length > 0, 'motion_missing_field', 'release.narration.changes');
@@ -242,6 +246,34 @@ export function validateMotionRelease(rel) {
   } else hold('motion_invalid_field', 'release.narration.mode');
   validateReleaseArticleText(rel);
   return rel;
+}
+
+// -------------------------------------------------------------------------------------------- structure (M7 ext C)
+// A structure repair (slides drawn / added / cut / moved) binds, in release.narration:
+//   { mode:'structure', changes:[{sceneId, oldSha256, newSha256, proofSha256}],   article-text edits per slide (old/new
+//                                                                                  text hashes; '' = no text, e.g. a cut line)
+//     structure:{ ops:[{op, sceneId, ...}], drawn:[sceneId], order:[sceneId] },     the certified plan
+//     textReplacements?:[{sceneId, old, new}] }                                     new may be '' (a cut line)
+export const STRUCTURE_OPS = Object.freeze(['draw', 'insert', 'remove', 'move', 'retime']);
+const EMPTY_SHA = sha256(Buffer.from('', 'utf8'));
+function validateStructureNarration(n) {
+  strictKeys(n, ['mode', 'changes', 'structure'], ['textReplacements'], 'release.narration');
+  check(Array.isArray(n.changes), 'motion_missing_field', 'release.narration.changes');
+  const ids = new Set();
+  for (const [i, c] of n.changes.entries()) {
+    strictKeys(c, ['sceneId', 'oldSha256', 'newSha256', 'proofSha256'], [], `release.narration.changes[${i}]`);
+    check(/^s\d+$/.test(c.sceneId) && !ids.has(c.sceneId), 'motion_invalid_field', `release.narration.changes[${i}].sceneId`); ids.add(c.sceneId);
+    for (const k of ['oldSha256', 'newSha256', 'proofSha256']) assertSha256(c[k], `release.narration.changes[${i}].${k}`);
+    check(c.oldSha256 !== c.newSha256 && c.oldSha256 !== EMPTY_SHA, 'motion_invalid_field', `release.narration.changes[${i}] does not change existing text`);
+  }
+  strictKeys(n.structure, ['ops', 'drawn', 'order'], [], 'release.narration.structure');
+  check(Array.isArray(n.structure.ops) && n.structure.ops.length > 0, 'motion_missing_field', 'release.narration.structure.ops');
+  for (const [i, o] of n.structure.ops.entries()) {
+    check(isObj(o) && STRUCTURE_OPS.includes(o.op) && /^s\d+$/.test(o.sceneId || ''), 'motion_invalid_field', `release.narration.structure.ops[${i}]`);
+  }
+  check(Array.isArray(n.structure.drawn) && n.structure.drawn.every((s) => /^s\d+$/.test(s)), 'motion_invalid_field', 'release.narration.structure.drawn');
+  check(Array.isArray(n.structure.order) && n.structure.order.length > 0 && new Set(n.structure.order).size === n.structure.order.length
+    && n.structure.order.every((s) => /^s\d+$/.test(s)), 'motion_invalid_field', 'release.narration.structure.order');
 }
 
 // -------------------------------------------------------------------------------------------- article text (M7 ext A)
@@ -257,13 +289,14 @@ export function validateMotionRelease(rel) {
 // A visual-only release never carries article text changes.
 /** Text -> the bytes it has inside an HTML text node (what the article must contain verbatim). */
 export const articleTextForm = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-export function validateNarrationTextReplacements(list, where = 'textReplacements') {
+export function validateNarrationTextReplacements(list, where = 'textReplacements', { allowRemoval = false } = {}) {
   check(Array.isArray(list), 'motion_invalid_field', where);
   const seen = new Set();
   for (const [i, r] of list.entries()) {
     strictKeys(r, ['sceneId', 'old', 'new'], [], `${where}[${i}]`);
     check(typeof r.sceneId === 'string' && /^s\d+$/.test(r.sceneId), 'motion_invalid_field', `${where}[${i}].sceneId`);
-    check(typeof r.old === 'string' && r.old.trim().length > 0 && typeof r.new === 'string' && r.new.trim().length > 0, 'motion_invalid_field', `${where}[${i}] text`);
+    // A structure repair may remove a cut slide's sentence from the article (new = ''); a narration repair never does.
+    check(typeof r.old === 'string' && r.old.trim().length > 0 && typeof r.new === 'string' && (r.new.trim().length > 0 || (allowRemoval && r.new === '')), 'motion_invalid_field', `${where}[${i}] text`);
     check(r.old !== r.new, 'motion_invalid_field', `${where}[${i}] does not change the text`);
     check(!seen.has(r.sceneId), 'motion_invalid_field', `${where} repeats ${r.sceneId}`); seen.add(r.sceneId);
   }
@@ -272,7 +305,7 @@ export function validateNarrationTextReplacements(list, where = 'textReplacement
 function validateReleaseArticleText(rel) {
   const reps = rel.narration.textReplacements;
   if (reps !== undefined) {
-    validateNarrationTextReplacements(reps, 'release.narration.textReplacements');
+    validateNarrationTextReplacements(reps, 'release.narration.textReplacements', { allowRemoval: rel.narration.mode === 'structure' });
     for (const r of reps) {
       const c = rel.narration.changes.find((x) => x.sceneId === r.sceneId);
       check(c && sha256(Buffer.from(r.old, 'utf8')) === c.oldSha256 && sha256(Buffer.from(r.new, 'utf8')) === c.newSha256, 'motion_job_binding_mismatch',
@@ -342,7 +375,7 @@ export function validateMotionCertificate(cert, { mode = 'visual-only' } = {}) {
   // control: baseline reproduction under the approved policy
   check(isObj(cert.control), 'motion_certificate_evidence_missing', 'certificate.control');
   check(MOTION_POLICIES.includes(cert.control.policy), 'motion_policy_unapproved', `certificate.control.policy=${String(cert.control.policy)}`);
-  // A narration repair (P9) changes the length: its control is compared over the PUBLISHED video's frames.
+  // A narration (P9) or structure (ext C) repair changes the length: its control is compared over the PUBLISHED video's frames.
   const controlTotal = mode === 'visual-only' ? total : cert.control.framesCompared;
   check(Number.isSafeInteger(controlTotal) && controlTotal > 0, 'motion_control_not_baseline', 'certificate.control.framesCompared');
   check(cert.control.framesCompared === controlTotal && cert.control.framesEqual === controlTotal && cert.control.timestampsEqual === true

@@ -160,12 +160,16 @@ What happens with the setting on:
 real *Add a new employee in the People directory* video, slides s10/s11), `motion_structure_mismatch`,
 `motion_narration_repair_unsupported`, `motion_target_move_unsupported`, `motion_drawn_change_unproved`,
 `motion_control_not_baseline`, `motion_library_unavailable`, `motion_article_state_unavailable`,
-`motion_baseline_stale`, `motion_release_stale`, `motion_project_edited`. Holds stay out of the human queue.
+`motion_baseline_stale`, `motion_release_stale`, `motion_project_edited`, ext C: `motion_feature_removed` (with the
+explicit Slack sentence), `motion_unreachable_unconfirmed`, `motion_draw_limit`, `motion_draw_failed`,
+`motion_structure_unproved`, `motion_added_step_unreviewed`. Holds stay out of the human queue.
 
 **Not supported (held):** Spanish videos
-(`motion_localized_baseline_mapping_required`), structural changes (added/removed/reordered slides),
-moving a highlight, and drawn slides — they are reported `drawn, not checked` and never repaired. A drawn
-slide on the same page as a changed slide makes the existing selection policy route the video to a person.
+(`motion_localized_baseline_mapping_required`), moving a highlight, a narration rewrite in the same job as a
+structure change, and slides that were drawn in Studio — they are reported `drawn, not checked` and never
+repaired from a capture. A drawn slide on the same page as a changed slide makes the existing selection policy
+route the video to a person. Still held on purpose: control render mismatch, no ElevenLabs credits/allowance,
+Pylon/Drive changed after certification, a feature removed from the app (below).
 Article videos repair like video-only ones once the feed supplies the article (`deps.motion.articleState` /
 the feed's `articleState`); without it they hold `motion_article_state_unavailable`. A Drive-link article (no
 `<video>`) keeps its body; narration text in such an article is not updated (held).
@@ -203,7 +207,53 @@ same intent, the Motion adapter repairs it instead of holding:
    another published take, FAKE ASR; ~10 min). A real run needs a confirmed ElevenLabs allowance + the cached offline
    ASR model; neither was used.
 
-Tests (synthetic only): `tests/drift/motion-automation.test.mjs`, `motion-publish-drift.test.mjs`,
+**Drawn screens, added / cut / moved slides, removed features (ext C, `motion-structure.mjs`; same gate, still dark).**
+1. *Unreachable vs removed* (`decideReach`, evidence only). A captured slide whose step drift could not reach today
+   (weekly capture: `target_unverified`, `not_captured`, a timeout, a stuck click; never a mutation-guard
+   `needs_fixture` stop) is checked against read-only frontend evidence (`deps.frontend` → page files and
+   `git grep -F` of the control's label at the deployed and the recording-time commit; `mirrorFrontendEvidence`
+   over the drift mirror). **Removed** = a source fact (the route's page file, or the control's label, existed when
+   the video was recorded and is gone now) AND a live fact (404, redirected away, navigation entry gone, control
+   missing). **Unreachable** = the page exists today and the label is in the source (or never was: a data label such
+   as a date or a record name). Anything else (no source evidence, a redirect while the page exists, source says gone
+   but the live app does not) holds `motion_unreachable_unconfirmed`: a screen that may be gone is never drawn.
+2. *Feature removed*: never drawn; the video holds `motion_feature_removed` and the hold row carries the evidence and
+   `slackText` built by `slack.mjs` (`featureRemovedLine` / `featureRemovedMessage`, built, never posted here):
+   `Feature removed: <what> no longer exists in the app (<evidence>) — this video may need to be retired or re-recorded.`
+3. *Draw instead of hold* (`planDraws`, `drawSlide`): each unreachable slide is drawn with Record with Claude's
+   generator (`tools/motion-chat-drawn.mjs drawScreen`; strict claude-opus-5-5 --effort high runner injected as
+   `deps.ask`, never defaulted: without it a draw holds `motion_draw_failed`), grounded on the nearest OTHER captured
+   slides, `drawnBefore` = neighbouring drawn slides (matching style), "Drawn, not captured", generic sample rows,
+   lucide icons, Satoshi. changesState rule (`motion-chat-policy changesState` on the recorded action + control label):
+   a stuck step that changes data is drawn with every later slide. At most 6 drawn slides per video (Studio-drawn
+   ones count), else `motion_draw_limit`. The drawing is fitted through M2 (`renderer/motion_drift.py`, its target
+   box = the highlight; untargeted steps keep no box); the slide keeps its narration, take and length; its script
+   step becomes inert (`drawn:true, capture:false`). Drawn slides are listed on the Approve card / Slack text
+   (`structureSummary` → `details.motion.structure`).
+4. *Added / cut / moved slides* (`structureFromFlow`, `validateStructurePlan`, `buildStructureSpec/Script`): input is
+   drift's flow comparison in the prepared selection (`video.repair.structure.flow`: today's slide order, new steps
+   with their capture or a reason to draw, and a reviewed line `{text, proof}` from the classic narration review —
+   `motion_added_step_unreviewed` otherwise). A new slide lasts its take + 1.9 s rounded UP to 0.1 s and is voiced
+   with `motion_voice_drift` (published voice, allowance + balance first, journaled); a cut slide is removed; moved
+   slides move. Timing rule: every slide keeping its own timing must move by whole 0.1 s steps; one that would land
+   off that grid is a changed ("moved") slide, and when slides after a changed slide would land off it, that changed
+   slide is lengthened by < 0.1 s (`retime`, e.g. the slide after a cut). Script steps are renumbered in slide order.
+5. *Certificate* (`certifyMotionStructureResult`, mode `structure`): exact control; the candidate spec/script must equal
+   the published ones + exactly the bound plan rebuilt from the retained, re-hashed drawings/fits/takes; derived
+   scene map (`deriveStructureMap`): every slide that kept picture, take and own timing is pixel-identical (lossless
+   frozen-player frames) at its whole-frame offset, except the first camera/pointer/highlight hand-off of a slide whose
+   neighbour changed (player.html `prevStep`); decoded prefix before the first change exact; soundtrack reproduced bit
+   for bit (`motion_drift_qa.py audio` structure mode: unchanged takes byte-identical, unchanged lines sample-identical
+   at their own new positions, cut lines gone, new takes in the neighbours' format/loudness); offline ASR hears every
+   line, new lines, and none of a cut line's own words; independent re-render decodes equal. Release
+   `narration:{mode:'structure', structure:{ops, drawn, order}, changes, textReplacements?}`. *Article*: a cut slide's
+   sentence is removed and a new line is appended after the previous slide's sentence, only where verbatim once
+   (motion-article occurrence binding, removal allowed only in structure mode); moved sentences are not reordered
+   (listed on the card). Local proof: `node tools/drift/motion-structure-dryrun.mjs --name <video> --out
+   out/drift-runs/motion-structure-dryrun-<id>` (cases a unreachable→drawn, b cut, c added, d reordered, e feature
+   removed, tamper; synthetic findings, FAKE drawing model / voice / ASR; ~20-25 min; intermediates pruned).
+
+Tests (synthetic only): `tests/drift/motion-draw.test.mjs`, `motion-structure.test.mjs`, `tests/drift/motion-automation.test.mjs`, `motion-publish-drift.test.mjs`,
 `motion-e2e.test.mjs` (detection → repair → certificate → approval → publish → promotion → next run sees
 no change → Undo; also an article video, live and draft, fed through the bridge feed), `motion-article.test.mjs`
 (article patch, text replacements, feed, live check/executor refusals, publish + exact Undo), `motion-narration.test.mjs`

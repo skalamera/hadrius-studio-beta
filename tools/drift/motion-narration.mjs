@@ -360,7 +360,7 @@ export const narrationDefaultDeps = (repo) => ({
 });
 
 // ------------------------------------------------------------------------------------------- render
-function copyCandidateProject(snap, from, dest, { repo }) {
+export function copyCandidateProject(snap, from, dest, { repo }) {
   // A fresh render root of the frozen inputs, then the candidate's own project files on top (new takes/slides/captures,
   // spec, script, costs); nothing outside the project differs.
   const root = buildRenderRoot(snap, dest, { repo });

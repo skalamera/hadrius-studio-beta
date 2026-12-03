@@ -25,6 +25,7 @@ import { motionHoldMessage, holdStatus, coverageText } from './motion-holds.mjs'
 import { sharedFingerprint, libraryScriptFor } from '../motion-script.mjs';
 import { rendererIdentity } from '../motion-publish.mjs';
 import { motionArticlePatch } from './motion-article.mjs';
+import { featureRemovedLine } from './slack.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const check = (ok, code, detail) => { if (!ok) hold(code, detail); };
@@ -33,14 +34,43 @@ const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const writeJson = (p, v) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(v, null, 1) + '\n', { flag: 'wx' }); };
 export const MOTION_AUTOMATION_VERSION = 'weekly-motion-repairs-v1';
 /** The QA/renderer-orchestration sources a retained Motion result was certified by; any change forces a fresh render. */
-export const MOTION_QA_FILES = Object.freeze(['motion-qa.mjs', 'motion-scope.mjs', 'motion-contracts.mjs', 'motion-render-repairs.mjs', 'motion-patch.mjs', 'motion-inputs.mjs', 'motion-automation.mjs', 'motion-article.mjs', 'motion-narration.mjs']);
+export const MOTION_QA_FILES = Object.freeze(['motion-qa.mjs', 'motion-scope.mjs', 'motion-contracts.mjs', 'motion-render-repairs.mjs', 'motion-patch.mjs', 'motion-inputs.mjs', 'motion-automation.mjs', 'motion-article.mjs', 'motion-narration.mjs', 'motion-structure.mjs']);
 export const motionQaVersion = () => sha256(canon(MOTION_QA_FILES.map((f) => [f, hashFile(path.join(HERE, f))])));
 
 /** A row for a held Motion video: plain English, never human_required, never no_change. */
 export function holdRow(e, extra = {}) {
   const code = e instanceof MotionHold ? e.code : 'motion_result_invalid';
   const detail = e instanceof MotionHold ? e.detail : String(e?.message || e).slice(0, 300);
-  return { status: holdStatus(code), reason: code, detail, message: motionHoldMessage(code, detail), engine: 'motion', ...extra };
+  // Ext C: a feature removed from the app carries its evidence; the report/Slack text says so explicitly (slack.mjs).
+  const removed = Array.isArray(e?.removed) ? e.removed.map((r) => ({ sceneId: r.sceneId, what: r.what, evidence: r.evidence })) : null;
+  return { status: holdStatus(code), reason: code, detail, message: motionHoldMessage(code, detail), engine: 'motion',
+    ...(removed ? { featureRemoved: removed, slackText: removed.map(featureRemovedLine).join('\n') } : {}), ...extra };
+}
+
+/**
+ * Ext C: the structure part of a Motion repair, or null. Unreachable captured slides (weekly capture evidence +
+ * read-only frontend evidence from deps.frontend) are drawn (planDraws: removed feature / unproven -> hold), and an
+ * approved flow comparison in the prepared selection (video.repair.structure.flow, with each new step's capture and
+ * reviewed line) adds / cuts / moves slides. Nothing is drawn, voiced or rendered here.
+ */
+export async function motionStructurePlan({ snap, job, video, detection = null, frontend = null }) {
+  const flow = video?.repair?.structure ?? null;
+  const st = await import('./motion-structure.mjs');
+  let reach = st.reachFromJob({ snap, job, detection, frontend: null });
+  if (Object.keys(reach).length && frontend) reach = st.reachFromJob({ snap, job, detection, frontend: typeof frontend === 'function' ? await frontend() : frontend });
+  if (!Object.keys(reach).length && !flow) return null;
+  const draws = Object.keys(reach).length ? st.planDraws({ snap, reach }) : { draw: [] };
+  const plan = { draw: draws.draw };
+  if (flow) {
+    const slides = snap.spec.scenes.filter((s) => s.type === 'step').map((s) => s.id);
+    const ops = st.structureFromFlow({ published: slides, flow: flow.flow });
+    if (ops.remove.length) plan.remove = ops.remove;
+    if (ops.insert.length) plan.insert = ops.insert;
+    if (ops.moved.length) plan.order = ops.order;
+  }
+  if (!plan.draw.length && !plan.remove && !plan.insert && !plan.order) return null;
+  if (!plan.draw.length) delete plan.draw;
+  return { plan, reach };
 }
 
 function localMotionEvidence(repo, name) {
@@ -112,9 +142,9 @@ export async function readBoundArticle({ spec, shared, baseline, articleState = 
  * body with ONE video-src hole plus, when an approved narration repair supplies textReplacements, the occurrence-bound
  * article text changes (motion-article.mjs). An article with pending edits or in review holds.
  */
-export function articleBinding({ article, articleId, driveFileId, textReplacements = [] }) {
+export function articleBinding({ article, articleId, driveFileId, textReplacements = [], allowRemoval = false }) {
   if (!article) return null;
-  const b = motionArticlePatch(article, driveFileId, { textReplacements });
+  const b = motionArticlePatch(article, driveFileId, { textReplacements, allowRemoval });
   check(!b.pendingDraft && !b.pendingReview, 'motion_article_shape', 'the Pylon article has unpublished edits or a review');
   return { articleId: String(articleId ?? b.articleId), baseBodySha256: b.bodySha256, published: b.published, pendingReview: false, patchSha256: b.patchSha256, mode: b.mode, textChanges: b.textChanges };
 }
@@ -198,19 +228,26 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
       const nar = video?.repair?.actions?.some((a) => a.newNarration != null || a.narrationChange) ? await import('./motion-narration.mjs') : null;
       const narration = nar ? nar.narrationFromPrepared({ job, repair: video.repair, snap, detection: ctx.detection }) : [];
       const bound = nar ? nar.validateNarrationChanges({ snap, narration }) : [];
-      const changes = motionChangesFromPrepared({ job, repair: video?.repair, snap, detection: ctx.detection, allowNarration: bound.length > 0 });
-      validateMotionPatch({ baselineSpec: snap.spec, baselineScript: snap.script, scenes: snap.scenes, changes });     // before any render
+      // Ext C: unreachable slides drawn / approved added, cut or moved slides (holds on a removed feature or unproven reach).
+      // Read lazily: only when a captured slide could not be reached (local mirror objects only; never a fetch).
+      const frontend = async () => (typeof deps.frontend === 'function' ? deps.frontend({ name, job, snap })
+        : deps.frontend === null ? null : (await import('./motion-structure.mjs')).defaultFrontendEvidence({ job, repo }));
+      const structure = await motionStructurePlan({ snap, job, video, detection: ctx.detection, frontend });
+      const hasActions = (video?.repair?.actions || []).length > 0 || (video?.repair?.extended || []).length > 0;
+      const changes = structure && !hasActions ? [] : motionChangesFromPrepared({ job, repair: video?.repair, snap, detection: ctx.detection, allowNarration: bound.length > 0 });
+      if (changes.length) validateMotionPatch({ baselineSpec: snap.spec, baselineScript: snap.script, scenes: snap.scenes, changes });     // before any render
       const article = await readBoundArticle({ spec: snap.spec, shared, baseline: snap.baseline, articleState: deps.articleState || null });
       const pylon = articleBinding({ article, articleId: shared?.pylonArticleId, driveFileId: snap.baseline.drive?.fileId });
       check(typeof snap.baseline.drive?.revisionId === 'string' && snap.baseline.drive.revisionId, 'motion_baseline_invalid', 'baseline.drive.revisionId');
-      const preparationJob = path.join(preparationDir, name, 'job.json');
-      const release = { selectionInputHash: selection.inputHash, preparationHash: fs.existsSync(preparationJob) ? hashFile(preparationJob) : sha256(canon(video)),
+      const preparationJob = path.join(preparationDir || '', name, 'job.json');
+      const release = { selectionInputHash: selection.inputHash, preparationHash: fs.existsSync(preparationJob) ? hashFile(preparationJob) : sha256(canon(video ?? null)),
         sharedFingerprint: sharedFingerprint(shared), localScriptSha256: sha256(snap.scriptBytes),
         drive: { fileId: snap.baseline.drive.fileId, baseRevisionId: snap.baseline.drive.revisionId, baseMd5: snap.baseline.mp4.md5 }, pylon };
       let current = null; try { current = rendererIdentity(repo); } catch { current = null; }
       const cacheKey = motionCacheKey({ baselineSha256: snap.baselineSha256, inputHash: sha256(canon(snap.assets.map((a) => [a.path, a.sha256]))),
         selectionHash: selection.inputHash, preparationHash: release.preparationHash, reviewHash: sha256(canon(reviewRows || [])),
-        repairPlanKey: sha256(canon({ changes: changes.map((c) => [c.sceneId, c.raw.sha256]), release, ...(bound.length ? { narration: bound.map((b) => [b.sceneId, b.oldSha256, b.newSha256, b.proofSha256]) } : {}) })),
+        repairPlanKey: sha256(canon({ changes: changes.map((c) => [c.sceneId, c.raw.sha256]), release, ...(bound.length ? { narration: bound.map((b) => [b.sceneId, b.oldSha256, b.newSha256, b.proofSha256]) } : {}),
+          ...(structure ? { structure: structure.plan } : {}) })),
         profileSha256: sha256(canon({ workers: MOTION_WORKERS, policy: 'exact', published: snap.baseline.renderer.sha256, current })), qaSourceSha256: qaVersion });
       const index = path.join(stateRoot, 'result-index', inputKey, `${name}.motion.json`);
       const prior = fs.existsSync(index) ? loadMotionResult(readJson(index).path, { cacheKey, qaVersion }) : null;
@@ -219,15 +256,17 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
       while (fs.existsSync(out)) out = path.join(stateRoot, 'results', inputKey, name, `motion-${cacheKey.slice(0, 16)}-retry-${n++}`);
       counts.renders++;
       const r = await render({ repo, name, changes, out, workers: MOTION_WORKERS,
-        ...(bound.length ? { narration, voiceCharacters: deps.voiceCharacters ?? 0, voiceJournal: path.join(stateRoot, 'motion-voice', name, 'voice-journal.json') } : {}) }, await depsFor());
+        ...(bound.length ? { narration, voiceCharacters: deps.voiceCharacters ?? 0, voiceJournal: path.join(stateRoot, 'motion-voice', name, 'voice-journal.json') } : {}),
+        ...(structure ? { structure: structure.plan, reach: structure.reach, voiceCharacters: deps.voiceCharacters ?? 0, voiceJournal: path.join(stateRoot, 'motion-voice', name, 'voice-journal.json') } : {}) }, await depsFor());
       if (r.status !== 'rendered') hold(r.holdCode || 'motion_probe_render_failed', r.holdDetail || null);
       // An approved narration repair hands over the exact old/new narration text (contract: motion-contracts
       // articleTextForm); the article gets the same words where it contains the old ones verbatim, exactly once.
       const reps = r.narration?.textReplacements;
       if (Array.isArray(reps) && reps.length) {
         validateNarrationTextReplacements(reps, 'render.narration.textReplacements');
-        if (article) release.pylon = articleBinding({ article, articleId: shared?.pylonArticleId, driveFileId: snap.baseline.drive?.fileId, textReplacements: reps });
+        if (article) release.pylon = articleBinding({ article, articleId: shared?.pylonArticleId, driveFileId: snap.baseline.drive?.fileId, textReplacements: reps, allowRemoval: r.mode === 'structure' });
       }
+      if (r.mode === 'structure' && r.article?.notes?.length) base.articleNotes = r.article.notes;
       counts.certifications++;
       const cert = await certify({ repo, name, out, release }, await depsFor());
       const saved = retain({ out, cert, name, cacheKey, qaVersion, inputKey, snap });
@@ -239,7 +278,13 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
       return { ...base, ...holdRow(e) };
     }
   }
-  return { preflight, repair, counts };
+  /** Ext C: does this Motion video need a structure repair (drawn / added / cut / moved) even though routing did not pick it? */
+  async function wantsStructure({ ctx, job, video }) {
+    try { return !!(await motionStructurePlan({ snap: ctx.snap, job, video, detection: ctx.detection, frontend: null }))
+      || Object.keys((await import('./motion-structure.mjs')).reachFromJob({ snap: ctx.snap, job, detection: ctx.detection })).length > 0; }
+    catch (e) { if (e instanceof MotionHold) return true; throw e; }
+  }
+  return { preflight, repair, wantsStructure, counts };
 }
 function writeJsonReplace(p, v) { fs.mkdirSync(path.dirname(p), { recursive: true }); const t = `${p}.tmp`; fs.writeFileSync(t, JSON.stringify(v, null, 1) + '\n'); fs.renameSync(t, p); }
 

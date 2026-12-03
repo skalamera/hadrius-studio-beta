@@ -56,6 +56,13 @@ export const MOTION_HOLD_TEXT = Object.freeze({
   motion_asr_unavailable: 'The offline speech check could not run on this Mac (model or Python missing), so the new narration could not be checked.',
   motion_candidate_not_reproducible: 'Rendering the repaired video again from its certified files did not give the same video, so it could not be proven and was not offered for approval.',
   motion_retime_scope_unproved: 'The new narration changes the length of its slide, and the later slides could not be proven to move unchanged (whole frames, same timing and pictures), so it was held.',
+  // M7 extension C
+  motion_feature_removed: 'A feature this video shows was removed from the app, so drift did not draw or repair it. This video may need to be retired or re-recorded.',
+  motion_unreachable_unconfirmed: 'Drift could not reach a screen of this video, and the evidence does not show whether the feature still exists or was removed from the app. A screen that may be gone is never drawn, so the video was held.',
+  motion_draw_limit: 'More screens of this video could not be reached than drift draws for one video (6), so it was held instead of making most of the video drawn.',
+  motion_draw_failed: 'A screen drift could not reach could not be drawn from the app\'s code (no captured screen to ground it, or the drawing was refused), so the video was held.',
+  motion_structure_unproved: 'The video\'s slides were added, removed or reordered, and the result could not be proven to keep every other slide exactly as published (same picture, timing and narration at its new position), so it was held.',
+  motion_added_step_unreviewed: 'The app has a new step, but its narration was not written and independently confirmed by the narration review, so no new line was voiced and the video was held.',
 });
 
 const GENERIC = 'A check needed to repair or publish this Motion video automatically did not pass, so it was held.';
@@ -80,3 +87,17 @@ export function coverageText(c) {
 }
 
 export const knownHoldCodes = () => MOTION_HOLD_CODES.filter((c) => MOTION_HOLD_TEXT[c]);
+
+// M7 extension C: /** The plain list of drawn / added / cut / moved slides for the Approve card and Slack text. */
+export function structureSummary(release) {
+  const s = release?.narration?.mode === 'structure' ? release.narration.structure : null;
+  if (!s) return null;
+  const by = (op) => s.ops.filter((o) => o.op === op).map((o) => o.sceneId);
+  const parts = [];
+  if (s.drawn.length) parts.push(`Drawn, not captured: slide${s.drawn.length === 1 ? '' : 's'} ${s.drawn.join(', ')} (drift could not reach ${s.drawn.length === 1 ? 'that screen' : 'those screens'} today, so ${s.drawn.length === 1 ? 'it was' : 'they were'} drawn from the app's code and labelled "Drawn, not captured")`);
+  if (by('insert').length) parts.push(`Added: slide${by('insert').length === 1 ? '' : 's'} ${by('insert').join(', ')} (a new step in the app, narrated in the video's own voice)`);
+  if (by('remove').length) parts.push(`Cut: slide${by('remove').length === 1 ? '' : 's'} ${by('remove').join(', ')} (that step is no longer part of the flow)`);
+  if (by('move').length) parts.push(`Moved: slide${by('move').length === 1 ? '' : 's'} ${by('move').join(', ')} (the app's order changed)`);
+  if (by('retime').length) parts.push(`Lengthened by under 0.1 s so later slides start on whole frames: ${by('retime').join(', ')}`);
+  return parts;
+}

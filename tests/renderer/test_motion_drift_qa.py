@@ -111,6 +111,65 @@ class AudioCertificateTest(unittest.TestCase):
         self.hold('motion_narration_mapping_invalid', self.req(base={**self.req()['base'], 'timeline': tb}))
 
 
+@unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'needs local ffmpeg')
+class StructureAudioTest(unittest.TestCase):
+    """M7 ext C. Published: s01, s02, s03 (each a 1.0/1.0/0.8 s line). Candidate: s02 CUT (s03 moves 1.4 s earlier) and a NEW
+    slide s04 after s03 with its own new take. Unchanged lines must be sample-identical at their own new positions."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.base, self.next = self.dir / 'base', self.dir / 'next'
+        for root in (self.base, self.next):
+            (root / 'takes').mkdir(parents=True)
+            tone(root / 'takes' / 's01.mp3', 440, 1.0); tone(root / 'takes' / 's03.mp3', 660, 0.8)
+            subprocess.run(['ffmpeg', '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=110:sample_rate=44100:duration=3', '-ac', '2', str(root / 'music.wav')], check=True)
+        tone(self.base / 'takes' / 's02.mp3', 550, 1.0)
+        tone(self.next / 'takes' / 's04-new.mp3', 520, 1.1)
+        self.spec = {'voiceFilter': '', 'music': 'music.wav', 'bumpers': {'pre': [], 'post': []}, 'fps': 30}
+        self.tb = timeline([scene('s01', 0, 2.0, 'takes/s01.mp3', 1.0), scene('s02', 1.4, 2.0, 'takes/s02.mp3', 1.0), scene('s03', 2.8, 2.0, 'takes/s03.mp3', 0.8)], 4.8)
+        self.tn = timeline([scene('s01', 0, 2.0, 'takes/s01.mp3', 1.0), scene('s03', 1.4, 2.0, 'takes/s03.mp3', 0.8), scene('s04', 2.8, 2.0, 'takes/s04-new.mp3', 1.1)], 4.8)
+        self.pub = q.reproduce_audio(self.tb, self.spec, self.base, self.dir / 'published-mp4')
+        self.cand = q.reproduce_audio(self.tn, self.spec, self.next, self.dir / 'candidate-mp4')
+        self.n = 0
+
+    def req(self, **kw):
+        self.n += 1
+        r = {'out': str(self.dir / f'qa-{self.n}'), 'mixProfileSource': SRC, 'structure': True, 'changed': ['s04'], 'removed': ['s02'], 'shift': {'s01': 0, 's03': -1.4},
+             'takes': {'published': {k: q.sha256_file(self.base / 'takes' / f'{k}.mp3') for k in ('s01', 's02', 's03')}},
+             'base': {'timeline': self.tb, 'spec': self.spec, 'root': str(self.base), 'mp4': str(self.pub)},
+             'next': {'timeline': self.tn, 'spec': self.spec, 'root': str(self.next), 'mp4': str(self.cand)}}
+        r.update(kw)
+        return r
+
+    def test_cut_and_added_lines_are_proven_exactly(self):
+        r = q.certify_motion_audio(self.req())
+        self.assertEqual(r['kind'], 'motion-structure-audio')
+        segs = {s['scene']: s for s in r['voice']['segments']}
+        self.assertTrue(segs['s04']['changed'])
+        self.assertEqual(segs['s03']['publishedStart'] - segs['s03']['candidateStart'], int(1.4 * RATE))
+        self.assertEqual(r['voice']['removed'], ['s02'])
+        self.assertEqual([t['scene'] for t in r['unchangedTakes']], ['s01', 's03'])
+
+    def test_a_cut_slide_must_really_be_gone_and_nothing_else(self):
+        with self.assertRaises(q.MotionHoldError) as e:
+            q.certify_motion_audio(self.req(removed=['s02', 's03']))
+        self.assertEqual(e.exception.code, 'motion_structure_unproved')
+
+    def test_an_added_slide_speaking_an_unvoiced_take_holds(self):
+        with self.assertRaises(q.MotionHoldError) as e:
+            q.certify_motion_audio(self.req(changed=[]))
+        self.assertEqual(e.exception.code, 'motion_structure_unproved')
+
+    def test_a_moved_line_that_sounds_different_holds(self):
+        other = self.dir / 'other'; shutil.copytree(self.next, other)
+        tone(other / 'takes' / 's03.mp3', 700, 0.8)
+        bad = q.reproduce_audio(self.tn, self.spec, other, self.dir / 'tampered-mp4')
+        with self.assertRaises(q.MotionHoldError) as e:
+            q.certify_motion_audio(self.req(next={**self.req()['next'], 'mp4': str(bad)}))
+        self.assertEqual(e.exception.code, 'motion_narration_audio_unproved')
+
+
 class VoiceStemTest(unittest.TestCase):
     def tl(self, starts):
         return {'scenes': [{'id': k, 'voiceAt': v, 'audio': f'{k}.mp3'} for k, v in starts.items()]}
@@ -192,6 +251,14 @@ class TranscriptTest(unittest.TestCase):
 
     def test_transcript_is_bound_to_the_certified_candidate(self):
         self.hold('motion_certificate_evidence_missing', lambda media, wd: self.segs(), candidateSha256='0' * 64)
+
+    def test_structure_mode_cut_line_words_must_not_be_heard_reorder_needs_no_change(self):
+        cut = [{'sceneId': 's09', 'old': 'Every task needs an owner, so assign one.', 'new': ''}]
+        self.assertTrue(self.run_it(lambda media, wd: self.segs(), changed=cut, structure=True)['ok'])
+        self.assertTrue(self.run_it(lambda media, wd: self.segs(), changed=[], structure=True)['ok'])
+        self.hold('motion_noop', lambda media, wd: self.segs(), changed=[])
+        e = self.hold('motion_transcript_failed', lambda media, wd: self.segs({'s05': self.lines[1]['text'] + ' every owner assign'}), changed=cut, structure=True)
+        self.assertIn('s09', str(e))
 
 
 def q_tokens(text):

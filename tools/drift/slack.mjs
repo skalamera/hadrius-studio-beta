@@ -47,6 +47,30 @@ export function stepText(c, { images = true } = {}) {
   return lines.join('\n');
 }
 
+// ---------------------------------------------------------------- M7 ext C: feature removed from the app
+/** One plain sentence per removed feature (owner wording 2026-12-03). r = {what, evidence:[...]}. */
+export const featureRemovedLine = (r) => `Feature removed: ${r.what} no longer exists in the app (${(r.evidence || []).join('; ') || 'evidence in the weekly report'}) — this video may need to be retired or re-recorded.`;
+
+/**
+ * Text for a Motion video HELD because a feature it shows was removed from the app (motion_feature_removed). Pure: it
+ * builds the message, it never posts. No Approve button: nothing was drawn, rendered or changed.
+ * job = {video_name, video_title?, details:{removed:[{sceneId, what, evidence}], links?}}
+ */
+export function featureRemovedMessage(job, { channel = DRIFT_CHANNEL } = {}) {
+  const d = job.details || {}, title = job.video_title || job.video_name;
+  const removed = Array.isArray(d.removed) ? d.removed : [];
+  const lines = removed.map((r) => `• ${r.sceneId ? `Slide ${esc(r.sceneId)}: ` : ''}${esc(featureRemovedLine(r))}`);
+  const links = [link(d.links?.drive, 'Current video (Drive)'), link(d.links?.pylon, 'Pylon article'), link(d.links?.studio, 'Open in Studio')].filter(Boolean);
+  const blocks = [
+    { type: 'header', block_id: 'drift_removed_header', text: { type: 'plain_text', text: trunc(`⚠️ Feature removed: ${title}`, LIMITS.header), emoji: true } },
+    section(`*Video:* \`${esc(job.video_name)}\`${links.length ? `\n${links.join('  ·  ')}` : ''}`, 'drift_removed_head'),
+    section(`*What the weekly check found*\n${lines.join('\n') || '• A feature this video shows was removed from the app.'}`, 'drift_removed_what'),
+    context('Nothing was drawn, rendered or changed: drift never draws a feature that is gone. The published video stays as it is until someone retires it or records it again.', 'drift_removed_note'),
+  ];
+  const text = trunc(removed.length ? removed.map(featureRemovedLine).join('\n') : `Feature removed: ${title} — this video may need to be retired or re-recorded.`, LIMITS.fallbackText);
+  return { channel, text, blocks };
+}
+
 /**
  * Pure Block Kit builder. job = service job ({id, kind, video_name, video_title, details}).
  * Returns {text, blocks, overflow: [thread texts], images: [{step, files:[{path, title}], comment}]}.
@@ -79,7 +103,7 @@ export function buildDriftMessage(job, { channel = DRIFT_CHANNEL, studioUrl = nu
   if (manual && d.rerecordReason?.length) blocks.push(section(`*Why it can't be updated automatically*\n${d.rerecordReason.slice(0, 8).map((r) => `• ${esc(r)}`).join('\n')}\nA person needs to re-record this video. Nothing will change until someone does.`, 'drift_rerecord'));
 
   const preview = !manual && d.preview?.sha256 ? d.preview : null;
-  if (preview && d.motion?.releaseSha256) blocks.push(section(`*Motion release* \`${esc(String(d.motion.releaseSha256).slice(0, 12))}\` (Approve publishes exactly this video and this release)\n• ${esc(d.motion.article || 'No article text changes.')}${d.motion.coverage ? `\n• Checked: ${esc(d.motion.coverage)}` : ''}\n• Everything outside the changed slides is frame-for-frame identical to the published video; the sound is identical.`, 'drift_motion_release'));
+  if (preview && d.motion?.releaseSha256) blocks.push(section(`*Motion release* \`${esc(String(d.motion.releaseSha256).slice(0, 12))}\` (Approve publishes exactly this video and this release)${(d.motion.structure || []).map((x) => `\n• ${esc(x)}`).join('')}\n• ${esc(d.motion.article || 'No article text changes.')}${d.motion.coverage ? `\n• Checked: ${esc(d.motion.coverage)}` : ''}\n• ${d.motion.structure?.length ? 'Every slide that was not drawn, added, cut or moved is frame-for-frame identical to the published video at its new position; unchanged narration is the same recording, sample for sample.' : 'Everything outside the changed slides is frame-for-frame identical to the published video; the sound is identical.'}`, 'drift_motion_release'));
   if (preview) blocks.push(section(`*▶️ Watch before approving:* the complete updated video is the first reply in the thread 🧵. *Approve publishes exactly that file* (sha256 \`${esc(String(preview.sha256).slice(0, 12))}\`), already rendered and automatically checked: unchanged steps, narration and audio verified identical to the current video.`, 'drift_preview'));
   blocks.push({ type: 'divider' });
   blocks.push(section(manual ? `*Steps with evidence (${changes.length})*` : `*Exactly what will change (${changes.length} step${changes.length === 1 ? '' : 's'})*`, 'drift_changes_head'));

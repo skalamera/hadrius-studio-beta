@@ -239,11 +239,12 @@ export function prepareSubmissions({ summary, runDir, names = null, io, prsByNam
         row.verdict=prepJob.verdict??row.verdict;row.assessment=prepAssessment;
         row.automation={status:'automatically_repaired',reason:automatic.reason??null,candidate:automatic.result.candidate,
           sha256:automatic.result.sha256,verification:automatic.result.verification,automaticQa:automatic.result.automaticQa??null,
-          baselineDir:automatic.qa?.baselineDir??null,...(automatic.engine==='motion'?{engine:'motion',result:automatic.result,coverage:automatic.coverage??null}:{})};
+          baselineDir:automatic.qa?.baselineDir??null,...(automatic.engine==='motion'?{engine:'motion',result:automatic.result,coverage:automatic.coverage??null,articleNotes:automatic.articleNotes??null}:{})};
       }else if(automatic?.engine==='motion'&&automatic.status!=='human_required'){
         // A held Motion repair (M7): an operational hold, never a re-record post. Its plain-English reason is reported.
         row.decision='skip';row.reason=automatic.reason??automatic.status;
-        row.automation={status:automatic.status,reason:automatic.reason??null,engine:'motion',message:automatic.message??null,coverage:automatic.coverage??null};
+        row.automation={status:automatic.status,reason:automatic.reason??null,engine:'motion',message:automatic.message??null,coverage:automatic.coverage??null,
+          ...(automatic.featureRemoved?{featureRemoved:automatic.featureRemoved,slackText:automatic.slackText??null}:{})};
         out.push(row);continue;
       }else if(automatic?.status==='evidence_pending'&&confirmedChangeNeedsPerson(automatic)){
         // A release-confirmed UI change the automatic repair positively could not handle (content blockers such as a

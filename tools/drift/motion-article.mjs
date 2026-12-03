@@ -41,7 +41,7 @@ function bindEdits(body, edits, plan, { bound = false } = {}) {
  * -> {articleId, bodySha256, published, pendingDraft, pendingReview, mode, templateBody, patchSha256, textChanges, unmatched}
  * patchSha256 is sha256(templateBody); with no text change it equals the classic one-hole swap template's hash.
  */
-export function motionArticlePatch(article, driveFileId, { textReplacements = null, textChanges = null } = {}) {
+export function motionArticlePatch(article, driveFileId, { textReplacements = null, textChanges = null, allowRemoval = false } = {}) {
   if (!article || typeof article !== 'object') hold('motion_article_state_unavailable', 'no article');
   const state = articleState(article), body = String(state.body ?? '');
   if (body.includes(VIDEO_TOKEN)) hold('motion_article_shape', 'the article already contains the video placeholder');
@@ -52,7 +52,7 @@ export function motionArticlePatch(article, driveFileId, { textReplacements = nu
     boundMode = true;
     edits = textChanges.map((t) => ({ sceneId: t.sceneId, old: t.old, new: t.new }));
   } else if (textReplacements?.length) {
-    validateNarrationTextReplacements(textReplacements);
+    validateNarrationTextReplacements(textReplacements, 'textReplacements', { allowRemoval });
     edits = textReplacements.map((r) => ({ sceneId: r.sceneId, old: articleTextForm(r.old), new: articleTextForm(r.new) }));
   }
   const { changes, unmatched } = bindEdits(body, edits, plan, { bound: boundMode });
@@ -94,6 +94,6 @@ export function articleChangeText(release) {
   const notInText = notIn.length ? ` The changed narration of slide${notIn.length === 1 ? '' : 's'} ${notIn.join(', ')} is not word-for-word in the article, so the article text there stays as it is.` : '';
   const video = p.mode === 'drive_link' ? `The ${state} links the same Google Drive file, so it is not edited.` : `Only the video inside the ${state} changes.`;
   if (!tc.length) return `${video} No article text changes.${notInText}`;
-  const lines = tc.map((t) => `slide ${t.sceneId}: − "${unhtml(t.old)}"  + "${unhtml(t.new)}"`);
+  const lines = tc.map((t) => (t.new === '' ? `slide ${t.sceneId} (cut): − "${unhtml(t.old)}"` : `slide ${t.sceneId}: − "${unhtml(t.old)}"  + "${unhtml(t.new)}"`));
   return `The video and ${tc.length} sentence${tc.length === 1 ? '' : 's'} of the ${state} change (the same words as the new narration; nothing else in the article changes):\n${lines.join('\n')}${notInText}`;
 }

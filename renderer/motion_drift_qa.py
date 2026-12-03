@@ -262,16 +262,31 @@ def certify_motion_audio(req, *, runner=subprocess.run, pcm=None):
     out = Path(req['out'])
     out.mkdir(parents=True, exist_ok=False)
     base, nxt, changed = req['base'], req['next'], set(req['changed'])
-    if not changed:
+    # M7 extension C: a STRUCTURE repair (slides added / cut / moved / drawn) has its own scene sets: `removed` scenes
+    # exist only in the published timeline, added scenes only in the candidate (each spoken added scene is `changed`,
+    # i.e. carries a new take); every other spoken scene keeps its byte-identical take and its exact voice segment.
+    structure = req.get('structure') is True
+    removed = set(req.get('removed') or [])
+    if not changed and not structure:
         hold('motion_noop', 'no changed narration')
     profile = check_mix_profile(req['mixProfileSource'])
-    report = {'schema': 1, 'kind': 'motion-narration-audio', 'mixProfileSha256': profile, 'changed': sorted(changed)}
+    report = {'schema': 1, 'kind': 'motion-structure-audio' if structure else 'motion-narration-audio', 'mixProfileSha256': profile, 'changed': sorted(changed)}
+    if structure:
+        report['removed'] = sorted(removed)
     # ---- 3. takes (cheap, first) ----
     bs, ns = {s['id']: s for s in base['timeline']['scenes']}, {s['id']: s for s in nxt['timeline']['scenes']}
-    if list(bs) != list(ns):
+    if structure:
+        added = set(ns) - set(bs)
+        if set(bs) - set(ns) != removed:
+            hold('motion_structure_unproved', 'the scenes missing from the candidate are not exactly the cut slides')
+        if any(ns[a].get('audio') and a not in changed for a in added):
+            hold('motion_structure_unproved', 'an added slide speaks a take that is not one of the new takes')
+    elif list(bs) != list(ns):
         hold('motion_retime_scope_unproved', 'the candidate does not have the published scenes in the published order')
     takes = []
     for sid, b in bs.items():
+        if sid in removed:
+            continue
         n = ns[sid]
         if sid in changed:
             if not b.get('audio') or not n.get('audio'):
@@ -286,7 +301,8 @@ def certify_motion_audio(req, *, runner=subprocess.run, pcm=None):
                 hold('motion_narration_audio_unproved', f'slide {sid}: the take is not byte-identical to the published take')
             takes.append({'scene': sid, 'sha256': got, 'identical': True})
     report['unchangedTakes'] = takes
-    neighbours = [_abs(base['root'], s['audio']) for s in _spoken(base['timeline']) if s['id'] not in changed]
+    neighbours = [_abs(base['root'], s['audio']) for s in _spoken(base['timeline']) if s['id'] not in changed and s['id'] not in removed] \
+        or ([_abs(base['root'], s['audio']) for s in _spoken(base['timeline'])] if structure else [])
     if not neighbours:
         hold('motion_take_format_mismatch', 'no unchanged take to compare the new take with')
     fmts = {json.dumps(take_format(p, runner), sort_keys=True) for p in neighbours}
@@ -294,6 +310,8 @@ def certify_motion_audio(req, *, runner=subprocess.run, pcm=None):
     report['neighbourTakes'] = {'formats': [json.loads(x) for x in sorted(fmts)], 'loudness': [round(x, 2) for x in loud]}
     report['changedTakes'] = []
     for sid in sorted(changed):
+        if not ns.get(sid, {}).get('audio'):
+            hold('motion_narration_mapping_invalid', f'slide {sid}: a changed line has no take in the candidate')
         p = _abs(nxt['root'], ns[sid]['audio'])
         fmt = take_format(p, runner)
         if len(fmts) != 1 or json.dumps(fmt, sort_keys=True) not in fmts:
@@ -327,7 +345,10 @@ def certify_motion_audio(req, *, runner=subprocess.run, pcm=None):
         if k <= 0 or st_b['mus'][:k] != st_n['mus'][:k]:
             hold('motion_narration_audio_unproved', 'the music bed is not laid exactly as in the published video')
         report['music'] = {'sha256': sha256_file(_abs(nxt['root'], nxt['spec']['music'])), 'equalSamples': k // FRAME_BYTES, 'fadeOutFollowsLength': True}
-    report['voice'] = voice_stem_check(st_b.get('vox', b''), st_n.get('vox', b''), base['timeline'], nxt['timeline'], changed, req['shift'])
+    if structure:
+        report['voice'] = voice_stem_check_structure(st_b.get('vox', b''), st_n.get('vox', b''), base['timeline'], nxt['timeline'], changed, removed)
+    else:
+        report['voice'] = voice_stem_check(st_b.get('vox', b''), st_n.get('vox', b''), base['timeline'], nxt['timeline'], changed, req['shift'])
     (out / 'audio-report.json').write_text(json.dumps(report, indent=1) + '\n')
     return report
 
@@ -372,6 +393,50 @@ def voice_stem_check(vb, vn, tb, tn, changed, shift):
     return {'samplesPublished': nb, 'samplesCandidate': nn, 'segments': rows}
 
 
+def voice_stem_check_structure(vb, vn, tb, tn, changed, removed):
+    """Structure repair: every spoken scene present on both sides with its unchanged take has its voice-bus segment equal
+    sample for sample, each at its OWN position on its side (positions come from the frozen player timelines the
+    picture certificate derived). A segment runs from the line's start to the next line on that side (the shorter of
+    the two); a neighbour that changed, was added, cut or moved can only shorten it, never excuse a difference. Removed
+    lines are absent from the candidate stem; new lines carry sound."""
+    def offset(s):
+        return js_round(s['voiceAt'] * 1000) * RATE // 1000
+    sb, sn = _spoken(tb), _spoken(tn)
+    nb, nn = len(vb) // FRAME_BYTES, len(vn) // FRAME_BYTES
+    def bounds(spoken, total):
+        out = {}
+        for k, s in enumerate(spoken):
+            out[s['id']] = (offset(s), offset(spoken[k + 1]) if k + 1 < len(spoken) else total)
+        return out
+    bb, bn = bounds(sb, nb), bounds(sn, nn)
+    for label, buf, spoken in (('published', vb, sb), ('candidate', vn, sn)):
+        first = offset(spoken[0]) if spoken else len(buf) // FRAME_BYTES
+        if not _silent(buf[:first * FRAME_BYTES]):
+            hold('motion_narration_audio_unproved', f'the {label} voice track is not silent before its first line')
+    rows = []
+    for sid, (a_n, e_n) in bn.items():
+        seg_n = vn[a_n * FRAME_BYTES:e_n * FRAME_BYTES]
+        if sid in changed:
+            if _silent(seg_n):
+                hold('motion_narration_audio_unproved', f'slide {sid}: the new line is silent in the voice track')
+            rows.append({'scene': sid, 'changed': True, 'start': a_n, 'samples': e_n - a_n})
+            continue
+        if sid not in bb:
+            hold('motion_structure_unproved', f'slide {sid}: a spoken line of the candidate is neither published nor new')
+        a_b, e_b = bb[sid]
+        n = min(e_b - a_b, e_n - a_n)
+        seg_b = vb[a_b * FRAME_BYTES:(a_b + n) * FRAME_BYTES]
+        if n <= 0 or seg_b != vn[a_n * FRAME_BYTES:(a_n + n) * FRAME_BYTES]:
+            hold('motion_narration_audio_unproved', f'slide {sid}: its narration in the voice track is not identical to the published one at its new position')
+        if _silent(seg_b):
+            hold('motion_narration_audio_unproved', f'slide {sid}: its line is missing from the voice track')
+        rows.append({'scene': sid, 'changed': False, 'publishedStart': a_b, 'candidateStart': a_n, 'equalSamples': n})
+    for sid in removed:
+        if sid in bn:
+            hold('motion_structure_unproved', f'slide {sid} was cut but its line is still in the candidate')
+    return {'samplesPublished': nb, 'samplesCandidate': nn, 'segments': rows, 'removed': sorted(removed)}
+
+
 # ------------------------------------------------------------------------------------------------ transcript
 def certify_motion_transcript(req, *, transcriber=None):
     """req: {out, candidate, candidateSha256, certificateSha256?, lines:[{id, text, start, end}], changed:[{sceneId, old, new}]}
@@ -385,7 +450,7 @@ def certify_motion_transcript(req, *, transcriber=None):
     before = sha256_file(cand)
     if before != req['candidateSha256']:
         hold('motion_certificate_evidence_missing', 'the candidate is not the certified candidate')
-    if not req.get('changed'):
+    if not req.get('changed') and req.get('structure') is not True:
         hold('motion_noop', 'no changed narration')
     try:
         segments = transcriber(cand, out / 'segments')
@@ -407,7 +472,7 @@ def certify_motion_transcript(req, *, transcriber=None):
     heard = {t for s in segments for w in s['words'] for t in _tokens(w['w'])} | {t for s in segments for t in _tokens(s['text'])}
     current = {t for l in req['lines'] for t in _tokens(l['text'])}
     replaced = {}
-    for c in req['changed']:
+    for c in req.get('changed') or []:
         distinguishing = set(_tokens(c['old'])) - current
         replaced[c['sceneId']] = {'old': c['old'], 'new': c['new'], 'distinguishing_words': sorted(distinguishing),
                                   'distinguishing_words_heard': sorted(distinguishing & heard)}
@@ -415,7 +480,7 @@ def certify_motion_transcript(req, *, transcriber=None):
     old_heard = sorted(k for k, v in replaced.items() if v['distinguishing_words_heard'])
     if sha256_file(cand) != before:
         hold('motion_certificate_evidence_missing', 'the candidate changed during transcription')
-    report = {'schema': 1, 'kind': 'motion-narration-transcript', 'model': 'faster-whisper small.en (int8, cpu, offline)', 'candidate': str(cand),
+    report = {'schema': 1, 'kind': 'motion-structure-transcript' if req.get('structure') is True else 'motion-narration-transcript', 'model': 'faster-whisper small.en (int8, cpu, offline)', 'candidate': str(cand),
               'candidate_sha256': before, 'lines': checked, 'replaced': replaced, 'text': ' '.join(s['text'].strip() for s in segments),
               'ok': not low and not old_heard, 'lowRecall': low, 'oldWordsHeard': old_heard, 'threshold': RECALL_MIN}
     body = json.dumps(report, indent=1) + '\n'

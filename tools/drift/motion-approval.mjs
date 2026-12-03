@@ -13,6 +13,7 @@ import { hold, MotionHold, SHA256, MOTION_WORKERS, validateMotionJob, validateMo
   canon } from './motion-contracts.mjs';
 import { coverageText } from './motion-holds.mjs';
 import { articleChangeText, articleBindingDiffers } from './motion-article.mjs';
+import { structureSummary } from './motion-holds.mjs';
 
 const check = (ok, code, detail) => { if (!ok) hold(code, detail); };
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
@@ -55,9 +56,11 @@ export function bindMotionPayload(payload, automation, name) {
   d.preview = { path: r.candidate, sha256: r.sha256, verification: r.verification, releaseSha256: r.releaseSha256 };
   const frames = cert.scope.frames, kept = cert.video.protectedCompared;
   d.untouched = { ...(d.untouched || {}), framesPreservedPct: Math.round((kept / frames) * 1000) / 10 };
-  d.elevenLabsChars = release.narration.mode === 'same-intent' ? (cert.audio.elevenLabsCharacters ?? 0) : 0;   // P9 narration repairs voice changed lines
-  d.motion = { releaseSha256: r.releaseSha256, policy: 'exact', workers: MOTION_WORKERS,
-    article: articleChangeText(release),
+  d.elevenLabsChars = release.narration.mode !== 'visual-only' ? (cert.audio.elevenLabsCharacters ?? 0) : 0;   // P9 narration / ext C structure repairs voice new lines
+  // Ext C: the drawn / added / cut / moved slides, in plain English, on the Approve card and in Slack.
+  const structure = release.narration.mode === 'structure' ? structureSummary(release) : null;
+  d.motion = { releaseSha256: r.releaseSha256, policy: 'exact', workers: MOTION_WORKERS, ...(structure ? { structure, drawn: release.narration.structure.drawn } : {}),
+    article: articleChangeText(release) + (structure && automation.articleNotes?.length ? ` ${automation.articleNotes.join(' ')}` : ''),
     coverage: automation.coverage?.text ?? coverageText(automation.coverage) ?? null, protectedFrames: kept, frames };
   // New certified bytes or a different release can never inherit an approval of an older one.
   payload.fingerprint = `fp1-${sha(canon({ base: payload.fingerprint, engine: 'motion', releaseSha256: r.releaseSha256, candidateSha256: r.sha256 })).slice(0, 40)}`;

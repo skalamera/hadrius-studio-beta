@@ -50,6 +50,9 @@ export const defaultDeps = (repo) => ({
   transcript: async (a) => (await import('./motion-narration.mjs')).pythonTranscript({ repo, ...a }),
   timeline: async (a) => (await import('./motion-narration.mjs')).playerTimeline(a),
   capture: async (a) => (await import('./motion-narration.mjs')).captureFrames(a),
+  // Ext C drawing: the Record-with-Claude drawn-screen generator. `ask` (the strict claude-opus-5-5 --effort high runner) is
+  // NOT defaulted here: the weekly automation injects it only for a live, owner-approved run; without it a draw holds.
+  drawScreen: async (input, d) => (await import('../motion-chat-drawn.mjs')).drawScreen(input, d),
 });
 
 export async function renderOnce({ id, root, specPath, out, render, workers, log }) {
@@ -76,7 +79,12 @@ export async function renderOnce({ id, root, specPath, out, render, workers, log
  * changes: approved recaptures [{sceneId, raw:{path, sha256}, phase:'pre', target:{name, role}|null, bbox, viewport, moveProofSha256?}]
  * (in production P7 supplies them from the independently reviewed selection; here they are explicit inputs).
  */
-export async function renderMotionRepair({ repo, name, changes, out, workers = MOTION_WORKERS, narration = null, voiceCharacters = 0, voiceJournal = null }, deps = defaultDeps(repo)) {
+export async function renderMotionRepair({ repo, name, changes, out, workers = MOTION_WORKERS, narration = null, voiceCharacters = 0, voiceJournal = null, structure = null, reach = null }, deps = defaultDeps(repo)) {
+  // Ext C: drawn unreachable slides / added / cut / moved slides (alone or with recaptures) have their own render + certificate.
+  if (structure) {
+    check(!(Array.isArray(narration) && narration.length), 'motion_structure_unproved', 'a narration rewrite together with a structure change is not repaired automatically yet');
+    return (await import('./motion-structure.mjs')).renderMotionStructureRepair({ repo, name, plan: { ...structure, ...(changes?.length ? { changes } : {}) }, out, workers, voiceCharacters, voiceJournal, reach }, deps);
+  }
   // An approved same-intent narration rewrite (alone or with recaptures) has its own render + certificate (P9).
   if (Array.isArray(narration) && narration.length) {
     return (await import('./motion-narration.mjs')).renderMotionNarrationRepair({ repo, name, changes: changes || [], narration, out, workers, voiceCharacters, voiceJournal }, deps);

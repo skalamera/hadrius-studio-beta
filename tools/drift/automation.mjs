@@ -205,7 +205,9 @@ export async function runRepairAutomation({jobs,summary,outDir,selection=null,re
       let route=await deps.route({job,selection:chosenAfter,reviewRows:reviewRows.filter(r=>r.name===name),baselineError:stageError});
       const row={name,...route,selectedSlides:chosen?.slides?.map(s=>s.index)??[]};report.rows.push(row);save();
       if(motionCtx)row.engine='motion';
-      if(row.status!=='automatic_repair')continue;
+      // Ext C (Motion only): unreachable slides to draw / approved added, cut or moved slides are repaired (or held with a
+      // plain reason, e.g. a feature removed from the app) even when the classic routing did not pick the video.
+      if(row.status!=='automatic_repair'&&!(motionCtx&&await motion.wantsStructure?.({ctx:motionCtx,job:rawJob,video})))continue;
       if(motionCtx){
         // Engine adapter BEFORE the classic baseline registry/cache: a Motion video never reaches them.
         Object.assign(row,await motion.repair({name,ctx:motionCtx,job:rawJob,video,preparationDir:report.preparationDir,reviewRows:reviewRows.filter(r=>r.name===name)}));

@@ -76,6 +76,7 @@ export async function certifyMotionResult({ repo, name, out, release = null }, d
   const repair = JSON.parse(repairBytes.toString('utf8'));
   assertNoCallerScope(repair, 'repair');
   // A same-intent narration repair has its own (scene-aligned) certificate: motion-narration.mjs (P9).
+  if (repair.mode === 'structure') return (await import('./motion-structure.mjs')).certifyMotionStructureResult({ repo, name, out, release }, deps);
   if (repair.mode === 'same-intent') return (await import('./motion-narration.mjs')).certifyMotionNarrationResult({ repo, name, out, release }, deps);
   check(repair.mode === undefined, 'motion_certificate_evidence_missing', `repair.json mode ${String(repair.mode)}`);
   check(repair.schema === 1 && repair.kind === 'motion-repair' && repair.name === name, 'motion_certificate_evidence_missing', 'repair.json');
