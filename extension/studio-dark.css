@@ -802,6 +802,15 @@ html[data-theme=dark] .cc-choice{background:#1f1e25;border:1px solid var(--purpl
 html[data-theme=dark] .cc-choice:hover{background:var(--purple-soft)}
 html[data-theme=dark] .cc-hint{color:var(--muted)}
 html[data-theme=dark] .cc-err .cc-hint,html[data-theme=dark] .cc-ok .cc-hint{color:inherit}
+html[data-theme=dark] .cc-video .link-btn{color:var(--purple2,#b4ace1)}
+html[data-theme=dark] .cc-video-link{color:var(--purple2,#b4ace1);text-decoration:underline}
+html[data-theme=dark] .cc-video-link:hover,html[data-theme=dark] .cc-video .link-btn:hover{color:var(--purple)}
+html[data-theme=dark] .cc-video .cc-video-pylon-draft,html[data-theme=dark] .cc-video .cc-video-edited{color:#f5bc99}
+html[data-theme=dark] .cc-published{background:#142234;border:1px solid #30435a;color:#a3b6eb}
+html[data-theme=dark] .cc-chip-pub{background:#142234;color:#9fb2ef;border-color:#30435a}
+html[data-theme=dark] .cc-state-ready.cc-video-published{color:#9cb3f2}
+html[data-theme=dark] .cc-state-ready.cc-video-draft,html[data-theme=dark] .cc-state-ready.cc-video-uploaded{color:#f7c097}
+html[data-theme=dark] .cc-state-ready.cc-video-missing{color:var(--muted)}
 html[data-theme=dark] .cc-slide-tag{color:#fff;background:var(--dk-fill)}
 html[data-theme=dark] .cc-thinking{color:var(--muted)}
 html[data-theme=dark] .cc-dots{background:radial-gradient(circle,var(--dk-fill) 2.4px,transparent 2.6px) 0 0/6px 6px repeat-x}

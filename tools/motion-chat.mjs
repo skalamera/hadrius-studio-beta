@@ -4,7 +4,9 @@
 //
 // Routes (behind KBS_STUDIO_V2=1; off, every one answers 200 { ok:true, enabled:false } and touches nothing):
 //   POST /motion/chat                     new { message, requestId } | continue { id, message, revision, requestId }
-//   GET  /motion/chat/:id[?after=<seq>]   the conversation, its plan, progress and events (no model, browser or network)
+//   GET  /motion/chat/:id[?after=<seq>]   the conversation, its plan, progress and events (no model, browser or network);
+//                                         a create chat that built a draft also carries `video`: what became of it NOW
+//                                         (draft / saved / published / missing, motion-chat-video.mjs, derived read-only)
 //   POST /motion/chat/:id/approve         { revision, planVersion, settings:{language,voice,output,module}, requestId }
 //   POST /motion/chat/:id/cancel          { revision, requestId }
 //   GET  /motion/chat[?kind=create|slide][&projectId=<id>]  past conversations, newest first, max 50 (read-only)
@@ -47,6 +49,7 @@ import { pngSize } from './motion-drawn.mjs';
 import { createActivity, publicActivity } from './motion-chat-activity.mjs';
 import { createChatStore, newChatId, fingerprint, pushEvent, writeAtomic, StoreError, CHAT_ID, UUID, ACTIVE, TERMINAL, MAX_MESSAGES } from './motion-chat-state.mjs';
 import { changeRecord, validRecord, revertChange, UndoRefusal, TOP_BAR } from './motion-chat-undo.mjs';
+import { chatVideoState, chatDraftId } from './motion-chat-video.mjs';
 
 const BODY_LIMIT = 64 * 1024;
 const DRAFT_ID = /^d[0-9a-f]{12}$/;
@@ -141,6 +144,9 @@ export function createMotionChat(deps) {
   const preflight = deps.preflight || (async () => null);   // (settings) -> null | sentence (ElevenLabs key/balance ...)
   const projectHeld = deps.projectHeld || (() => null);     // M4's held(id): whole-video voicing or recovery
   const imageSize = deps.imageSize || (() => null);
+  // What became of a create chat's draft (draft / saved as <name> / published), read when the chat is read. Optional
+  // bridge readers: publishedCurrent(name) -> bool|null (motion-publish light status), pylonDraft(articleId) -> bool|null.
+  const videoOf = (c, light) => { const d = chatDraftId(c); return d ? chatVideoState(REPO_ROOT, d, { title: c.plan?.title || null, light, publishedCurrent: deps.publishedCurrent, pylonDraft: deps.pylonDraft }) : null; };
   // (input) -> drawn result (tools/motion-chat-drawn.mjs drawScreen); input.onProgress carries the live activity.
   const draw = deps.draw ? (input) => withActivity(input?.signal, 'draw', (onProgress) => deps.draw({ ...input, onProgress }), () => deps.draw(input)) : null;
   const clock = deps.clock || (() => Date.now());           // wall clock for CAPTURE_BUDGET_MS (tests inject it)
@@ -1053,7 +1059,7 @@ export function createMotionChat(deps) {
   // ---------- past chats ----------
   // GET /motion/chat[?kind=create|slide][&projectId=<id>]: the conversations on this Mac, newest first, at most 50. A
   // summary only (no events, plan body or fingerprints); a damaged or linked journal is skipped, never rewritten.
-  function listChats(u) {
+  async function listChats(u) {
     const kind = u.searchParams.get('kind');
     if (kind !== null && kind !== 'create' && kind !== 'slide') return fail(400, 'bad_request', 'The kind must be create or slide.');
     const pid = u.searchParams.get('projectId');
@@ -1062,7 +1068,7 @@ export function createMotionChat(deps) {
       .filter((c) => (c.kind === 'create' || c.kind === 'slide') && typeof c.state === 'string' && !c.hidden)
       .filter((c) => (!kind || c.kind === kind) && (pid === null || c.projectId === pid))
       .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')) || (a.id < b.id ? 1 : -1));
-    const chats = rows.slice(0, LIST_MAX).map((c) => {
+    const chats = await Promise.all(rows.slice(0, LIST_MAX).map(async (c) => {
       const msgs = Array.isArray(c.messages) ? c.messages : [];
       const row = { id: c.id, kind: c.kind, title: titleOf(c), state: c.state, revision: c.revision, updatedAt: c.updatedAt || null, createdAt: c.createdAt || null,
         projectId: c.projectId || null, sceneId: c.sceneId || null, messages: msgs.length };
@@ -1072,8 +1078,10 @@ export function createMotionChat(deps) {
           changed: Array.isArray(c.result?.changed) ? c.result.changed : [], slides: Array.isArray(c.result?.slides) ? c.result.slides : [], scope: c.result?.scope || null, notices: [...(c.result?.warnings || []), ...(c.result?.notices || [])].map(String),
           undo: undoRecordOf(c), undone: c.result?.undone || null });
       }
+      const video = await videoOf(c, true);
+      if (video) row.video = video;
       return row;
-    });
+    }));
     return { status: 200, body: { ok: true, enabled: true, chats, more: rows.length > LIST_MAX } };
   }
 
@@ -1124,7 +1132,7 @@ export function createMotionChat(deps) {
       let out;
       if (parts[0] === 'chat') {
         if (parts.length === 1 && m === 'POST') { const r = await body(); out = r.error || await postChat(r.b); }
-        else if (parts.length === 1 && m === 'GET') out = listChats(u);
+        else if (parts.length === 1 && m === 'GET') out = await listChats(u);
         else if (parts.length === 2 && m === 'DELETE') {
           if (!CHAT_ID.test(parts[1])) out = fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
           else { const r = await body(); out = r.error || hide(parts[1], r.b); }
@@ -1134,7 +1142,8 @@ export function createMotionChat(deps) {
             const c = store.get(parts[1]);
             const after = u.searchParams.has('after') ? Number(u.searchParams.get('after')) : null;
             if (after !== null && (!Number.isSafeInteger(after) || after < 0)) out = fail(400, 'bad_request', 'The after value must be a whole number.');
-            else out = c ? { status: 200, body: view(c, after) } : fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+            else if (!c) out = fail(404, 'not_found', 'There is no conversation with that id on this Mac.');
+            else { const body = view(c, after), video = await videoOf(c, false); out = { status: 200, body: video ? { ...body, video } : body }; }
           }
         } else if (parts.length === 3 && m === 'POST' && (parts[2] === 'approve' || parts[2] === 'cancel')) {
           if (!CHAT_ID.test(parts[1])) out = fail(404, 'not_found', 'There is no conversation with that id on this Mac.');

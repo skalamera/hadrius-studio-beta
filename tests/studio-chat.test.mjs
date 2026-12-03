@@ -48,7 +48,8 @@ function fakeBridge() {
   const view = (c, after) => ({ ok: true, id: c.id, kind: c.kind, revision: c.revision, state: c.state, messages: c.messages, plan: c.plan, planVersion: c.planVersion, settings: c.settings || null,
     approval: c.approval || null, progress: c.progress, events: after === null ? c.events.slice(-100) : c.events.filter((e) => e.seq > after), eventsTruncated: false, lastSeq: c.seq,
     projectId: c.projectId || null, sceneId: c.sceneId || null, projectRevision: c.projectRevision ?? null, projectVersion: c.projectVersion ?? null, result: c.result || null, error: c.error || null,
-    modelEvidence: [], cancelRequested: !!c.cancelRequested, model: { name: 'claude-opus-5-5', effort: 'high' }, createdAt: c.createdAt, updatedAt: c.updatedAt, activity: c.activity || null });
+    modelEvidence: [], cancelRequested: !!c.cancelRequested, model: { name: 'claude-opus-5-5', effort: 'high' }, createdAt: c.createdAt, updatedAt: c.updatedAt, activity: c.activity || null,
+    ...(c.video ? { video: structuredClone(c.video) } : {}) });
   const newChat = (kind, text) => { const id = `c${String(++s.n).padStart(12, '0')}`; const c = { id, kind, revision: 1, state: 'thinking', messages: [{ role: 'user', text, at: iso() }], plan: null, planVersion: null, progress: { phase: 'Reading the request', steps: [] }, events: [], seq: 0, createdAt: iso(), updatedAt: iso() }; s.chats[id] = c; s.last = c; return c; };
   // the scripted transitions the test drives
   s.toClarifying = (c = s.last) => { c.state = 'clarifying'; const qs = ['Which role should the video start as: admin or employee?']; c.messages.push({ role: 'assistant', kind: 'questions', text: qs.join('\n'), questions: qs, at: iso() }); ev(c, 'phase', 'Waiting for your answer'); };
@@ -104,6 +105,7 @@ function fakeBridge() {
         const rows = Object.values(s.chats).filter((c) => !c.hidden && (!kind || c.kind === kind) && (!pid || c.projectId === pid)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         return { body: { ok: true, enabled: true, more: false, chats: rows.slice(0, 50).map((c) => ({ id: c.id, kind: c.kind, title: clip(c.plan?.title) || clip(c.messages.find((m) => m.role === 'user')?.text) || 'Untitled conversation',
           state: c.state, revision: c.revision, updatedAt: c.updatedAt, createdAt: c.createdAt, projectId: c.projectId || null, sceneId: c.sceneId || null, messages: c.messages.length,
+          ...(c.video ? { video: { ...structuredClone(c.video), publishedCurrent: null, pylonIsDraft: null } } : {}),
           ...(c.kind === 'slide' ? { request: c.messages[0].text, error: c.error?.message || null, changed: c.result?.changed || [], slides: c.result?.slides || [], scope: c.result?.scope || null, notices: c.result?.warnings || [], undo: c.result?.undo || null, undone: c.result?.undone || null } : {}) })) } };
       }
       if (parts[0] === 'chat' && parts.length === 2 && method === 'DELETE') {
@@ -1000,5 +1002,114 @@ test('Editor slide chat: an inline Undo on each change reverts that change only 
   await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#scLog .cc-ok').length === 3 && document.querySelectorAll('#scLog .cc-ok .cc-undo').length === 2);
   assert.equal(await studio.locator('#scLog .cc-ok').first().locator('.cc-undone').textContent(), 'Undone');
   assert.deepEqual(await studio.$$eval('#scLog .cc-ok .cc-undo', (x) => x.map((b) => b.disabled)), [true, false]);
+  assert.deepEqual(env.errors, []);
+});
+
+// What became of the video (tools/motion-chat-video.mjs `video`): the finished message, the progress card and the Past
+// chats badge say what the video is NOW, read again when the chat is opened, when Create is shown and on focus.
+const PUBLISHED = { state: 'published', draftId: DRAFT, name: 'How-to-send-an-attestation-campaign', title: 'How to send an attestation campaign', savedAt: '2026-12-03T05:26:56.850Z',
+  publishedAt: '2026-12-03T05:28:24.261Z', publishedBy: 'stephenskalamera', links: { drive: 'https://drive.google.com/file/d/16ocVYnukTii3wJ3cAxZ0-_7L4LKWGolr/view?usp=drivesdk',
+    pylon: 'https://app.usepylon.com/kb/01dbe3ef/articles/b204d704' }, publishedCurrent: false, pylonIsDraft: false };
+test('Record with Claude: a ready chat shows its video\'s current state (draft / saved as / published with links / deleted), Past chats badges, re-read on focus (light and dark)', async (t) => {
+  const bridge = fakeBridge();
+  const at = (m) => ({ createdAt: ago(m + 5), updatedAt: ago(m) });
+  const ready = (title, extra) => bridge.seed({ text: title, state: 'ready', plan: { ...structuredClone(PLAN), title }, planVersion: 'pv1', projectId: DRAFT, result: { projectId: DRAFT, spent: 1516, notices: [] },
+    progress: { phase: 'Done', steps: PLAN.steps.map((x) => ({ id: x.id, instruction: x.instruction, status: 'done' })), build: { phase: 'Done', lines: { done: 3, total: 3 }, spent: 1516 } }, ...extra });
+  const gone = ready('An old request', { projectId: 'd00000000dead', result: { projectId: 'd00000000dead', notices: [] }, video: { state: 'missing', draftId: 'd00000000dead', name: null, title: 'An old request' }, ...at(300) });
+  const draft = ready('Export the audit log', { video: { state: 'draft', draftId: DRAFT, name: null, title: 'Demo' }, ...at(200) });
+  const saved = ready('Add a team member', { video: { state: 'saved', draftId: DRAFT, name: 'Demo', title: 'Demo', savedAt: ago(100) }, ...at(100) });
+  const pub = ready('How to send an attestation campaign', { video: structuredClone(PUBLISHED), ...at(50) });
+  const env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => window.studioChat && window.studioEdit?.enabled && !document.querySelector('#svCreate').hidden && document.querySelector('#ccPast'));
+  const vshot = async (name) => { await sleep(300); await studio.screenshot({ path: path.join(SHOTS, `chat-video-state-${name}.png`) }); };
+  const theme = async (m) => { await studio.evaluate((x) => window.studioTheme.set(x), m); await sleep(200); };
+  // Past chats: the badge says Published / Saved / Draft / Deleted; a deleted one has no Open video
+  await studio.click('#ccPast');
+  await until(studio, () => document.querySelectorAll('#ccHistList .cc-hist-item').length === 4);
+  const rows = await studio.$$eval('#ccHistList .cc-hist-item', (li) => li.map((x) => ({ id: x.dataset.id, chip: x.querySelector('.cc-state-chip').textContent, video: x.querySelector('.cc-video-chip')?.dataset.video,
+    acts: [...x.querySelectorAll('.cc-hist-acts button')].map((b) => b.textContent) })));
+  assert.deepEqual(rows.map((r) => r.id), [pub.id, saved.id, draft.id, gone.id]);
+  assert.deepEqual(rows.map((r) => r.chip), ['Published', 'Saved', 'Draft', 'Deleted']);
+  assert.deepEqual(rows.map((r) => r.video), ['published', 'saved', 'draft', 'missing']);
+  assert.deepEqual(rows.map((r) => r.acts), [['Open video', 'Remove from list'], ['Open video', 'Remove from list'], ['Open video', 'Remove from list'], ['Remove from list']]);
+  assert.equal(await studio.$eval(`#ccHistList [data-id=${saved.id}] .cc-video-chip`, (x) => x.title), 'Saved as “Demo”');
+  await vshot('list-light-1440');
+  await theme('dark'); await vshot('list-dark-1440'); await theme('light');
+  // a draft: "Draft ready — not saved yet · Open draft"; Open draft opens the draft in the Editor
+  await studio.click(`#ccHistList [data-id=${draft.id}] .cc-hist-open`);
+  await until(studio, () => document.querySelector('#ccLog .cc-video') && document.querySelector('#ccHistory').hidden);
+  assert.equal(await text(studio, '#ccLog .cc-video-line'), 'Draft ready — not saved yet · Open draft');
+  assert.equal(await text(studio, '.cc-progress .cc-kicker'), 'DRAFT READY');
+  assert.equal(await studio.locator('.cc-progress .cc-video-primary').textContent(), 'Open draft');
+  assert.doesNotMatch(await text(studio, '#ccLog'), /ready to review in the Editor/, 'the old draft-only sentence is replaced');
+  await vshot('draft-light-1440');
+  await studio.click('#ccLog .cc-video-open');
+  await until(studio, (d) => !document.querySelector('#svEditor').hidden && window.studioCurrentReview()?.id === d, DRAFT);
+  await studio.evaluate(() => { location.hash = '#create'; });
+  await until(studio, () => !document.querySelector('#svCreate').hidden);
+  // saved: "Saved as “Demo” · Open in Editor" opens it through studioEdit.open (the Library's path)
+  bridge.savedAs = 'Demo'; bridge.savePolls = 99;
+  await studio.click('#ccPast');
+  await until(studio, () => document.querySelectorAll('#ccHistList .cc-hist-item').length === 4);
+  await studio.click(`#ccHistList [data-id=${saved.id}] .cc-hist-open`);
+  await until(studio, () => /^Saved as/.test(document.querySelector('#ccLog .cc-video-line')?.innerText || ''));
+  assert.equal(await text(studio, '#ccLog .cc-video-line'), 'Saved as “Demo” · Open in Editor');
+  assert.match(await text(studio, '#ccLog .cc-video'), /Not published yet\./);
+  assert.equal(await text(studio, '.cc-progress .cc-kicker'), 'SAVED');
+  await vshot('saved-light-1440');
+  await studio.evaluate(() => { const o = window.studioEdit.open; window.__opened = []; window.studioEdit.open = (...a) => { window.__opened.push(a); return o(...a); }; });
+  await studio.click('#ccLog .cc-video-open');
+  await until(studio, () => !document.querySelector('#svEditor').hidden && window.studioCurrentReview()?.id === 'Demo' && document.querySelector('#edOpen').dataset.mode === 'edit');
+  assert.deepEqual(await studio.evaluate(() => window.__opened), [['Demo', 'Demo']]);
+  await studio.evaluate(() => { location.hash = '#create'; });
+  await until(studio, () => !document.querySelector('#svCreate').hidden);
+  // published: when and by whom, Open in Editor · Drive · Pylon, the Pylon-draft and edited-since hints
+  await studio.click('#ccPast');
+  await until(studio, () => document.querySelectorAll('#ccHistList .cc-hist-item').length === 4);
+  await studio.click(`#ccHistList [data-id=${pub.id}] .cc-hist-open`);
+  await until(studio, () => /^Published/.test(document.querySelector('#ccLog .cc-video-line')?.innerText || ''));
+  assert.match(await text(studio, '#ccLog .cc-video-line'), /^Published Dec [23], \d{1,2}:28 [AP]M by stephenskalamera · Open in Editor · Drive · Pylon$/);
+  assert.deepEqual(await studio.$$eval('#ccLog .cc-video a', (a) => a.map((x) => [x.textContent, x.href, x.target, x.rel])), [
+    ['Drive', PUBLISHED.links.drive, '_blank', 'noopener noreferrer'], ['Pylon', PUBLISHED.links.pylon, '_blank', 'noopener noreferrer']]);
+  assert.deepEqual(await studio.$$eval('#ccLog .cc-video .cc-hint', (x) => x.map((h) => h.textContent)), ['“How to send an attestation campaign”', 'Edited since publishing: the published video is the earlier version.']);
+  assert.equal(await text(studio, '.cc-progress .cc-kicker'), 'PUBLISHED');
+  assert.equal(await studio.locator('.cc-progress .cc-video-primary').textContent(), 'Open in Editor');
+  assert.ok(await studio.evaluate(() => document.querySelector('#ccLog .cc-msg.cc-published') !== null));
+  await vshot('published-light-1440');
+  await theme('dark');
+  const lum = (c) => { const [r, g, b] = c.match(/\d+(\.\d+)?/g).map(Number); return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255; };
+  const dark = await studio.evaluate(() => { const m = document.querySelector('#ccLog .cc-published'), a = m.querySelector('.cc-video-link'); return [getComputedStyle(m).backgroundColor, getComputedStyle(m).color, getComputedStyle(a).color]; });
+  assert.ok(lum(dark[0]) < 0.3 && lum(dark[1]) > 0.6 && lum(dark[2]) > 0.5, JSON.stringify(dark));
+  await vshot('published-dark-1440');
+  await theme('light');
+  // Open in Editor on a published video goes through studioEdit.open with its saved name
+  await studio.evaluate(() => { window.__opened = []; window.studioEdit.open = (...a) => { window.__opened.push(a); }; });
+  await studio.click('#ccLog .cc-video-open');
+  assert.deepEqual(await studio.evaluate(() => window.__opened), [['How-to-send-an-attestation-campaign', 'How to send an attestation campaign']]);
+  // no polling while idle; focus reads it again (the Pylon article was published and the video re-published meanwhile)
+  const reads = () => bridge.requests.filter((r) => r.method === 'GET' && r.path.startsWith(`/motion/chat/${pub.id}`)).length;
+  const n0 = reads();
+  await sleep(2600);
+  assert.equal(reads(), n0, 'no polling while the chat is finished');
+  Object.assign(bridge.chats[pub.id].video, { publishedCurrent: true, pylonIsDraft: false });
+  await studio.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await until(studio, () => document.querySelectorAll('#ccLog .cc-video .cc-hint').length === 1);
+  assert.equal(reads(), n0 + 1, 'one read on focus');
+  await studio.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await sleep(300);
+  assert.equal(reads(), n0 + 1, 'focus reads are spaced out');
+  // the draft was deleted: a plain line, nothing to open
+  await studio.click('#ccPast');
+  await until(studio, () => document.querySelectorAll('#ccHistList .cc-hist-item').length === 4);
+  await studio.click(`#ccHistList [data-id=${gone.id}] .cc-hist-open`);
+  await until(studio, () => /deleted/.test(document.querySelector('#ccLog .cc-video-line')?.innerText || ''));
+  assert.equal(await text(studio, '#ccLog .cc-video-line'), 'The draft was deleted');
+  assert.equal(await studio.locator('#ccLog .cc-video-open').count(), 0);
+  assert.equal(await studio.locator('.cc-progress .cc-video-primary').count(), 0);
+  assert.equal(await text(studio, '.cc-progress .cc-kicker'), 'DELETED');
+  await vshot('deleted-light-1440');
+  await theme('dark'); await vshot('deleted-dark-1440'); await theme('light');
+  assert.deepEqual(env.muts().map((m) => m.path), ['/motion/open'], 'only the Editor\'s own open (studioEdit.open of the saved video); reading states changes nothing');
   assert.deepEqual(env.errors, []);
 });

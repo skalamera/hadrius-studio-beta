@@ -98,6 +98,20 @@
 .cc-msg .cc-hint{white-space:normal}
 .cc-err .cc-hint,.cc-ok .cc-hint{color:inherit;opacity:.85}
 .cc-open{margin-top:8px}
+/* what became of a ready chat's video (studio-chat.js videoStatus): one status line, actions after " · ", small hints */
+.cc-video{display:flex;flex-direction:column;gap:4px}
+.cc-video-line{margin:0;font-weight:600;line-height:1.5}
+.cc-video-sep{font-weight:400;opacity:.7}
+.cc-video .link-btn{font-size:inherit;font-weight:600;padding:0;color:var(--purple2,#4c3dab)}
+.cc-video-link{font-weight:600;color:var(--purple2,#4c3dab);text-decoration:underline;text-underline-offset:2px}
+.cc-video-link:hover,.cc-video .link-btn:hover{color:var(--purple)}
+.cc-video .cc-hint{white-space:normal}
+.cc-video .cc-video-pylon-draft,.cc-video .cc-video-edited{color:#92400e;opacity:1}
+.cc-published{background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a}
+.cc-chip-pub{background:#eff6ff;color:#1e40af;border-color:#bfdbfe}
+.cc-state-ready.cc-video-published{color:#1d4ed8}
+.cc-state-ready.cc-video-draft,.cc-state-ready.cc-video-uploaded{color:#b45309}
+.cc-state-ready.cc-video-missing{color:var(--muted)}
 .cc-slide-tag{display:inline-block;font-size:10px;font-weight:700;color:#fff;background:var(--purple);border-radius:5px;padding:1px 6px;margin-right:6px;vertical-align:1px}
 .cc-thinking{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--muted);padding:2px 2px}
 .cc-dots{display:inline-block;width:18px;height:6px;flex-shrink:0;background:radial-gradient(circle,var(--purple) 2.4px,transparent 2.6px) 0 0/6px 6px repeat-x;animation:cc-pulse 1.2s ease-in-out infinite}

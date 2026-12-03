@@ -267,6 +267,14 @@ const readBody = (req) => new Promise((resolve, reject) => {
 const send = (res, status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
 
 // ======================================================================================================================
+// The receipt a draft's Save leaves in out/_motion/_receipts/<draftId>.json once the draft was promoted to its saved name
+// (the draft folder is gone then). GET /motion/<draftId> answers `redirect` from it; the Record with Claude chat reads the
+// same receipt to say what became of its draft. Read only; null when there is none (or it is not a finished save).
+export function readSaveReceiptAt(root, draftId) {
+  if (!DRAFT_ID.test(String(draftId))) return null;
+  try { const r = read(path.join(root, 'out', '_motion', '_receipts', `${draftId}.json`)); return r?.status === 'done' && typeof r.id === 'string' ? r : null; } catch { return null; }
+}
+
 export function createMotionReview(deps) {
   const { studio, REPO_ROOT } = deps;
   if (!studio || !REPO_ROOT) throw new Error('createMotionReview needs the bridge motion studio and REPO_ROOT');
@@ -733,10 +741,7 @@ export function createMotionReview(deps) {
     if (path.dirname(fs.realpathSync(dir)) !== fs.realpathSync(draftsDir(REPO_ROOT))) return;
     fs.rmSync(dir, { recursive: true, force: true });
   }
-  function readSaveReceipt(draftId) {
-    if (!DRAFT_ID.test(draftId)) return null;
-    try { const r = read(path.join(receiptsDir, `${draftId}.json`)); return r?.status === 'done' && typeof r.id === 'string' ? r : null; } catch { return null; }
-  }
+  const readSaveReceipt = (draftId) => readSaveReceiptAt(REPO_ROOT, draftId);
   function noSymlinks(dir) {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const p = path.join(dir, ent.name);

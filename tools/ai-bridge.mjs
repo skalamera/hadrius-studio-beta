@@ -2343,12 +2343,30 @@ async function motionRecorderSlot({ signal } = {}) {
   let released = false;
   return { profileDir: slotProfileDir(slot), release: () => { if (released) return; released = true; aiSlots.push(slot); pumpAiQueue(); } };
 }
+// Whether a published video's Pylon article is still a draft, for the Record with Claude chat's status line. Never blocks a
+// chat read for long: a cached answer (10 min), else one Pylon read raced against 1.5 s (null = not known yet).
+const pylonDraftSeen = new Map();   // articleId -> { at, draft: bool|null, pending: Promise|null }
+async function pylonArticleDraft(articleId) {
+  const hit = pylonDraftSeen.get(articleId);
+  if (hit && Date.now() - hit.at < 10 * 60e3) return hit.draft;
+  const rec = hit || { at: 0, draft: null, pending: null };
+  if (!rec.pending) {
+    rec.pending = pylonGetArticle(articleId).then((a) => { rec.draft = a ? !a.is_published : null; }, () => {}).finally(() => { rec.at = Date.now(); rec.pending = null; });
+    pylonDraftSeen.set(articleId, rec);
+  }
+  await Promise.race([rec.pending, new Promise((r) => setTimeout(r, 1500))]);
+  return rec.draft;
+}
 const motionChat = createMotionChat({
   REPO_ROOT, studio: motionStudio, review: motionReview, enabled: () => repoEnv('KBS_STUDIO_V2') === '1',
   ask: motionChatAsk, sourceReachable: () => codebaseReachable({ maxAgeMs: 0 }),
   record: async (item, options) => (await loadAiRecord()).runAiRecord(item, options),
   recorderSlot: motionRecorderSlot, voices: motionVoiceList, pickModule: explicitModule, projectHeld: (id) => motionOpen.held(id),
   imageSize: (file) => pngSize(file),
+  // What became of a chat's draft (tools/motion-chat-video.mjs): whether the current render is the published file (the
+  // publisher's light status, hashed once per size+mtime) and whether its Pylon article is still a draft (cached reads).
+  publishedCurrent: async (name) => { const p = (await motionPublish.status(name, { light: true }))?.published; return p ? !!p.current : null; },
+  pylonDraft: (articleId) => pylonArticleDraft(articleId),
   // Drawn screens (M5 Task 10): a blocked screen the recorder proved, or a drawn slide's redraw; Satoshi and the app's
   // icon set are the defaults of tools/motion-drawn.mjs (assets/fonts, assets/drawn-icons).
   draw: (input) => drawScreen(input, { ask: motionChatAsk }),

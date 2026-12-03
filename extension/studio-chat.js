@@ -10,6 +10,12 @@
 // A finished one can be taken off the list (DELETE /motion/chat/:id; its journal and video are kept). The slide chat's
 // history moves with a draft saved under a new name, and comes from GET /motion/chat?kind=slide&projectId= when this
 // browser has none stored for the video.
+// What became of the video: a ready chat's GET (and each past-chats row) carries `video` = { state: draft | saved |
+// published | missing, draftId, name, title, publishedAt, publishedBy, links, publishedCurrent, pylonIsDraft }, derived by
+// the bridge when it is read (tools/motion-chat-video.mjs). The finished message, the progress card and the past-chats
+// badge say it (Draft ready / Saved as … / Published … · Drive · Pylon / deleted); it is read again when the chat is
+// opened, when the Create view is shown again and when the page regains focus (no polling). An older bridge sends no
+// `video` and the old "ready to review" text stays.
 // Routes (tools/motion-chat.mjs): POST /motion/chat, GET /motion/chat/:id[?after=seq], POST /motion/chat/:id/approve,
 // POST /motion/chat/:id/cancel, POST /motion/:id/slides/:sceneId/chat, POST /motion/:id/slides/:sceneId/chat/:chatId/undo
 // (the inline Undo of one applied slide change). One request in flight per poll loop; polling runs
@@ -365,6 +371,61 @@
     if (typeof window.studioDraftReady === 'function') window.studioDraftReady(pid);
     return true;
   }
+  // ---------------------------------------------------------------- what became of the video (`video`, read live)
+  const VIDEO_CHIP = { draft: ['Draft', 'wait'], saved: ['Saved', 'ok'], uploaded: ['Pylon draft', 'wait'], published: ['Published', 'pub'], missing: ['Deleted', 'stop'] };
+  const VIDEO_KICKER = { draft: 'Draft ready', saved: 'Saved', uploaded: 'Uploaded', published: 'Published', missing: 'Deleted' };
+  const videoOf = (c) => (c?.state === 'ready' && c.video && VIDEO_CHIP[c.video.state] ? c.video : null);
+  function when(iso) {
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return '';
+    return d.toLocaleString('en-US', { month: 'short', day: 'numeric', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}), hour: 'numeric', minute: '2-digit' });
+  }
+  const quoted = (v) => `“${v.title || String(v.name || '').replace(/-/g, ' ')}”`;
+  // A saved (or published) video opens in the Editor under its saved name, the same path as the Library (studioEdit.open).
+  function openSaved(v, sel = '#ccNote') {
+    if (typeof window.studioOpenVideo !== 'function' || !v?.name) return false;
+    note(sel, '');
+    if (sel === '#ccHistNote') setPast(false);
+    window.studioOpenVideo(v.name, v.title || undefined);
+    return true;
+  }
+  const openOf = (v, sel) => (v.state === 'draft' ? ['Open draft', () => openVideo(v.draftId, sel)] : v.state === 'saved' || v.state === 'published' || v.state === 'uploaded' ? ['Open in Editor', () => openSaved(v, sel)] : null);
+  function extLink(text, href, cls) { const a = el('a', `cc-video-link ${cls}`, text); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; return a; }
+  // The status line of a ready chat's video: what it is now, then its actions separated by " · ".
+  function videoStatus(v) {
+    const box = el('div', `cc-video cc-video-${v.state}`);
+    box.dataset.state = v.state;
+    const line = el('p', 'cc-video-line');
+    const lead = v.state === 'draft' ? 'Draft ready — not saved yet'
+      : v.state === 'saved' ? `Saved as ${quoted(v)}`
+        : v.state === 'published' || v.state === 'uploaded' ? `${v.state === 'uploaded' ? 'Uploaded' : 'Published'}${v.publishedAt ? ` ${when(v.publishedAt)}` : ''}${v.publishedBy ? ` by ${v.publishedBy}` : ''}`
+          : v.name ? `${quoted(v)} is no longer on this Mac` : 'The draft was deleted';
+    line.append(el('span', 'cc-video-lead', lead));
+    const acts = [];
+    const o = openOf(v, '#ccNote');
+    if (o) acts.push(button(o[0], 'link-btn cc-video-open', o[1]));
+    if ((v.state === 'published' || v.state === 'uploaded') && /^https:\/\//.test(v.links?.drive || '')) acts.push(extLink('Drive', v.links.drive, 'cc-video-drive'));
+    if ((v.state === 'published' || v.state === 'uploaded') && /^https:\/\//.test(v.links?.pylon || '')) acts.push(extLink('Pylon', v.links.pylon, 'cc-video-pylon'));
+    for (const a of acts) line.append(el('span', 'cc-video-sep', ' · '), a);
+    box.append(line);
+    const hints = [];
+    if (v.state === 'published' || v.state === 'uploaded') hints.push(quoted(v));
+    if (v.state === 'saved') hints.push('Not published yet.');
+    if (v.state === 'uploaded') hints.push('The Pylon article is still a draft: publish it in Pylon to make it live.');
+    if ((v.state === 'published' || v.state === 'uploaded') && v.publishedCurrent === false) hints.push('Edited since publishing: the published video is the earlier version.');
+    if (v.state === 'missing') hints.push(v.name ? 'It was saved, then removed from this Mac. Nothing was changed.' : 'It was dismissed before it was saved. Nothing was published.');
+    for (const h of hints) box.append(el('p', `cc-hint${/still a draft/.test(h) ? ' cc-video-pylon-draft' : /Edited since/.test(h) ? ' cc-video-edited' : ''}`, h));
+    return box;
+  }
+  // Read the chat again when the person comes back (focus, tab shown, Create view shown): the video may have been saved
+  // or published meanwhile. At most once every 2 s; never while Claude works (the poll reads it then).
+  let videoReadAt = 0;
+  function refreshVideo() {
+    if (Date.now() - videoReadAt < 2000 || q('#svCreate')?.hidden) return;
+    videoReadAt = Date.now();
+    if (cs.id && cs.chat && FINISHED.has(cs.chat.state) && !cs.sending && !cs.polling) refresh().then(() => paint(), () => {});
+    if (hs.open) loadPast();
+  }
   function historyIcon() {
     const NS = 'http://www.w3.org/2000/svg', s = document.createElementNS(NS, 'svg'), p = document.createElementNS(NS, 'path');
     for (const [k, v] of [['viewBox', '0 0 16 16'], ['width', '14'], ['height', '14'], ['aria-hidden', 'true']]) s.setAttribute(k, v);
@@ -423,15 +484,21 @@
       open.title = x.title || '';
       open.disabled = !!hs.opening || cs.sending;
       if (cur) open.setAttribute('aria-current', 'true');
-      const [label, tone] = CHIP[x.state] || [String(x.state || 'Unknown'), 'stop'];
+      // A ready conversation's badge says what its video is now (Draft / Saved / Published / Deleted).
+      const v = videoOf(x);
+      const [label, tone] = (v && VIDEO_CHIP[v.state]) || CHIP[x.state] || [String(x.state || 'Unknown'), 'stop'];
       const meta = el('span', 'cc-hist-meta');
-      meta.append(el('span', `cc-state-chip cc-chip-${tone}`, label), el('span', 'cc-hist-time', ago(x.updatedAt)));
+      const chip = el('span', `cc-state-chip cc-chip-${tone}${v ? ' cc-video-chip' : ''}`, label);
+      if (v) { chip.dataset.video = v.state; chip.title = v.state === 'saved' || v.state === 'published' || v.state === 'uploaded' ? `${label} as ${quoted(v)}` : label; }
+      meta.append(chip, el('span', 'cc-hist-time', ago(x.updatedAt)));
       if (cur) meta.append(el('span', 'cc-hist-now', 'Open now'));
       if (hs.opening === x.id) meta.append(el('span', 'cc-hist-now', 'Opening…'));
       open.append(el('span', 'cc-hist-name', x.title || 'Untitled conversation'), meta);
       li.append(open);
       const acts = el('div', 'cc-hist-acts');
-      if (x.state === 'ready' && x.projectId) acts.append(button('Open video', 'link-btn cc-hist-video', () => openVideo(x.projectId, '#ccHistNote')));
+      const o = v && openOf(v, '#ccHistNote');
+      if (o) acts.append(button('Open video', 'link-btn cc-hist-video', o[1]));
+      else if (!v && x.state === 'ready' && x.projectId) acts.append(button('Open video', 'link-btn cc-hist-video', () => openVideo(x.projectId, '#ccHistNote')));
       if (FINISHED.has(x.state) && !cur) acts.append(button('Remove from list', 'link-btn cc-hist-remove', () => removePast(x)));
       if (acts.children.length) li.append(acts);
       rows.push(li);
@@ -499,7 +566,7 @@
     if (!c) { log.replaceChildren(); cs.logSig = ''; return; }
     q('#ccText').placeholder = c.state === 'clarifying' ? 'Answer Claude here…' : c.state === 'awaiting_approval' ? 'Say what to change in the plan…'
       : c.state === 'ready' || c.state === 'cancelled' ? 'Describe another workflow to record…' : CONTINUABLE.has(c.state) ? 'Add detail and send it again…' : 'Claude is working…';
-    const sig = JSON.stringify([c.id, c.messages?.length, c.state, c.error?.message, c.result?.projectId, cs.opened, !!c.activity?.items?.length]);
+    const sig = JSON.stringify([c.id, c.messages?.length, c.state, c.error?.message, c.result?.projectId, cs.opened, !!c.activity?.items?.length, videoOf(c)]);
     if (sig !== cs.logSig) {
       cs.logSig = sig;
       const items = [];
@@ -560,10 +627,12 @@
         items.push(box);
       }
       if (c.state === 'ready') {
-        const box = el('div', 'cc-msg cc-ok');
-        box.append(el('p', '', 'The video is ready to review in the Editor. Nothing was published.'));
+        const v = videoOf(c);
+        const box = el('div', `cc-msg ${v?.state === 'missing' ? 'cc-sys cc-gone' : v?.state === 'published' ? 'cc-ok cc-published' : 'cc-ok'}`);
+        if (v) box.append(videoStatus(v));
+        else box.append(el('p', '', 'The video is ready to review in the Editor. Nothing was published.'));
         for (const n of c.result?.notices || []) box.append(el('p', 'cc-hint', sentence(n)));
-        if (c.result?.projectId) box.append(button('Open it in the Editor', 'secondary cc-open', () => openVideo(c.result.projectId)));
+        if (!v && c.result?.projectId) box.append(button('Open it in the Editor', 'secondary cc-open', () => openVideo(c.result.projectId)));
         items.push(box);
       }
       // Done (or waiting for the person): what Claude did for this turn, collapsed, on the message that ended it.
@@ -611,7 +680,7 @@
       host.replaceChildren(planCard(c), settingsCard(c));
       return;
     }
-    const sig = JSON.stringify(['progress', c.state, c.revision, c.progress, c.lastSeq, c.error, c.result, cs.acting, cs.opened]);
+    const sig = JSON.stringify(['progress', c.state, c.revision, c.progress, c.lastSeq, c.error, c.result, cs.acting, cs.opened, videoOf(c)]);
     if (sig === cs.rightSig) return;
     cs.rightSig = sig;
     host.replaceChildren(progressCard(c));
@@ -701,7 +770,8 @@
     card.setAttribute('aria-label', 'Progress');
     const head = el('div', 'cc-card-head');
     const label = { capturing: 'Recording in Hadrius Academy', drawing: 'Drawing a screen from the app\'s code', building: 'Building the video', cancelling: 'Stopping', ready: 'Ready', failed: 'Stopped', interrupted: 'Interrupted', cancelled: 'Cancelled', awaiting_approval: 'Plan', clarifying: 'Waiting for you' }[c.state] || 'Working';
-    head.append(el('span', `cc-kicker cc-state-${c.state}`, label), el('h1', 'cc-title', c.plan?.title || 'Record with Claude'));
+    const vid = videoOf(c);
+    head.append(el('span', `cc-kicker cc-state-${c.state}${vid ? ` cc-video-kicker cc-video-${vid.state}` : ''}`, vid ? VIDEO_KICKER[vid.state] : label), el('h1', 'cc-title', c.plan?.title || 'Record with Claude'));
     card.append(head);
     if (ACTIVE.has(c.state)) {
       const ph = el('p', 'cc-phase');
@@ -752,7 +822,8 @@
       x.disabled = c.state === 'cancelling' || cs.acting; row.append(x);
       row.append(el('span', 'cc-hint', c.state === 'building' ? 'Cancel stops the build. Characters already voiced stay charged.' : c.state === 'drawing' ? 'Cancel stops the drawing. Nothing is built or published, and the screens drawn so far are not kept.' : 'Cancel stops the capture. Nothing is published.'));
     }
-    if (c.state === 'ready' && c.result?.projectId) row.append(button('Open it in the Editor', 'primary', () => openVideo(c.result.projectId)));
+    if (c.state === 'ready' && vid) { const o = openOf(vid, '#ccNote'); if (o) { const b = button(o[0], 'primary cc-video-primary', o[1]); row.append(b); } }
+    else if (c.state === 'ready' && c.result?.projectId) row.append(button('Open it in the Editor', 'primary', () => openVideo(c.result.projectId)));
     if (c.state === 'ready' && Number.isSafeInteger(c.result?.spent)) row.append(el('span', 'cc-hint', `${count(c.result.spent)} ElevenLabs characters were used.`));
     if (row.children.length) card.append(row);
     return card;
@@ -1019,7 +1090,13 @@
     for (const b of document.querySelectorAll('#ccChips .cc-chip')) b.addEventListener('click', () => { q('#ccText').value = b.textContent; q('#ccText').focus(); });
     q('#scSend').addEventListener('click', async () => { const t = q('#scText'); if (await describe(t.value)) t.value = ''; });
     q('#scText').addEventListener('keydown', async (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); const t = e.target; const v = t.value; if (await describe(v) && t.value === v) t.value = ''; } });
+    window.addEventListener('focus', refreshVideo);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshVideo(); });
+    let createShown = !q('#svCreate').hidden;
     setInterval(() => {
+      const shown = !q('#svCreate').hidden;
+      if (shown && !createShown) refreshVideo();                // back on Create (e.g. after saving in the Editor)
+      createShown = shown;
       if (!q('#svCreate').hidden) { tick(); paintRight(); }
       if (!q('#svEditor').hidden) { syncProject().catch(() => {}); paintSlides(); }
     }, 500);
