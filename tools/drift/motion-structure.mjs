@@ -120,7 +120,7 @@ export async function defaultFrontendEvidence({ job, repo }) {
  * The weekly job's per-step capture evidence -> {sceneId: decideReach result} for every captured slide whose step could
  * not be reached. Steps stopped by the mutation guard (needs_fixture) are NOT unreachable (the fixture path owns them).
  */
-export function reachFromJob({ snap, job, detection = null, frontend = null }) {
+export function reachFromJob({ snap, job, detection = null, frontend = null, live = null, exclude = [] }) {
   const out = {};
   for (const s of job?.steps || []) {
     if (s.verdict !== 'unverified') continue;
@@ -130,11 +130,14 @@ export function reachFromJob({ snap, job, detection = null, frontend = null }) {
     const sceneId = replayed?.motionSceneId;
     const row = sceneId ? snap.scenes.find((x) => x.sceneId === sceneId) : null;
     if (!row || row.source !== 'capture') continue;
+    if (exclude.includes(sceneId)) continue;                    // ext D: a slide the confirmed flow comparison cuts
     const step = scriptStepFor(snap, sceneId);
     const detail = String(r.detail || r.code);
+    // Ext D: the capture's live facts (capture.mjs httpStatus/finalUrl/navEntry, carried in job.motionFlow) by step index.
+    const lf = live?.[s.index] ?? null;
     out[sceneId] = decideReach({ step, frontend, capture: { error: r.code, timedOut: /timeout|timed out/i.test(detail), stuck: /stuck|click/i.test(r.code),
       target: s.target?.status ? { status: s.target.status } : r.code === 'target_unverified' ? { status: 'missing' } : undefined,
-      httpStatus: s.httpStatus ?? null, finalUrl: s.finalUrl ?? null, navEntry: s.navEntry ?? null } });
+      httpStatus: s.httpStatus ?? lf?.httpStatus ?? null, finalUrl: s.finalUrl ?? lf?.finalUrl ?? null, navEntry: s.navEntry ?? lf?.navEntry ?? null } });
   }
   return out;
 }
@@ -327,7 +330,8 @@ export function buildStructureSpec({ baseSpec, name, plan, rows, takes = {}, dra
     check(!x.narration || (t && Number.isFinite(t.audioDur)), 'motion_structure_unproved', `new slide ${x.sceneId}: take missing`);
     const s = { id: x.sceneId, type: 'step', action: x.step.action, image: r.image, dur: newSceneDur(t ? round3(t.audioDur) : 0), target: r.target ?? null,
       caption: captionsMirror ? text : '', narration: text, audio: t ? t.audio : null, audioDur: t ? round3(t.audioDur) : 0, audioText: text.trim(), route: x.step.route,
-      stepId: null, source: x.capture ? 'capture' : 'drawn', overlays: [] };
+      // Ext D: a captured new slide is tied to its new step like every captured slide (M6 scriptProblems: stepId = stepKey(step) = media.pre).
+      stepId: x.capture && r.rawMedia ? String(r.rawMedia).split('/').pop() : null, source: x.capture ? 'capture' : 'drawn', overlays: [] };
     if (!x.capture) { const m = drawnMeta[x.sceneId]; check(m, 'motion_structure_unproved', `new slide ${x.sceneId}: drawing missing`); s.drawn = { html: m.html, reason: m.reason, references: m.references, label: m.label, image: m.image }; }
     byId.set(x.sceneId, s);
     ops.push({ op: 'insert', sceneId: x.sceneId, after: x.after, source: s.source });
@@ -698,7 +702,7 @@ function assembleCandidate({ snap, name, p, rows, takes, drawn, visual }) {
   const imageRel = (r) => `out/_motion/${name}/assets/slides/${r.sceneId}-${r.fittedSha256.slice(0, 12)}.png`;
   const fitted = {}, images = [];
   for (const r of Object.values(rows)) {
-    fitted[r.sceneId] = { image: imageRel(r), target: r.target ?? null };
+    fitted[r.sceneId] = { image: imageRel(r), target: r.target ?? null, ...(r.kind !== 'drawn' && r.rawMedia ? { rawMedia: r.rawMedia } : {}) };
     images.push([imageRel(r), r.fittedPath ?? null]);
     if (r.kind !== 'drawn') images.push([`out/_motion/${name}/assets/captures/${r.rawMedia}`, r.rawPath ?? null]);
   }

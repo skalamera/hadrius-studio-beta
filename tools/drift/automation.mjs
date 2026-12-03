@@ -162,7 +162,9 @@ export async function runRepairAutomation({jobs,summary,outDir,selection=null,re
     const feed=motionOn&&settings.motionShared?(await import('./motion-shared-feed.mjs')).loadMotionSharedFeed(settings.motionShared):null;
     motion=motionOn
       ?(await import('./motion-automation.mjs')).createMotionAdapter({repo,stateRoot,inputKey,selection,sharedScript:deps.sharedScript??feed?.sharedScript??(name=>settings.sharedScripts?.[name]??null),
-        deps:{...(deps.motion??{}),...(feed&&!deps.motion?.articleState?{articleState:feed.articleState}:{})},log}):null;
+        deps:{...(deps.motion??{}),...(feed&&!deps.motion?.articleState?{articleState:feed.articleState}:{}),
+          // Ext D: a NEW slide's line goes through the same review settings/budget as the classic review (author + verifier).
+          ...(deps.motion?.addedStepReview||deps.motion?.review?{}:{review:{binary:async()=>settings.binary??deps.binary(),model:settings.model??'gpt-6.1-sol',effort:settings.effort??'medium',budget,outputDir:join(stateRoot,'model-cache','motion-added-step')}})},log}):null;
     if(motion)report.motion={enabled:true,setting:'KBS_DRIFT_MOTION',...(feed?{feed:{ok:feed.ok,reason:feed.reason??null,resolvedAt:feed.resolvedAt}}:{})};
     save();let preparation=null,reviewRows=[],stageError=null;
     if(selection.review.flagged.length){

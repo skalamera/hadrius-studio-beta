@@ -32,7 +32,7 @@ export function replayProjection(step) {
  * Returns the replay plan: every script step with its kind ('captured' | 'action' | 'drawn') at its ORIGINAL index.
  * `recordingSteps` (optional, [{ts, action, route|url}]) lets deleted required actions be detected exactly.
  */
-export function preflightMotionReplay({ baselineSpec, baselineScript, script, recordingSteps = null }) {
+export function preflightMotionReplay({ baselineSpec, baselineScript, script, recordingSteps = null, certified = null }) {
   check(script && Array.isArray(script.steps), 'motion_structure_mismatch', 'detection script has no steps');
   const rows = sceneMap(baselineSpec, baselineScript);
   // 1. Structure: the replayed script must be exactly the published baseline's script (projection), step for step.
@@ -57,7 +57,7 @@ export function preflightMotionReplay({ baselineSpec, baselineScript, script, re
   // 4. Replay prerequisites, in replay (script) order over the non-drawn steps.
   const replayed = plan.filter((p) => p.kind !== 'drawn');
   check(replayed.length > 0 || plan.length > 0, 'motion_structure_mismatch', 'empty script');
-  let prev = null;
+  let prev = null, certifiedOrder = null;
   for (const p of replayed) {
     const st = baselineScript.steps[p.scriptIndex];
     const where = `step ${st.index}${p.sceneId ? ` (slide ${p.sceneId})` : ''}`;
@@ -68,7 +68,12 @@ export function preflightMotionReplay({ baselineSpec, baselineScript, script, re
       if (ACTIONS_WITH_TARGET.has(st.action)) check(st.target && (st.target.name || st.target.css), 'motion_replay_prerequisite_unverified', `${where} has no target to resolve`);
     }
     const samePage = prev && pathOf(st.url) === pathOf(baselineScript.steps[prev.scriptIndex].url);
-    if (st.action !== 'navigate' && samePage) {
+    // Ext D: a slide a CERTIFIED structure repair inserted or moved (bound to the promoted baseline: certifiedStructure)
+    // replays in today's order, which the flow detector observed on two captures and the certificate proved; its
+    // recording time (+1 ms of its neighbour for a new step, the original for a moved one) says nothing about state.
+    const certifiedPair = !!certified && !!prev && ((p.sceneId && certified.has(p.sceneId)) || (prev.sceneId && certified.has(prev.sceneId)));
+    if (st.action !== 'navigate' && samePage && certifiedPair) (certifiedOrder ??= []).push(p.sceneId ?? st.index);
+    if (st.action !== 'navigate' && samePage && !certifiedPair) {
       // The state this step shows was produced by the step replayed before it: it must have been recorded before it.
       const a = baselineScript.steps[prev.scriptIndex];
       check(Number.isFinite(a.ts) && Number.isFinite(st.ts) && a.ts < st.ts, 'motion_replay_prerequisite_unverified',
@@ -83,7 +88,7 @@ export function preflightMotionReplay({ baselineSpec, baselineScript, script, re
     prev = p;
   }
   return {
-    plan, drawn: plan.filter((p) => p.kind === 'drawn').map((p) => p.sceneId), captured: plan.filter((p) => p.kind === 'captured').map((p) => p.sceneId),
+    plan, ...(certifiedOrder ? { certifiedOrder } : {}), drawn: plan.filter((p) => p.kind === 'drawn').map((p) => p.sceneId), captured: plan.filter((p) => p.kind === 'captured').map((p) => p.sceneId),
     coverage: { captured: plan.filter((p) => p.kind === 'captured').length, drawnNotChecked: plan.filter((p) => p.kind === 'drawn').length, actions: plan.filter((p) => p.kind === 'action').length },
   };
 }

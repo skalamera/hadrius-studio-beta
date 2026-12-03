@@ -183,6 +183,8 @@ export async function defaultDeps({judge=true,maxModelCalls=null,reviewCache=tru
   const ownerWarmup=async(tenant,log)=>{const [{borrowOwnerSession,MAX_WAIT_FOR_REFRESH_MS},{chromium}]=await Promise.all([import('./owner-session.mjs'),import('playwright')]);
     return borrowOwnerSession({tenant,chromium,log,maxWaitMs:MAX_WAIT_FOR_REFRESH_MS});};
   return {ownerWarmup,capture:captureRun,compare:compareRun,classify:cls.classifyRun,candidate:createCandidate,judge:judges.judge,reviewBudget:budget,reviewProvider:grounded??(settings?{status:()=>({state:'ready',provider:'claude-cli',model:settings.model,effort:settings.effort})}:null),narrationScope:'ui_confirmed',
+    // M7 ext D: flow evidence + a confirming second capture for Motion scripts, only with the Motion drift setting on.
+    motionFlow:(await import('./motion-setting.mjs')).motionDriftEnabled(),
     // Production release attribution + grounded redesign review. Provider errors fail closed per video (job.releaseEvidence.status='error').
     releaseEvidence:createReleaseProvider({log:(m)=>console.error(`[release] ${m}`)}),redesignJudge:judges.redesignJudge,
     exclusions:loadExclusions(), // tools/drift/exclusions.json (temporary module exclusions; fail closed when unreadable)
@@ -217,7 +219,11 @@ export async function runVideo(name,{outDir,deps,dryRun=false,profileDir=null,lo
     if(dryRun){job.status='dry_run';job.summary=`would recapture ${script.steps.length} steps; guard would stop at ${job.mutationPlan.find(p=>p.mutating)?`step ${job.mutationPlan.find(p=>p.mutating).index} (${job.mutationPlan.find(p=>p.mutating).reason})`:'no step'}`;return job;}
     const recordingsDir=join(deps.recordingsRoot,script.recording?.id??'_missing_');
     const runDir=join(dir,'capture');job.evidence.runDir=runDir;
-    const run=await time('capture',()=>deps.capture({scriptPath:src.path,profileDir:videoProfile,tenant:ten.tenant,outDir:runDir,recordingsDir:existsSync(recordingsDir)?recordingsDir:null,...(deps.captureLimits?{limits:deps.captureLimits}:{}),...(deps.rehearse?{rehearse:true}:{}),...(ownerSession?{session:'owner'}:{}),log:(m)=>log(`[${name}] ${m}`)}));
+    // M7 ext D: a Motion script (only with KBS_DRIFT_MOTION=1 + KBS_STUDIO_V2=1: deps.motionFlow) is captured with flow
+    // evidence, and a capture showing a changed flow is captured a second time before anything is proposed from it.
+    const motionFlow=deps.motionFlow===true&&(await import('./motion-flow.mjs')).isMotionScript(script);
+    const captureArgs={scriptPath:src.path,profileDir:videoProfile,tenant:ten.tenant,recordingsDir:existsSync(recordingsDir)?recordingsDir:null,...(deps.captureLimits?{limits:deps.captureLimits}:{}),...(deps.rehearse?{rehearse:true}:{}),...(ownerSession?{session:'owner'}:{}),...(motionFlow?{flowEvidence:true}:{}),log:(m)=>log(`[${name}] ${m}`)};
+    const run=await time('capture',()=>deps.capture({...captureArgs,outDir:runDir}));
     job.captureStatus=run.status;job.session=run.session??null;job.mutationStop=run.mutationStop??null;
     const reqFile=join(runDir,'requests.json');if(existsSync(reqFile)){job.evidence.requests=reqFile;try{job.nonGetRequests=JSON.parse(readFileSync(reqFile,'utf8')).nonGet??[];}catch{}}
     // A write the capture aborted after a rehearsed form step (tolerated:true) never left the browser and already
@@ -258,6 +264,15 @@ export async function runVideo(name,{outDir,deps,dryRun=false,profileDir=null,lo
         reasons:s.reasons,metrics:s.metrics,chromeChanged:s.chromeChanged,target:s.target,guard:s.guard,judge:s.judge,uiReleaseEvidence:s.uiReleaseEvidence??null,evidence:s.evidence,
         ...(shellByStep?{shellRollout:shellByStep[s.index]??null}:{}),
         uiContext:{route:captured?.todayUrl??s.uiReleaseEvidence?.routePath??st?.url??st?.route,slideText:slideText(st),visibleText:captured?.visibleText??null}};})});
+    // M7 ext D (Motion scripts with the setting on only): the flow facts of this capture, and of a second capture when
+    // this one shows a changed flow (a click landing elsewhere / an unexpected screen). One capture never proposes a
+    // structure change (motion-flow.detectMotionFlow requires the same evidence on every capture). Classic jobs: nothing.
+    if(motionFlow){const mf=await import('./motion-flow.mjs');const first=mf.flowFactsFromRun(run,runDir);job.motionFlow={schema:1,attempts:[first]};
+      if(mf.flowSignals(first).length){const confirmDir=join(dir,'capture-confirm');
+        const again=await time('captureConfirm',()=>deps.capture({...captureArgs,outDir:confirmDir})).catch(e=>({status:'error',error:String(e?.message||e).slice(0,300)}));
+        if(again?.status==='aborted'&&/^network_guard:/.test(again.aborted??'')){job.status='aborted_mutating_request';errors.push({stage:'capture_confirm',error:again.aborted});return job;}
+        if(['captured','captured_partial_mutation_guard','partial'].includes(again?.status))job.motionFlow.attempts.push(mf.flowFactsFromRun(again,confirmDir));
+        else job.motionFlow.confirm={status:again?.status??'error',error:again?.aborted??again?.error??null};}}
     // Cross-page app-frame decisions require the whole run. Never create a candidate here.
     job.uiSelection={policy:SELECTION_POLICY,status:'pending',slides:[]};
     if(deps.reviewProvider)job.reviewProvider=deps.reviewProvider.status();

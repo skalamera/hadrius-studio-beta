@@ -53,11 +53,14 @@ export function holdRow(e, extra = {}) {
  * approved flow comparison in the prepared selection (video.repair.structure.flow, with each new step's capture and
  * reviewed line) adds / cuts / moves slides. Nothing is drawn, voiced or rendered here.
  */
-export async function motionStructurePlan({ snap, job, video, detection = null, frontend = null }) {
-  const flow = video?.repair?.structure ?? null;
+export async function motionStructurePlan({ snap, job, video, detection = null, frontend = null, flowStructure = null }) {
+  // Ext D: the confirmed flow comparison from drift's own captures (motionFlowStructure) when the prepared selection has none.
+  const flow = video?.repair?.structure ?? flowStructure?.structure ?? null;
   const st = await import('./motion-structure.mjs');
-  let reach = st.reachFromJob({ snap, job, detection, frontend: null });
-  if (Object.keys(reach).length && frontend) reach = st.reachFromJob({ snap, job, detection, frontend: typeof frontend === 'function' ? await frontend() : frontend });
+  const live = job?.motionFlow ? (await import('./motion-flow.mjs')).liveFactsByIndex(job.motionFlow) : null;
+  const exclude = video?.repair?.structure ? [] : (flowStructure?.cut || []);
+  let reach = st.reachFromJob({ snap, job, detection, frontend: null, live, exclude });
+  if (Object.keys(reach).length && frontend) reach = st.reachFromJob({ snap, job, detection, frontend: typeof frontend === 'function' ? await frontend() : frontend, live, exclude });
   if (!Object.keys(reach).length && !flow) return null;
   const draws = Object.keys(reach).length ? st.planDraws({ snap, reach }) : { draw: [] };
   const plan = { draw: draws.draw };
@@ -71,6 +74,68 @@ export async function motionStructurePlan({ snap, job, video, detection = null, 
   if (!plan.draw.length && !plan.remove && !plan.insert && !plan.order) return null;
   if (!plan.draw.length) delete plan.draw;
   return { plan, reach };
+}
+
+/**
+ * Ext D: drift's own flow comparison for a Motion video (motion-flow.detectMotionFlow over job.motionFlow: the capture and
+ * its retry). -> null (nothing confirmed) | {structure:{flow}, cut, evidence, notes} | {structure:null, notes}. Each added
+ * slide's line comes from the classic review path (`review(input)` -> {narration:{text, proof}}); without one, or when the
+ * review does not confirm a line, the video holds (motion_added_step_unreviewed). review === false: detection only.
+ */
+export async function motionFlowStructure({ snap, job, detection = null, review = null }) {
+  if (!job?.motionFlow) return null;
+  const mf = await import('./motion-flow.mjs');
+  const det = mf.detectMotionFlow({ snap, attempts: job.motionFlow.attempts, detection });
+  if (!det.proposal) return det.notes.length ? { structure: null, notes: det.notes } : null;
+  const p = det.proposal;
+  if (review !== false) {
+    const { newLineProofOk } = await import('./motion-structure.mjs');
+    const step = (i) => job?.steps?.find((s) => s.index === i);
+    for (const a of p.added) {
+      const where = `new screen after slide ${a.after} (${a.reviewInput.screen.dialog ? `"${a.reviewInput.screen.dialog.title}" dialog` : a.reviewInput.screen.url})`;
+      check(typeof review === 'function', 'motion_added_step_unreviewed', `${where}: no narration review is available on this Mac`);
+      const idx = (detection || snap.script).steps.find((s) => s.motionSceneId === a.after)?.index;
+      const images = [step(idx)?.evidence?.recorded, a.reviewInput.screen.image, step(idx + 1)?.evidence?.recorded].filter(Boolean);
+      let r = null;
+      try { r = await review({ name: snap.name ?? snap.spec?.name, ...a.reviewInput, images }); }
+      catch (e) { hold('motion_added_step_unreviewed', `${where}: ${e instanceof MotionHold ? e.detail : `the review failed (${String(e?.message || e).slice(0, 160)})`}`); }
+      check(r?.narration && newLineProofOk(r.narration.proof, r.narration.text), 'motion_added_step_unreviewed', `${where}: the line was not written and independently confirmed`);
+      a.entry.narration = { text: r.narration.text, proof: r.narration.proof };
+    }
+  }
+  return { structure: { flow: p.flow, source: 'drift-flow-detector' }, cut: p.cut, moved: p.moved, added: p.added.map((a) => a.after), evidence: p.evidence, notes: det.notes };
+}
+
+/**
+ * Ext D: the structure repair the ACTIVE baseline was promoted from, bound by hashes: the M6 journal of the baseline's
+ * publish names the release sha256; the retained release (.drift-cache/automation/results/.../certify/release.json) must
+ * hash to it, be a valid structure release, certify exactly the baseline's video (candidateSha256 = baseline.mp4.sha256)
+ * and its slide order must be the promoted spec's. -> Set of slide ids it inserted or moved, or null.
+ */
+export function certifiedStructure({ repo, stateRoot, name, snap }) {
+  try {
+    const mj = readJson(path.join(repo, 'out', '_motion', name, 'publish', snap.baseline.publishId, 'journal.json'));
+    const want = mj?.release?.sha256;
+    if (mj?.finished?.status !== 'published' || !SHA256.test(String(want ?? ''))) return null;
+    const results = path.join(stateRoot, 'results');
+    if (!fs.existsSync(results)) return null;
+    for (const key of fs.readdirSync(results)) {
+      const dir = path.join(results, key, name);
+      if (!fs.existsSync(dir)) continue;
+      for (const r of fs.readdirSync(dir)) {
+        const file = path.join(dir, r, 'certify', 'release.json');
+        if (!fs.existsSync(file) || fs.lstatSync(file).isSymbolicLink()) continue;
+        const bytes = fs.readFileSync(file);
+        if (sha256(bytes) !== want) continue;
+        const rel = validateMotionRelease(JSON.parse(bytes.toString('utf8')));
+        const order = snap.spec.scenes.filter((s) => s.type === 'step').map((s) => s.id);
+        if (rel.name !== name || rel.narration?.mode !== 'structure' || rel.candidateSha256 !== snap.baseline.mp4?.sha256 || canon(rel.narration.structure.order) !== canon(order)) return null;
+        const ids = rel.narration.structure.ops.filter((o) => o.op === 'insert' || o.op === 'move').map((o) => o.sceneId);
+        return ids.length ? new Set(ids) : null;
+      }
+    }
+  } catch { return null; }
+  return null;
 }
 
 function localMotionEvidence(repo, name) {
@@ -195,6 +260,19 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
   const depsFor = async () => (renderDeps ||= (await import('./motion-render-repairs.mjs')).defaultDeps(repo));
   const qaVersion = deps.qaVersion || motionQaVersion();
   const counts = { renders: 0, certifications: 0, reused: 0 };
+  // Ext D: the classic review path for a NEW slide's line (author + independent verifier). deps.addedStepReview (tests:
+  // a fake) or, when the automation hands over its review settings (deps.review: binary, model, effort, budget,
+  // outputDir), the Codex adapter. Nothing else: without one an added slide holds (motion_added_step_unreviewed).
+  let reviewer;
+  const addedStepReview = async () => {
+    if (reviewer !== undefined) return reviewer;
+    if (typeof deps.addedStepReview === 'function') return (reviewer = deps.addedStepReview);
+    if (deps.review?.outputDir && deps.review.binary) {
+      const [{ createAddedStepReviewer }, { runCodexReview }] = await Promise.all([import('./motion-flow.mjs'), import('./codex-review.mjs')]);
+      return (reviewer = createAddedStepReviewer({ ...deps.review, runReview: deps.review.runReview || runCodexReview }));
+    }
+    return (reviewer = null);
+  };
 
   /** Before routing: engine + replay/structure preflight. -> {engine:'classic'} | {engine:'motion', ...} | {hold: row} */
   async function preflight({ name, script }) {
@@ -211,7 +289,9 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
       const detection = script || { steps: [] };
       const lib = libraryScriptFor(snap.spec, snap.script);
       const libraryForm = lib.ok && canon(lib.script.steps.map(replayProjection)) === canon(detection.steps.map(replayProjection));
-      const plan = preflightMotionReplay({ baselineSpec: snap.spec, baselineScript: snap.script, script: libraryForm ? snap.script : detection });
+      // Ext D: slides a certified structure repair (bound to this promoted baseline) inserted or moved replay in today's order.
+      const certified = certifiedStructure({ repo, stateRoot, name, snap });
+      const plan = preflightMotionReplay({ baselineSpec: snap.spec, baselineScript: snap.script, script: libraryForm ? snap.script : detection, certified });
       return { engine: 'motion', shared, snap, plan, detection };
     } catch (e) {
       if (!(e instanceof MotionHold)) throw e;
@@ -232,7 +312,11 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
       // Read lazily: only when a captured slide could not be reached (local mirror objects only; never a fetch).
       const frontend = async () => (typeof deps.frontend === 'function' ? deps.frontend({ name, job, snap })
         : deps.frontend === null ? null : (await import('./motion-structure.mjs')).defaultFrontendEvidence({ job, repo }));
-      const structure = await motionStructurePlan({ snap, job, video, detection: ctx.detection, frontend });
+      // Ext D: drift's own confirmed flow comparison (capture + retry) when the prepared selection carries none.
+      const flowStructure = video?.repair?.structure ? null : await motionFlowStructure({ snap, job, detection: ctx.detection, review: async (input) => { const r = await addedStepReview(); check(typeof r === 'function', 'motion_added_step_unreviewed', 'no narration review is available on this Mac'); return r(input); } });
+      if (flowStructure?.evidence?.length) base.flow = { evidence: flowStructure.evidence, notes: flowStructure.notes };
+      else if (flowStructure?.notes?.length) base.flow = { evidence: [], notes: flowStructure.notes };
+      const structure = await motionStructurePlan({ snap, job, video, detection: ctx.detection, frontend, flowStructure });
       const hasActions = (video?.repair?.actions || []).length > 0 || (video?.repair?.extended || []).length > 0;
       const changes = structure && !hasActions ? [] : motionChangesFromPrepared({ job, repair: video?.repair, snap, detection: ctx.detection, allowNarration: bound.length > 0 });
       if (changes.length) validateMotionPatch({ baselineSpec: snap.spec, baselineScript: snap.script, scenes: snap.scenes, changes });     // before any render
@@ -280,7 +364,8 @@ export function createMotionAdapter({ repo, stateRoot, inputKey, selection, shar
   }
   /** Ext C: does this Motion video need a structure repair (drawn / added / cut / moved) even though routing did not pick it? */
   async function wantsStructure({ ctx, job, video }) {
-    try { return !!(await motionStructurePlan({ snap: ctx.snap, job, video, detection: ctx.detection, frontend: null }))
+    try { const flowStructure = video?.repair?.structure ? null : await motionFlowStructure({ snap: ctx.snap, job, detection: ctx.detection, review: false });
+      return !!flowStructure?.structure || !!(await motionStructurePlan({ snap: ctx.snap, job, video, detection: ctx.detection, frontend: null, flowStructure }))
       || Object.keys((await import('./motion-structure.mjs')).reachFromJob({ snap: ctx.snap, job, detection: ctx.detection })).length > 0; }
     catch (e) { if (e instanceof MotionHold) return true; throw e; }
   }

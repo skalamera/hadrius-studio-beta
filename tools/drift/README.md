@@ -253,7 +253,56 @@ same intent, the Motion adapter repairs it instead of holding:
    out/drift-runs/motion-structure-dryrun-<id>` (cases a unreachable→drawn, b cut, c added, d reordered, e feature
    removed, tamper; synthetic findings, FAKE drawing model / voice / ASR; ~20-25 min; intermediates pruned).
 
-Tests (synthetic only): `tests/drift/motion-draw.test.mjs`, `motion-structure.test.mjs`, `tests/drift/motion-automation.test.mjs`, `motion-publish-drift.test.mjs`,
+**Ext D: where the flow comparison and the live facts come from (`motion-flow.mjs`, `capture.mjs`; same gate, still dark).**
+1. *Live reach facts* (every capture, classic too, additive only): each replayed step in `run.json` carries
+   `httpStatus` (the main-document response of the step's own navigation, else of the page it is on; `null` for a
+   client-side route change), `finalUrl` (the address after redirects, before acting), `redirected` (that navigation
+   ended elsewhere) and `navEntry`/`navLabel` (`present` when the app menu — `nav`/`aside`/`role=navigation|menubar`
+   links — links the step's page, a parent route of it or the control's label; `missing` otherwise; `null` with fewer
+   than 3 menu links). Classic consumers never read them: against HEAD's `captureRun` with the same fake browser,
+   actions, files and `run.json` are identical once these five step keys are removed; weekly job steps do not carry
+   them. Motion reads them from `job.motionFlow.attempts[0]` into `decideReach` (`reachFromJob({live})`).
+2. *Flow evidence + retry* (Motion scripts only, only when `motionDriftEnabled()`: `weekly.mjs` `deps.motionFlow`).
+   The capture runs with `flowEvidence:true`: after a click that lands on a different page than the next recorded one
+   (`click_destination_differs`), or opens a modal although the next recorded control was not in a dialog, it saves
+   `step-NN-after.png`, the address/title/dialog title and the links there (the dialog's, when open) that lead to the next
+   recorded page; exactly one, read-only (mutation guard; network guard as always) link is followed and `reachedNext`
+   recorded. When that capture shows any such signal, the video is captured a SECOND time (`capture-confirm/`; a write
+   the guard aborted there fails the video as `aborted_mutating_request`). Both go into `job.motionFlow`
+   (`flowFactsFromRun`: hashed screenshots).
+3. *Detector* (`detectMotionFlow`, conservative; every rule must hold on EVERY capture, so one flaky capture never
+   proposes anything):
+   - **added** — the click on slide *k* lands on a new page (path not in the published flow, not a sign-in page) or a new
+     dialog (title is no recorded step's title/label), and ONE read-only link there reached slide *k+1*'s page. E.g.
+     "Rule templates" now opens `/rules/setup` and its link "Blank rule" goes to `/rules/new` → a new captured slide after
+     *k*: action = click that link, picture = today's screenshot, box = the link, narration = the review below.
+   - **cut** — slide *k*'s control is missing (or its page answers 404 / redirects to *k+1*'s page) while the click before
+     it now lands on *k+1*'s page (or *k*'s address redirects there) and *k+1* resolves. E.g. "Open settings" is gone and
+     "Settings" goes straight to the form → *k* is cut (and is not drawn or held as unreachable/removed).
+   - **moved** — pages *k* and *k+1* are reached only in swapped order: *k+1*'s click lands on *k*'s page and the clicks
+     around them (*k-1* → *k+1*'s page, *k* → *k+2*'s page) agree (at least one of them must exist). E.g. A→C→B→D.
+   - Anything else — a confirmed landing no rule explains, a step fitting two rules, non-adjacent slides, a capture at
+     pixel ratio ≠ 1 — gives NO proposal; existing holds/routing stay, with a plain-English note (`row.flow.notes`).
+4. *Wiring* (`motion-automation.motionFlowStructure`): with no flow comparison in the prepared selection, the detector's
+   becomes `video.repair.structure.flow` for `structureFromFlow` → `renderMotionStructureRepair` (ext C). An added slide's
+   line goes through the classic review path (`createAddedStepReviewer`: an author answer + a separate verifier answer on
+   the same images through the `runCodexReview` adapter; both must agree verbatim and the verifier must call it accurate;
+   its proof passes `newLineProofOk`). `automation.mjs` hands the adapter the run's review binary/model/effort/budget
+   (`model-cache/motion-added-step`); tests inject a fake. No review, a disagreement or a failure holds
+   `motion_added_step_unreviewed`. `wantsStructure` only detects (never calls the review). The plan (incl. the proof)
+   is in the cache key; `row.flow.evidence` lists the sentences.
+5. *Next week* (`certifiedStructure` + `preflightMotionReplay({certified})`): a new step replays with its neighbour's
+   recording time + 1 ms and a moved one with its original time, so same-page replay-order checks would hold the
+   promoted video. They are skipped only for slides a certified structure repair inserted or moved, bound by hashes:
+   the active baseline's M6 journal (`finished.status = published`) names the release sha256, the retained
+   `.drift-cache/automation/results/.../certify/release.json` must hash to it, be a valid `structure` release, certify
+   the baseline's own video (`candidateSha256 = baseline.mp4.sha256`) and give the promoted spec's slide order. Tampered
+   or missing → the old check applies (hold). Fix found on the way: a captured NEW slide now gets `stepId = media.pre`
+   (M6 `scriptProblems` refused to publish it before).
+
+Tests (synthetic only): `tests/drift/motion-flow.test.mjs` (rules, retry, live facts, review path, capture fields,
+classic capture, weekly retry), `motion-flow-e2e.test.mjs` (two captures → added slide → reviewed line → certified
+structure repair → approve → M6 publish → promote → next run `no_change`; a tampered release holds again); `tests/drift/motion-draw.test.mjs`, `motion-structure.test.mjs`, `tests/drift/motion-automation.test.mjs`, `motion-publish-drift.test.mjs`,
 `motion-e2e.test.mjs` (detection → repair → certificate → approval → publish → promotion → next run sees
 no change → Undo; also an article video, live and draft, fed through the bridge feed), `motion-article.test.mjs`
 (article patch, text replacements, feed, live check/executor refusals, publish + exact Undo), `motion-narration.test.mjs`

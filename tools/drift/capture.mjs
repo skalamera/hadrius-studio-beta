@@ -463,6 +463,30 @@ const LOADING_FN=`() => { const vis = (el) => { const r = el.getBoundingClientRe
   const texts = Array.from(document.querySelectorAll('body *')).filter(el => el.children.length === 0 && /^\\s*Loading\\.{0,3}\\s*$/i.test(el.textContent || '') && vis(el));
   const busy = Array.from(document.querySelectorAll('[aria-busy="true"],[role="progressbar"]')).filter(vis);
   return texts.length + busy.length > 0 && !Array.from(document.querySelectorAll('main h1, main h2, h1')).some(vis); }`;
+// M7 ext D, live reach evidence: the app's navigation links (nav/aside/menubar) -> is the step's page still in the menu?
+// Read-only. Additive step fields only (httpStatus, finalUrl, redirected, navEntry, navLabel); classic consumers
+// (compare.mjs, classify.mjs, weekly.mjs job steps) never read them.
+export const NAV_FN=`() => { const out = []; const seen = new Set();
+  document.querySelectorAll('nav a[href], aside a[href], [role="navigation"] a[href], [role="menubar"] a[href]').forEach(el => { let p = null; try { p = new URL(el.href).pathname; } catch {} if (!p) return;
+    p = p.replace(/\\/+$/, '') || '/'; const name = (el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+    const k = p + '|' + name; if (seen.has(k)) return; seen.add(k); out.push({ path: p, name }); });
+  return out.slice(0, 400); }`;
+/** links (NAV_FN) + recorded step -> {navEntry:'present'|'missing'|null, navLabel}. null = no app menu to judge by (<3 links). */
+export function navEntryFor(links,step){
+  if(!Array.isArray(links)||links.length<3)return {navEntry:null,navLabel:null};
+  const raw=pathOf(step?.url)??(typeof step?.url==='string'?step.url.split(/[?#]/)[0]:null);if(!raw)return {navEntry:null,navLabel:null};
+  const route=raw.replace(/\/+$/,'')||'/';
+  const exact=links.find(l=>l?.path===route);
+  const prefix=links.filter(l=>typeof l?.path==='string'&&l.path!=='/'&&route.startsWith(l.path+'/')).sort((a,b)=>b.path.length-a.path.length)[0];
+  const named=step?.target?.name?links.find(l=>clean(l?.name)===clean(step.target.name)):null;
+  const m=exact??prefix??named??null;
+  return m?{navEntry:'present',navLabel:m.name||m.path}:{navEntry:'missing',navLabel:null};
+}
+// M7 ext D (Motion flowEvidence mode only): an open modal dialog after a click, with its title.
+export const DIALOG_FN=`() => { const d = document.querySelector('[role="dialog"][data-state="open"],[role="alertdialog"][data-state="open"],[aria-modal="true"],dialog[open]');
+  if (!d) return { __driftDialog: true, open: false };
+  const h = d.querySelector('h1,h2,h3,[id$="title"]'); return { __driftDialog: true, open: true, title: ((h && h.textContent) || d.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 120) }; }`;
+
 // tenantName (from tenants.mjs) is passed in; `academy` is kept for the Academy checks and older fakes.
 const PROBE_FN=`(tenantName) => ({ url: location.href, hasPassword: !!document.querySelector('input[type="password"]'),
   hasAppNav: !!document.querySelector('a[href*="/overview"], a[href*="/settings"], nav a[href*="/people"]'),
@@ -518,7 +542,10 @@ export async function captureRun({scriptPath,profileDir=null,outDir,base=APP_BAS
   // sign-in borrowed from their running Chrome (owner-session.mjs) so the replay sees the same records as the
   // original recording; non-persistent context, short-lived tokens only, never used for fixtures.
   session:sessionMode='automation',borrowSession=null,
-  rehearse=false}){ // walk through forms up to (never including) the saving step; see rehearsalFor()
+  rehearse=false, // walk through forms up to (never including) the saving step; see rehearsalFor()
+  // M7 ext D, Motion scripts only (weekly.mjs, behind KBS_DRIFT_MOTION=1 + KBS_STUDIO_V2=1): after a click that lands on
+  // an unexpected page/dialog, screenshot it and follow the ONE read-only link that continues to the next recorded page.
+  flowEvidence=false}){
   const script=JSON.parse(readFileSync(scriptPath,'utf8'));
   if(existsSync(outDir))throw new Error('output_exists');
   mkdirSync(outDir,{mode:0o700});
@@ -603,6 +630,9 @@ export async function captureRun({scriptPath,profileDir=null,outDir,base=APP_BAS
   const overall=setTimeout(()=>{abortReason=abortReason??'overall_timeout';ctx.close().catch(()=>{});},limits.totalMs);
   let page=null;
   try{await guard(ctx);if(fixture?.pageInit)await ctx.addInitScript(fixture.pageInit);page=ctx.pages()[0]||await ctx.newPage();await page.setViewportSize(geometry.viewport);
+    // Ext D live reach evidence: the last main-document response (status/url/redirect), read-only.
+    let docResp=null;
+    page.on('response',(r)=>{try{const q=r.request();if(!q.isNavigationRequest()||(page.mainFrame&&q.frame()!==page.mainFrame()))return;docResp={status:r.status(),url:r.url(),redirected:!!q.redirectedFrom()};}catch{}});
     if(fixture)page.on('response',(r)=>{const q=r.request();if(['GET','HEAD','OPTIONS'].includes(q.method()))return;let u;try{u=new URL(q.url());}catch{return;}
       fixture.onResponse({method:q.method(),host:u.hostname,path:u.pathname,status:r.status(),json:()=>r.json()});});
     // "Leave page? Unsaved changes" (beforeunload) is accepted: leaving discards a rehearsed, never-saved form.
@@ -623,6 +653,35 @@ export async function captureRun({scriptPath,profileDir=null,outDir,base=APP_BAS
       rec.idText=await page.evaluate(`(${ID_TEXT_FN})()`).catch(()=>[]);
       // Grounding for the narration judge (classify.mjs): what is actually rendered as text right now.
       rec.visibleText=await page.evaluate(`(document.body?.innerText||'').replace(/\\n{2,}/g,'\\n').slice(0,20000)`).catch(()=>null);};
+    // Ext D (flowEvidence, Motion only): the click landed on another page than the next recorded one, or opened a dialog
+    // the recording's next step was not in. Keep today's screen (screenshot, address, title, dialog) and the links on it
+    // (the dialog's when one is open) that lead to the next recorded page. Exactly one, and only a read-only link
+    // (mutation guard + network guard), is followed; whether that reached the next page is recorded. Never anything else.
+    const afterClickEvidence=async(rec,next)=>{
+      const differs=run.findings.some(f=>f.step===rec.index&&f.kind==='click_destination_differs');
+      const dlg=await page.evaluate(`(${DIALOG_FN})()`).catch(()=>null);
+      const dialogOpen=!!(dlg&&typeof dlg==='object'&&!Array.isArray(dlg)&&dlg.open===true);
+      const unexpectedDialog=dialogOpen&&pathOf(page.url())===pathOf(next.url)&&!!next.target&&next.target.inDialog!==true;
+      if(!differs&&!unexpectedDialog)return;
+      const shot=`step-${String(rec.index).padStart(2,'0')}-after.png`;
+      await page.screenshot({path:join(outDir,shot),timeout:10000});
+      const want=pathOf(next.url);
+      const cands=await page.evaluate(`(${CANDIDATES_FN})(${JSON.stringify({sel:CANDIDATE_SEL,css:''})})`).catch(()=>[]);
+      const bridges=(Array.isArray(cands)?cands:[]).filter(c=>c&&c.visible!==false&&c.href&&pathOf(c.href)===want&&!c.hiddenBehindModal&&(!dialogOpen||c.inDialog));
+      const ev={url:page.url(),title:await page.title().catch(()=>null),dialog:dialogOpen?{title:String(dlg.title??'').slice(0,120)}:null,screenshot:shot,
+        bridgeCount:bridges.length,bridge:null,reachedNext:false,
+        visibleText:await page.evaluate(`(document.body?.innerText||'').replace(/\\n{2,}/g,'\\n').slice(0,4000)`).catch(()=>null)};
+      rec.afterClick=ev;save();
+      if(bridges.length!==1)return;
+      const b=bridges[0],m=classifyStepMutation({action:'click',target:{name:b.name,role:b.role,tag:b.tag}},b);
+      ev.bridge={name:b.name,role:b.role,href:b.href,bbox:b.bbox??null,mutating:m.mutating,reason:m.reason};
+      if(m.mutating||b.role!=='link')return;
+      const h=await page.evaluateHandle((i)=>window.__driftCandidates?.[i]??null,b.i);
+      const before=page.url();await h.click({timeout:10000});ev.bridgeClicked=true;
+      await page.waitForURL(u=>u.href!==before,{timeout:5000}).catch(()=>{});await settle();checkAbort();
+      const still=await page.evaluate(`(${DIALOG_FN})()`).catch(()=>null);
+      ev.afterBridgeUrl=page.url();ev.reachedNext=pathOf(page.url())===want&&!(still&&still.open===true);save();
+    };
     let stopped=null,resumedFrom=null,readPrerequisite=null,closedFilterVerified=false;
     const failReadPrerequisite=(rec,reason)=>{
       readPrerequisite??={index:rec.index,expectedState:'CLOSED',reason};run.prerequisiteStop=readPrerequisite;
@@ -640,7 +699,8 @@ export async function captureRun({scriptPath,profileDir=null,outDir,base=APP_BAS
       // "drawn, not checked" row. Ordinary capture:false actions are NOT drawn and still replay below.
       if(isDrawnStep(step)){run.steps.push(drawnRow(step));(run.coverage??={drawnNotChecked:[]}).drawnNotChecked.push(step.index);save();continue;}
       net.setStep(step.index);
-      const rec={index:step.index,action:step.action,url:step.url,route:step.route??null,recordedMedia:step.media?.pre??null,mutation:plan.find(p=>p.index===step.index)??null};run.steps.push(rec);
+      const rec={index:step.index,action:step.action,url:step.url,route:step.route??null,recordedMedia:step.media?.pre??null,mutation:plan.find(p=>p.index===step.index)??null,
+        httpStatus:null,finalUrl:null,redirected:null,navEntry:null,navLabel:null};run.steps.push(rec);
       const toleratedBefore=net.tolerated();
       if(readPrerequisite){
         rec.prerequisiteUnverified=true;rec.prerequisiteFailure=readPrerequisite;
@@ -652,10 +712,11 @@ export async function captureRun({scriptPath,profileDir=null,outDir,base=APP_BAS
       try{await withTimeout((async()=>{
         checkAbort();
         // Before a stop, a non-navigate step whose route differs is reached by direct GET navigation (recorded url).
+        let gotoResp=null,gotoTo=null;
         if(step.action==='navigate'||urlKey(page.url())!==step.route){
           const to=step.action==='navigate'?step.value||step.url:step.url;
           if(rec.index>0&&step.action!=='navigate')rec.reachedByDirectNavigation=true;
-          await page.goto(to,{waitUntil:'domcontentloaded',timeout:30000});}
+          gotoTo=to;gotoResp=await page.goto(to,{waitUntil:'domcontentloaded',timeout:30000});}
         if(stopped!==null){rec.prerequisiteUnverified=true;rec.mutationGuard={status:'captured_by_direct_navigation',performed:false,reason:`earlier mutating step ${stopped} was not replayed; state before this navigate is unverified`};}
         const p=await probe(page);checkAbort();
         if(!p.signedIn){rec.error='signed_out_midrun';throw new Error('signed_out_midrun');}
@@ -676,6 +737,14 @@ export async function captureRun({scriptPath,profileDir=null,outDir,base=APP_BAS
         // A page still showing only a loading indicator is not today's UI: wait a bit longer, then record it.
         for(let w=0;w<limits.loadingWaitMs/1000&&await page.evaluate(`(${LOADING_FN})()`).catch(()=>false);w++)await page.waitForTimeout(1000);
         if(await page.evaluate(`(${LOADING_FN})()`).catch(()=>false)){rec.pageState='loading';run.findings.push({step:rec.index,kind:'page_still_loading',detail:`still loading after ${limits.loadingWaitMs/1000}s extra wait`});}
+        // Ext D live reach facts (decideReach): main-document status, the address after redirects, whether this step's
+        // own navigation was redirected, and whether the app's menu still leads to the step's page.
+        {rec.finalUrl=page.url();
+          const st=typeof gotoResp?.status==='function'?gotoResp.status():(docResp&&pathOf(docResp.url)===pathOf(rec.finalUrl)?docResp.status:null);
+          rec.httpStatus=Number.isInteger(st)?st:null;
+          let viaRedirect=false;try{viaRedirect=!!gotoResp?.request?.()?.redirectedFrom?.();}catch{}
+          rec.redirected=gotoTo?(viaRedirect||(!!pathOf(gotoTo)&&pathOf(gotoTo)!==pathOf(rec.finalUrl))):(docResp&&pathOf(docResp.url)===pathOf(rec.finalUrl)?docResp.redirected:null);
+          Object.assign(rec,navEntryFor(await page.evaluate(`(${NAV_FN})()`).catch(()=>null),step));}
         let today=null,res=null,cands=null;
         if(step.target&&['click','hover','view','type','press','upload'].includes(step.action)){
           const t=step.target,recordedRect=t.hint?.bbox??t.bbox??null;
@@ -790,6 +859,7 @@ export async function captureRun({scriptPath,profileDir=null,outDir,base=APP_BAS
           else run.findings.push({step:rec.index,kind,expected,actual:page.url()});};
         if(next?.url&&next.url!==step.url&&pathOf(page.url())!==pathOf(next.url))await flowCheck('click_destination_differs',next.url);
         if(next?.url&&next.url===step.url&&pathOf(page.url())!==pathOf(step.url))await flowCheck('click_navigated_unexpectedly',step.url);
+        if(flowEvidence&&next?.url&&!next.drawn&&!fd?.perform){checkAbort();await afterClickEvidence(rec,next);}
         checkAbort();await fixtureDone();
       })(),limits.stepMs,`step${step.index}`);}
       catch(e){rec.error=rec.error??e.message;if(closedCounterTarget(step.target,step.url)||(closedFilterVerified&&step.target?.role==='link'))failReadPrerequisite(rec,'closed_filter_or_donor_capture_failed');if(/aborted|tenant|signed_out|overall/.test(e.message)||syncAbort()){run.aborted=abortReason??e.message;break;}}
