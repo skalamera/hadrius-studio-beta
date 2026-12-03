@@ -645,7 +645,7 @@ export function createMotionPublisher(deps) {
     const id = p?.baseline?.pylon?.articleId;
     if (!id || !pylon?.getArticle) return null;
     const hit = articleLive.get(id);
-    if (hit && Date.now() - hit.at < 60000) return hit.live;
+    if (hit && Date.now() - hit.at < (hit.live === false ? 30000 : 60000)) return hit.live;
     let live = null;
     try { const a = await pylon.getArticle(id); live = a ? articleState(a).published : null; } catch { live = null; }
     articleLive.set(id, { at: Date.now(), live });

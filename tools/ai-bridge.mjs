@@ -2344,11 +2344,12 @@ async function motionRecorderSlot({ signal } = {}) {
   return { profileDir: slotProfileDir(slot), release: () => { if (released) return; released = true; aiSlots.push(slot); pumpAiQueue(); } };
 }
 // Whether a published video's Pylon article is still a draft, for the Record with Claude chat's status line. Never blocks a
-// chat read for long: a cached answer (10 min), else one Pylon read raced against 1.5 s (null = not known yet).
+// chat read for long: a cached answer, else one Pylon read raced against 1.5 s (null = not known yet). A "still a draft"
+// answer is kept only 30 s, so publishing the article in Pylon shows in the chat on the next look; "live" is kept 10 min.
 const pylonDraftSeen = new Map();   // articleId -> { at, draft: bool|null, pending: Promise|null }
 async function pylonArticleDraft(articleId) {
   const hit = pylonDraftSeen.get(articleId);
-  if (hit && Date.now() - hit.at < 10 * 60e3) return hit.draft;
+  if (hit && Date.now() - hit.at < (hit.draft === true ? 30e3 : 10 * 60e3)) return hit.draft;
   const rec = hit || { at: 0, draft: null, pending: null };
   if (!rec.pending) {
     rec.pending = pylonGetArticle(articleId).then((a) => { rec.draft = a ? !a.is_published : null; }, () => {}).finally(() => { rec.at = Date.now(); rec.pending = null; });
