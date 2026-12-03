@@ -302,9 +302,9 @@ test('ungrounded steps: every one is reported (id, instruction, why) with a sent
   assert.ok(err instanceof PolicyError);
   assert.deepEqual([err.code, err.scope], ['ungrounded', 'steps']);
   assert.deepEqual(err.steps.map((s) => [s.n, s.id, s.instruction]), [[1, 'p01', 'Open the marketing list.'], [2, 'p02', 'Click Assign risk.']]);
-  assert.match(err.steps[0].problem, /was not verified in the source/);
+  assert.equal(err.steps[0].problem, 'Claude could not confirm this step in the code');
   assert.match(err.steps[1].problem, /label "Assign risk" is not in its quoted source/);
-  assert.equal(err.message, "steps 1 ('Open the marketing list.') and 2 ('Click Assign risk.') could not be confirmed in the app's code");
+  assert.equal(err.message, "steps 1 ('Open the marketing list.': Claude could not confirm this step in the code) and 2 ('Click Assign risk.': its label \"Assign risk\" is not in its quoted source) could not be confirmed in the app's code");
   // a shape problem anywhere still wins (shape repair first); never reading the source is not a step problem
   const q = goodPlan(); q.steps[0].evidence.verified = false; q.steps[1].action = 'dance';
   assert.throws(() => validatePlan(q, { turns: 5 }), (e) => e.code === 'invalid_plan');
@@ -314,7 +314,7 @@ test('ungrounded steps: every one is reported (id, instruction, why) with a sent
   assert.throws(() => validatePlan(route, { turns: 5 }), (e) => e.scope === 'route');
   // one step: its reason; markup-free, shortened instruction; more than three are counted
   assert.equal(stepsSentence([{ n: 5, instruction: 'Click "Send campaign"', problem: 'its evidence was not verified in the source' }]), "step 5 ('Click \"Send campaign\"') could not be confirmed in the app's code (its evidence was not verified in the source)");
-  assert.match(stepsSentence([1, 2, 3, 4, 5].map((n) => ({ n, instruction: `Step ${n}`, problem: 'x' }))), /^steps 1 \('Step 1'\), 2 \('Step 2'\), 3 \('Step 3'\) and 2 more could not/);
+  assert.match(stepsSentence([1, 2, 3, 4, 5].map((n) => ({ n, instruction: `Step ${n}`, problem: 'x' }))), /^steps 1 \('Step 1': x\), 2 \('Step 2': x\), 3 \('Step 3': x\) and 2 more could not/);
   assert.ok(stepsSentence([{ n: 1, instruction: 'a '.repeat(200), problem: 'x' }]).length < 200);
 });
 

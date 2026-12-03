@@ -83,6 +83,132 @@
     return parts.length >= 2 && parts.length <= 5 && parts.every((p) => p.length <= 48) ? parts : [];
   }
 
+  // ================================================================ What Claude is doing (both chats)
+  // The bridge keeps `activity` on a chat: { items: [{ at, kind: tool|note|thinking|error, text, purpose }], counts:
+  // { files, searches, turns } } for its current operation. While Claude works: the latest item as a one-line status,
+  // the counters and a Show details / Hide details toggle over the whole list (newest at the bottom, following new items
+  // unless the person scrolled up). On a finished or failed message: a collapsed "What Claude did (N steps)" toggle.
+  // Every text is set as text. Toggle state is remembered per chat for this page session.
+  const ACT_PATHS = {
+    file: 'M4 1.8h5.2L12.5 5v9.2H4zM9 1.8V5h3.5',
+    search: 'M7 2.5a4.5 4.5 0 1 1 0 9a4.5 4.5 0 0 1 0-9zM10.3 10.3l3.4 3.4',
+    tool: 'M8 4.5a3.5 3.5 0 1 1 0 7a3.5 3.5 0 0 1 0-7zM8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2',
+    note: 'M2.5 3.5h11v7H7l-3 2.5v-2.5H2.5z',
+    thinking: 'M8 2v3M8 11v3M2 8h3M11 8h3M4 4l1.8 1.8M10.2 10.2L12 12M12 4l-1.8 1.8M5.8 10.2L4 12',
+    error: 'M8 2l6.5 11.5h-13zM8 6.5v3.2M8 11.6v.1',
+  };
+  const PURPOSE = { plan: 'Planning', 'plan-format': 'Formatting the plan', 'plan-repair': 'Fixing the plan', 'plan-route': 'Checking the start page', 'plan-step-repair': 'Fixing plan steps',
+    slide: 'Looking at the slide', draw: 'Drawing the screen', 'draw-repair': 'Fixing the drawing', redraw: 'Redrawing the slide' };
+  function actIcon(it) {
+    const name = it.kind !== 'tool' ? it.kind : /^Reading /.test(it.text) ? 'file' : /^(Searching|Listing|Looking)/.test(it.text) ? 'search' : 'tool';
+    const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg'), path = document.createElementNS(NS, 'path');
+    for (const [k, v] of [['viewBox', '0 0 16 16'], ['aria-hidden', 'true']]) svg.setAttribute(k, v);
+    for (const [k, v] of [['d', ACT_PATHS[name] || ACT_PATHS.tool], ['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '1.4'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) path.setAttribute(k, v);
+    svg.append(path);
+    const s = el('span', 'cc-act-ic'); s.append(svg); s.dataset.icon = name;
+    return s;
+  }
+  // The one-line status: a read file by its name, Claude's notes and thinking as they are.
+  function actNow(it) {
+    if (!it) return '';
+    if (it.kind === 'thinking') return `Thinking: ${it.text}`;
+    return it.kind === 'tool' ? it.text.replace(/^(Reading|Listing) (?:\S*\/)?([^/\s]+)$/, '$1 $2') : it.text;
+  }
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  function actCount(a) {
+    const c = a?.counts || {}, say = [];
+    if (c.files) say.push(plural(c.files, 'file', 'files'));
+    if (c.searches) say.push(plural(c.searches, 'search', 'searches'));
+    return say.join(' · ');
+  }
+  const actOpen = new Map();
+  function actIsOpen(key) {
+    if (actOpen.has(key)) return actOpen.get(key);
+    try { const v = sessionStorage.getItem(`studioChatAct:${key}`); if (v !== null) return v === '1'; } catch { /* no session storage */ }
+    return false;
+  }
+  function setActOpen(key, open) { actOpen.set(key, open); try { sessionStorage.setItem(`studioChatAct:${key}`, open ? '1' : '0'); } catch { /* no session storage */ } }
+  // key: 'c:<chatId>' (Record with Claude: cs.chat) or 's:<entry key>' (a slide-chat entry); live: Claude is working.
+  function actData(key) {
+    if (key.startsWith('c:')) return cs.chat && `c:${cs.chat.id}` === key ? { a: cs.chat.activity || null, n: cs.chat.activity?.items?.length || 0 } : { a: null, n: 0 };
+    const e = sc.entries.find((x) => `s:${x.key}` === key);
+    return { a: e?.activity || null, n: e?.activity?.items?.length || e?.actN || 0, entry: e };
+  }
+  function activityBlock(key, live) {
+    const box = el('div', `cc-act ${live ? 'cc-act-live' : 'cc-act-done'}`);
+    box.dataset.key = key;
+    const head = el('div', 'cc-act-head'), list = el('ol', 'cc-act-list');
+    list.id = `ccAct-${key.replace(/[^\w-]/g, '_')}-${live ? 'live' : 'done'}`;
+    list.setAttribute('aria-label', live ? 'What Claude is doing' : 'What Claude did');
+    const tg = button('', 'cc-act-toggle', () => toggleAct(box));
+    tg.setAttribute('aria-controls', list.id);
+    if (live) { const now = el('span', 'cc-act-now'); now.setAttribute('aria-live', 'polite'); head.append(now, el('span', 'cc-act-count'), tg); }
+    else head.append(tg, el('span', 'cc-act-count'));
+    list.addEventListener('scroll', () => { box.dataset.up = list.scrollHeight - list.scrollTop - list.clientHeight > 12 ? '1' : ''; });
+    box.append(head, list);
+    updateAct(box);
+    return box;
+  }
+  // The live list and the finished one open separately (a finished message starts collapsed).
+  const openKey = (box) => `${box.dataset.key}:${box.classList.contains('cc-act-live') ? 'live' : 'done'}`;
+  async function toggleAct(box) {
+    const key = box.dataset.key, open = !actIsOpen(openKey(box));
+    setActOpen(openKey(box), open);
+    box.dataset.up = '';
+    updateAct(box);
+    // A slide entry restored from this browser keeps only its step count: its list is read from the bridge once.
+    const d = actData(key);
+    if (open && !d.a?.items?.length && d.entry?.chatId) {
+      try { const c = await call(`/motion/chat/${enc(d.entry.chatId)}`); if (c.activity) { d.entry.activity = c.activity; d.entry.actN = c.activity.items.length; } } catch { /* the list says it is not available */ }
+      d.entry.actLoaded = true;
+      updateAct(box);
+    }
+  }
+  function updateAct(box) {
+    const key = box.dataset.key, live = box.classList.contains('cc-act-live'), { a, n, entry } = actData(key);
+    const items = a?.items || [];
+    const open = actIsOpen(openKey(box)), list = box.querySelector('.cc-act-list'), tg = box.querySelector('.cc-act-toggle');
+    box.hidden = live ? !items.length && !(a?.counts?.files || a?.counts?.searches) : !n;
+    if (box.hidden) return;
+    const now = box.querySelector('.cc-act-now');
+    if (now) { const t = actNow(items[items.length - 1]); if (now.textContent !== t) { now.textContent = t; now.title = t; } }
+    const count = actCount(a), cn = box.querySelector('.cc-act-count');
+    if (cn.textContent !== count) cn.textContent = count;
+    cn.hidden = !count;
+    const label = live ? (open ? 'Hide details' : 'Show details') : `${open ? 'Hide what' : 'What'} Claude did (${plural(n, 'step', 'steps')})`;
+    if (tg.textContent !== label) tg.textContent = label;
+    tg.setAttribute('aria-expanded', String(open));
+    list.hidden = !open;
+    if (!open) return;
+    const last = items[items.length - 1];
+    const sig = `${items.length}|${last?.at || ''}|${last?.text || ''}|${entry?.actLoaded ? 1 : 0}`;
+    if (list.dataset.sig !== sig) {
+      list.dataset.sig = sig;
+      const rows = [];
+      const purposes = new Set(items.map((x) => x.purpose || ''));
+      let prev = null;
+      for (const it of items) {
+        if (purposes.size > 1 && (it.purpose || '') !== prev) rows.push(el('li', 'cc-act-sec', PURPOSE[it.purpose] || it.purpose || 'Claude'));
+        prev = it.purpose || '';
+        const li = el('li', `cc-act-item cc-act-${it.kind}`);
+        li.append(actIcon(it));
+        if (it.kind === 'thinking') li.append(el('span', 'cc-act-tag', 'Thinking'));
+        li.append(el('span', 'cc-act-text', it.text));
+        rows.push(li);
+      }
+      if (!rows.length) rows.push(el('li', 'cc-act-empty', entry && !entry.actLoaded ? 'Loading…' : 'The details of this request are no longer on this Mac.'));
+      list.replaceChildren(...rows);
+    }
+    if (!box.dataset.up) list.scrollTop = list.scrollHeight;
+  }
+  // Refresh every activity block in a log in place; a log that was at its bottom stays there.
+  function updateActs(log) {
+    if (!log) return;
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+    for (const b of log.querySelectorAll('.cc-act')) updateAct(b);
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  }
+
   // ================================================================ Create: Record with Claude
   const cs = { started: false, id: null, chat: null, events: [], lastSeq: 0, opened: null, polling: false, sending: false, acting: false,
     misses: 0, form: null, lists: null, listsFor: null, planNote: '', planSig: '', logSig: '', rightSig: '' };
@@ -148,7 +274,7 @@
       const at = new Date().toISOString();
       if (!cont) { cs.id = r.id; cs.opened = null; cs.events = []; cs.lastSeq = 0; cs.form = null; remember(); }
       cs.chat = { ...(cont ? c : { kind: 'create', messages: [], progress: { steps: [] }, plan: null, model: c?.model }), id: r.id, revision: r.revision, state: r.state || 'thinking',
-        messages: [...(cont ? c.messages : []), { role: 'user', text: message, at }], plan: null, error: null, result: null, updatedAt: at };
+        messages: [...(cont ? c.messages : []), { role: 'user', text: message, at }], plan: null, error: null, result: null, activity: null, updatedAt: at };
       cs.planNote = '';
       try { await refresh(true); } catch { /* the poll reads it */ }
       return true;
@@ -372,7 +498,7 @@
     if (!c) { log.replaceChildren(); cs.logSig = ''; return; }
     q('#ccText').placeholder = c.state === 'clarifying' ? 'Answer Claude here…' : c.state === 'awaiting_approval' ? 'Say what to change in the plan…'
       : c.state === 'ready' || c.state === 'cancelled' ? 'Describe another workflow to record…' : CONTINUABLE.has(c.state) ? 'Add detail and send it again…' : 'Claude is working…';
-    const sig = JSON.stringify([c.id, c.messages?.length, c.state, c.error?.message, c.result?.projectId, cs.opened]);
+    const sig = JSON.stringify([c.id, c.messages?.length, c.state, c.error?.message, c.result?.projectId, cs.opened, !!c.activity?.items?.length]);
     if (sig !== cs.logSig) {
       cs.logSig = sig;
       const items = [];
@@ -410,9 +536,10 @@
         }
         items.push(box);
       });
-      if (c.state === 'thinking') { const t = el('div', 'cc-thinking'); t.append(claudeMark(), el('span', 'cc-dots'), el('span', 'cc-think-text', 'Claude is thinking')); t.dataset.since = c.updatedAt || ''; items.push(t); }
+      if (c.state === 'thinking') { const t = el('div', 'cc-thinking'); t.append(claudeMark(), el('span', 'cc-dots'), el('span', 'cc-think-text', 'Claude is thinking')); t.dataset.since = c.updatedAt || ''; items.push(t, activityBlock(`c:${c.id}`, true)); }
       if (c.state === 'capturing' || c.state === 'drawing' || c.state === 'building' || c.state === 'cancelling') items.push(el('div', 'cc-msg cc-sys', c.state === 'cancelling' ? 'Stopping…' : c.state === 'building' ? 'Building the video. The progress is on the right.'
         : c.state === 'drawing' ? 'Some screens could not be reached in Academy, so Claude is drawing them from the app\'s code, one at a time. Each is labelled "Drawn, not captured". The progress is on the right.' : 'Recording in Hadrius Academy. The progress is on the right.'));
+      if (c.state === 'drawing') items.push(activityBlock(`c:${c.id}`, true));
       if (['failed', 'interrupted', 'cancelled'].includes(c.state)) {
         const box = el('div', `cc-msg ${c.state === 'cancelled' ? 'cc-sys' : 'cc-err'}`);
         box.append(el('p', '', c.error?.message || (c.state === 'cancelled' ? 'Cancelled. Nothing was published.' : 'This stopped without saying why. Nothing was published.')));
@@ -438,9 +565,17 @@
         if (c.result?.projectId) box.append(button('Open it in the Editor', 'secondary cc-open', () => openVideo(c.result.projectId)));
         items.push(box);
       }
+      // Done (or waiting for the person): what Claude did for this turn, collapsed, on the message that ended it.
+      if (!['thinking', 'drawing'].includes(c.state) && c.activity?.items?.length) {
+        const lastItem = items[items.length - 1];
+        const host = lastItem && (['cc-claude', 'cc-err', 'cc-ok'].some((k) => lastItem.classList.contains(k)) || (lastItem.classList.contains('cc-sys') && lastItem.children.length)) ? lastItem : null;
+        const blk = activityBlock(`c:${c.id}`, false);
+        if (host) host.append(blk); else items.push(blk);
+      }
       log.replaceChildren(...items);
       log.scrollTop = log.scrollHeight;
     }
+    updateActs(log);
     tick();
   }
   function answer(question, choice, many) {
@@ -630,7 +765,8 @@
   async function slideStore() { if (!sc.all) sc.all = (await load(SLIDES)) || {}; return sc.all; }
   function saveSlides() {
     if (!sc.all || !sc.project) return;
-    sc.all[sc.project] = sc.entries.slice(-40);
+    // The activity list itself stays in memory (its step count is kept); a restored entry reads it from the bridge.
+    sc.all[sc.project] = sc.entries.slice(-40).map(({ activity, actLoaded, ...e }) => e);
     const ids = Object.keys(sc.all);
     if (ids.length > 30) for (const k of ids.slice(0, ids.length - 30)) delete sc.all[k];
     keep(SLIDES, sc.all);
@@ -724,6 +860,7 @@
           return;
         }
         entry.seq = c.lastSeq;
+        if (c.activity) { entry.activity = c.activity; entry.actN = c.activity.items.length; }
         if (c.state !== entry.state) { entry.state = c.state; saveSlides(); paintSlides(); }
         if (!SLIDE_DONE.has(c.state)) continue;
         if (c.state === 'applied') {
@@ -748,7 +885,7 @@
   function paintSlides() {
     const h = review(), log = q('#scLog');
     if (!log) return;
-    const sig = JSON.stringify([sc.project, sc.entries.map((e) => [e.key, e.state, e.sentence, e.changed, e.scope, e.slides])]);
+    const sig = JSON.stringify([sc.project, sc.entries.map((e) => [e.key, e.state, e.sentence, e.changed, e.scope, e.slides, !!(e.activity?.items?.length || e.actN)])]);
     if (sig !== sc.sig) {
       sc.sig = sig;
       const items = [];
@@ -757,6 +894,7 @@
         if (!SLIDE_DONE.has(e.state)) {
           const t = el('div', 'cc-thinking'); t.append(...(e.state === 'applying' || e.state === 'saving' ? [] : [claudeMark()]), el('span', 'cc-dots'), el('span', 'cc-think-text', e.state === 'applying' ? 'Applying the change' : e.state === 'saving' ? 'Saving your edits first' : e.state === 'drawing' ? 'Claude is redrawing this slide from the app\'s code' : 'Claude is thinking'));
           t.dataset.since = e.since || e.at; items.push(t);
+          if (e.chatId) items.push(activityBlock(`s:${e.key}`, true));
         } else if (e.state === 'applied') {
           const box = el('div', 'cc-msg cc-ok');
           const words = (e.changed || []).map((k) => FIELDS[k] || k);
@@ -765,13 +903,19 @@
           box.append(el('p', '', many ? `Changed on ${many} slide${many > 1 ? 's' : ''}${words.length ? `: ${words.join(', ')}` : ''}` : words.length ? `Changed: ${words.join(', ')}` : 'The slide was changed.'));
           for (const n of e.notes || []) box.append(el('p', 'cc-hint', n));
           box.append(el('p', 'cc-hint', 'Undo in the top bar steps back.'));
+          if (e.activity?.items?.length || e.actN) box.append(activityBlock(`s:${e.key}`, false));
           items.push(box);
-        } else items.push(el('div', `cc-msg ${e.state === 'refused' || e.state === 'cancelled' ? 'cc-warn' : 'cc-err'}`, e.sentence || 'The slide was not changed.'));
+        } else {
+          const box = el('div', `cc-msg ${e.state === 'refused' || e.state === 'cancelled' ? 'cc-warn' : 'cc-err'}`, e.sentence || 'The slide was not changed.');
+          if (e.activity?.items?.length || e.actN) box.append(activityBlock(`s:${e.key}`, false));
+          items.push(box);
+        }
       }
       if (!items.length) items.push(el('p', 'cc-empty', h?.state ? 'No changes asked for this video yet.' : 'Open a video to ask about its slides.'));
       log.replaceChildren(...items);
       log.scrollTop = log.scrollHeight;
     }
+    updateActs(log);
     const n = h?.state && h.selected ? slideNo(h, h.selected) : 0;
     const busy = !!sc.running, ready = !!h?.state && n > 0;
     q('#scSend').disabled = busy || !ready; q('#scText').disabled = busy || !h?.state;

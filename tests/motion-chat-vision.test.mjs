@@ -99,7 +99,7 @@ test('source pin: the bridge runner gives Claude the screenshot only through the
   assert.match(src, /import \{ withSlideImage, slideVisionOptions, visionPrompt \} from '\.\/motion-chat-vision\.mjs';/);
   const start = src.indexOf('const motionChatAsk'), body = src.slice(start, src.indexOf('}));', start) + 4);
   assert.match(body, /tools = false, image = null/);
-  assert.match(body, /image\s*\n?\s*\? withSlideImage\(image, \(file, dir\) => runClaude\(visionPrompt\(prompt, file\), \{ strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, \.\.\.slideVisionOptions\(file, dir\) \}\)\)/);
+  assert.match(body, /image\s*\n?\s*\? withSlideImage\(image, \(file, dir\) => runClaude\(visionPrompt\(prompt, file\), \{ strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, onProgress, \.\.\.slideVisionOptions\(file, dir\) \}\)\)/);
   assert.doesNotMatch(body, /fallback|addDirs/i);
   // The scoped options win: nothing after them in the vision call can widen the tools.
   const vision = body.slice(body.indexOf('withSlideImage'), body.indexOf(':', body.indexOf('slideVisionOptions(file, dir)')));

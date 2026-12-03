@@ -48,7 +48,7 @@ function fakeBridge() {
   const view = (c, after) => ({ ok: true, id: c.id, kind: c.kind, revision: c.revision, state: c.state, messages: c.messages, plan: c.plan, planVersion: c.planVersion, settings: c.settings || null,
     approval: c.approval || null, progress: c.progress, events: after === null ? c.events.slice(-100) : c.events.filter((e) => e.seq > after), eventsTruncated: false, lastSeq: c.seq,
     projectId: c.projectId || null, sceneId: c.sceneId || null, projectRevision: c.projectRevision ?? null, projectVersion: c.projectVersion ?? null, result: c.result || null, error: c.error || null,
-    modelEvidence: [], cancelRequested: !!c.cancelRequested, model: { name: 'claude-opus-5-5', effort: 'high' }, createdAt: c.createdAt, updatedAt: c.updatedAt });
+    modelEvidence: [], cancelRequested: !!c.cancelRequested, model: { name: 'claude-opus-5-5', effort: 'high' }, createdAt: c.createdAt, updatedAt: c.updatedAt, activity: c.activity || null });
   const newChat = (kind, text) => { const id = `c${String(++s.n).padStart(12, '0')}`; const c = { id, kind, revision: 1, state: 'thinking', messages: [{ role: 'user', text, at: iso() }], plan: null, planVersion: null, progress: { phase: 'Reading the request', steps: [] }, events: [], seq: 0, createdAt: iso(), updatedAt: iso() }; s.chats[id] = c; s.last = c; return c; };
   // the scripted transitions the test drives
   s.toClarifying = (c = s.last) => { c.state = 'clarifying'; const qs = ['Which role should the video start as: admin or employee?']; c.messages.push({ role: 'assistant', kind: 'questions', text: qs.join('\n'), questions: qs, at: iso() }); ev(c, 'phase', 'Waiting for your answer'); };
@@ -768,5 +768,137 @@ test('Record with Claude: more screens than Studio draws by itself -> the plain 
   assert.equal(sent.body.message, 'Draw them anyway.');
   assert.equal(sent.body.revision, rev);
   await shots(studio, 'draw-limit');
+  assert.deepEqual(env.errors, []);
+});
+
+// ---------- what Claude is doing: live status, counters, Show details, and "What Claude did" afterwards ----------
+const ACT = (n0 = 0) => {
+  const at = () => new Date().toISOString();
+  const items = [
+    { at: at(), kind: 'thinking', text: 'The person wants the add-member flow; the People page is the place to start.', purpose: 'plan' },
+    { at: at(), kind: 'tool', text: 'Searching the code for “Add member”', purpose: 'plan' },
+    { at: at(), kind: 'note', text: 'Found the People page. Reading the form next.', purpose: 'plan' },
+    { at: at(), kind: 'tool', text: 'Reading apps/hadrius-app/src/features/people/component_step_define.tsx', purpose: 'plan' },
+    { at: at(), kind: 'error', text: 'read_file failed: File not found: AddMember.tsx', purpose: 'plan' },
+    { at: at(), kind: 'tool', text: 'Reading apps/hadrius-app/src/pages/people/AddMemberForm.tsx', purpose: 'plan' },
+  ];
+  return items.slice(0, n0 || items.length);
+};
+const actOf = (items, more = {}) => ({ items, counts: { files: items.filter((i) => /^Reading/.test(i.text)).length, searches: items.filter((i) => /^Searching/.test(i.text)).length, turns: 3, ...more }, startedAt: items[0]?.at, updatedAt: items.at(-1)?.at });
+
+test('Record with Claude activity: shows what Claude is doing live, with Show details, and What Claude did on the finished message (light and dark)', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => !document.querySelector('#svCreate').hidden && window.studioChat);
+  await studio.evaluate(() => window.studioTheme.set('light'));
+  await studio.fill('#ccText', 'How an admin adds a team member');
+  await studio.press('#ccText', 'Enter');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  // nothing reported yet: only the thinking line
+  assert.equal(await studio.locator('#ccLog .cc-act').isVisible(), false);
+  bridge.last.activity = actOf(ACT(4));
+  await until(studio, () => document.querySelector('#ccLog .cc-act-now')?.textContent === 'Reading component_step_define.tsx');
+  assert.match(await text(studio, '#ccLog .cc-thinking'), /^Claude is thinking · \d+:\d\d/);
+  assert.equal(await studio.textContent('#ccLog .cc-act-count'), '1 file · 1 search');
+  assert.equal(await studio.textContent('#ccLog .cc-act-toggle'), 'Show details');
+  assert.equal(await studio.getAttribute('#ccLog .cc-act-toggle', 'aria-expanded'), 'false');
+  assert.equal(await studio.locator('#ccLog .cc-act-list').isVisible(), false);
+  await studio.click('#ccLog .cc-act-toggle');
+  assert.equal(await studio.textContent('#ccLog .cc-act-toggle'), 'Hide details');
+  assert.equal(await studio.getAttribute('#ccLog .cc-act-toggle', 'aria-expanded'), 'true');
+  assert.deepEqual(await studio.$$eval('#ccLog .cc-act-item', (x) => x.map((li) => [li.className.replace('cc-act-item cc-act-', ''), li.querySelector('.cc-act-ic').dataset.icon, li.querySelector('.cc-act-text').textContent])), [
+    ['thinking', 'thinking', 'The person wants the add-member flow; the People page is the place to start.'],
+    ['tool', 'search', 'Searching the code for “Add member”'], ['note', 'note', 'Found the People page. Reading the form next.'],
+    ['tool', 'file', 'Reading apps/hadrius-app/src/features/people/component_step_define.tsx']]);
+  assert.equal(await studio.textContent('#ccLog .cc-act-thinking .cc-act-tag'), 'Thinking');
+  // new items arrive: the status follows, the open list grows and stays scrolled to the newest
+  const many = [...ACT(), ...Array.from({ length: 30 }, (_, i) => ({ at: new Date().toISOString(), kind: 'tool', text: `Searching the code for “form field ${i}”`, purpose: 'plan' }))];
+  bridge.last.activity = actOf(many);
+  await until(studio, () => document.querySelectorAll('#ccLog .cc-act-item').length === 36);
+  assert.equal(await studio.textContent('#ccLog .cc-act-now'), 'Searching the code for “form field 29”');
+  assert.equal(await studio.textContent('#ccLog .cc-act-count'), '2 files · 31 searches');
+  assert.ok(await studio.evaluate(() => { const l = document.querySelector('#ccLog .cc-act-list'); return l.scrollHeight > l.clientHeight && l.scrollHeight - l.scrollTop - l.clientHeight < 4; }), 'auto-scrolled to the newest');
+  assert.equal(await studio.textContent('#ccLog .cc-act-error .cc-act-text'), 'read_file failed: File not found: AddMember.tsx');
+  // scrolled up: new items do not pull the list down
+  await studio.evaluate(() => { const l = document.querySelector('#ccLog .cc-act-list'); l.scrollTop = 0; l.dispatchEvent(new Event('scroll')); });
+  bridge.last.activity = actOf([...many, { at: new Date().toISOString(), kind: 'note', text: 'Enough context. Writing the plan.', purpose: 'plan' }]);
+  await until(studio, () => document.querySelectorAll('#ccLog .cc-act-item').length === 37);
+  assert.equal(await studio.evaluate(() => document.querySelector('#ccLog .cc-act-list').scrollTop), 0);
+  assert.equal(await studio.evaluate(() => sessionStorage.getItem(`studioChatAct:c:${window.studioChat.state.id}:live`)), '1');
+  bridge.last.activity = actOf([...ACT(), { at: new Date().toISOString(), kind: 'note', text: 'Enough context. Writing the plan.', purpose: 'plan' }]);
+  await until(studio, () => document.querySelectorAll('#ccLog .cc-act-item').length === 7);
+  await studio.evaluate(() => { const l = document.querySelector('#ccLog .cc-act-list'); l.scrollTop = l.scrollHeight; l.dispatchEvent(new Event('scroll')); });
+  await sleep(300);
+  await studio.screenshot({ path: path.join(SHOTS, 'claude-activity-live-light-1440.png') });
+  await studio.evaluate(() => window.studioTheme.set('dark'));
+  await sleep(300);
+  // dark: the activity is readable (not the light colours)
+  const dark = await studio.evaluate(() => { const l = document.querySelector('#ccLog .cc-act-list'), n = document.querySelector('#ccLog .cc-act-note .cc-act-text'); return [getComputedStyle(l).backgroundColor, getComputedStyle(n).color, document.documentElement.dataset.theme]; });
+  assert.equal(dark[2], 'dark');
+  const lum = (c) => { const [r, g, b] = c.match(/\d+(\.\d+)?/g).map(Number); return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255; };
+  assert.ok(lum(dark[0]) < 0.3 && lum(dark[1]) > 0.6, JSON.stringify(dark));
+  await studio.screenshot({ path: path.join(SHOTS, 'claude-activity-live-dark-1440.png') });
+  // failed: the message keeps a collapsed "What Claude did (N steps)"
+  await studio.evaluate(() => window.studioTheme.set('light'));
+  bridge.fail('failed', 'Nothing was planned: claude CLI timed out after 600s (killed with SIGKILL).');
+  await until(studio, () => document.querySelector('#ccLog .cc-err .cc-act-done'));
+  assert.equal(await studio.locator('#ccLog .cc-act-live').count(), 0);
+  assert.equal(await studio.textContent('#ccLog .cc-err .cc-act-toggle'), 'What Claude did (7 steps)');
+  assert.equal(await studio.locator('#ccLog .cc-err .cc-act-list').isVisible(), false, 'collapsed by default');
+  assert.equal(await studio.textContent('#ccLog .cc-err .cc-act-count'), '2 files · 1 search');
+  await studio.click('#ccLog .cc-err .cc-act-toggle');
+  assert.equal(await studio.locator('#ccLog .cc-err .cc-act-item').count(), 7);
+  assert.equal(await studio.textContent('#ccLog .cc-err .cc-act-toggle'), 'Hide what Claude did (7 steps)');
+  await sleep(200);
+  await studio.screenshot({ path: path.join(SHOTS, 'claude-activity-failed-light-1440.png') });
+  await studio.evaluate(() => window.studioTheme.set('dark'));
+  await sleep(300);
+  await studio.screenshot({ path: path.join(SHOTS, 'claude-activity-failed-dark-1440.png') });
+  // the toggle is remembered for this chat in the page session (a reload re-renders it open)
+  await studio.reload();
+  await until(studio, () => document.querySelector('#ccLog .cc-err .cc-act-done'));
+  assert.equal(await studio.locator('#ccLog .cc-err .cc-act-list').isVisible(), true);
+  // nothing Claude wrote is markup
+  bridge.last.activity = actOf([{ at: new Date().toISOString(), kind: 'note', text: EVIL, purpose: 'plan' }]);
+  await studio.reload();
+  await until(studio, () => document.querySelector('#ccLog .cc-err .cc-act-text'));
+  assert.equal(await studio.textContent('#ccLog .cc-err .cc-act-text'), EVIL);
+  assert.equal(await studio.evaluate(() => window.__xss), undefined);
+  assert.deepEqual(env.errors, []);
+});
+
+test('Editor slide chat shows Claude\'s activity live and What Claude did after it answers; a reload reads the list from the bridge', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page(`studio.html#editor=${DRAFT}`);
+  await studio.evaluate(() => window.studioTheme.set('light'));
+  await until(studio, () => window.studioCurrentReview()?.state && document.querySelectorAll('#svStrip .rv-thumb').length === 3 && !document.querySelector('[data-rv=describeText]').disabled);
+  await studio.click('#svStrip .rv-thumb:nth-child(2)');
+  await studio.fill('#scText', 'Highlight the Add member button');
+  await studio.press('#scText', 'Enter');
+  await until(studio, () => /^Claude is thinking/.test(document.querySelector('#scLog .cc-thinking')?.textContent || ''));
+  const at = () => new Date().toISOString();
+  bridge.last.activity = actOf([{ at: at(), kind: 'tool', text: 'Reading slide.png', purpose: 'slide' }, { at: at(), kind: 'note', text: 'The Add member button is at the top right of the list.', purpose: 'slide' }]);
+  await until(studio, () => document.querySelector('#scLog .cc-act-now')?.textContent === 'The Add member button is at the top right of the list.');
+  assert.match(await studio.evaluate(() => document.querySelector('#scLog .cc-thinking').textContent), /^Claude is thinking · \d+:\d\d$/);
+  assert.equal(await studio.textContent('#scLog .cc-act-count'), '1 file');
+  await studio.click('#scLog .cc-act-toggle');
+  assert.equal(await studio.locator('#scLog .cc-act-item').count(), 2);
+  await sleep(200);
+  await studio.screenshot({ path: path.join(SHOTS, 'claude-activity-slide-live-light-1440.png') });
+  bridge.finishSlide('applied');
+  await until(studio, () => document.querySelector('#scLog .cc-ok .cc-act-done'));
+  assert.equal(await studio.textContent('#scLog .cc-ok .cc-act-toggle'), 'What Claude did (2 steps)');
+  assert.equal(await studio.locator('#scLog .cc-ok .cc-act-list').isVisible(), false);
+  // after a reload only the step count is kept in this browser; opening it reads the list from the bridge
+  await studio.reload();
+  await until(studio, () => document.querySelector('#scLog .cc-ok .cc-act-done'));
+  assert.equal(await studio.textContent('#scLog .cc-ok .cc-act-toggle'), 'What Claude did (2 steps)');
+  const stored = await env.sw.evaluate(async () => JSON.stringify((await chrome.storage.local.get('studioSlideChats')).studioSlideChats));
+  assert.ok(!/Add member button is at the top right/.test(stored) && /"actN":2/.test(stored), stored.slice(0, 400));
+  await studio.click('#scLog .cc-ok .cc-act-toggle');
+  await until(studio, () => document.querySelectorAll('#scLog .cc-ok .cc-act-item').length === 2);
+  await studio.evaluate(() => window.studioTheme.set('dark'));
+  await sleep(300);
+  await studio.screenshot({ path: path.join(SHOTS, 'claude-activity-slide-done-dark-1440.png') });
   assert.deepEqual(env.errors, []);
 });

@@ -1,0 +1,227 @@
+{
+ "source": "out/_motion/_chats/c36e74a622873/chat.json rejectedPlan (trimmed: plan fields + why each step was rejected)",
+ "code": "ungrounded",
+ "ungrounded": [
+  {
+   "n": 2,
+   "id": "p02",
+   "problem": "its evidence has no quote from the source"
+  },
+  {
+   "n": 4,
+   "id": "p04",
+   "problem": "its evidence was not verified in the source"
+  },
+  {
+   "n": 6,
+   "id": "p06",
+   "problem": "its evidence was not verified in the source"
+  }
+ ],
+ "title": "Send an attestation campaign to employees",
+ "start_route": "/people-oversight/certifications",
+ "start_route_evidence": {
+  "verified": true,
+  "file": "apps/hadrius-app/pages/people-oversight/certifications/index.tsx",
+  "startLine": 19,
+  "endLine": 19,
+  "quote": "return <EmployeeCompliancePage tabOverride=\"certifications\" />;"
+ },
+ "steps": [
+  {
+   "id": "p01",
+   "instruction": "On the Campaigns tab of Certifications, click the \"New campaign\" button at the right end of the search bar.",
+   "label": "New campaign",
+   "action": "click",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/rounds/component_config_sections_view.tsx",
+    "startLine": 324,
+    "endLine": 326,
+    "quote": "<Link href=\"/employees/certifications_v2/configs/new\">\n                <FileBadge className=\"size-4\" />\n                New campaign"
+   }
+  },
+  {
+   "id": "p02",
+   "instruction": "In the Campaign name field (placeholder \"e.g., Q4 2025 Annual Certification\"), type \"Q1 Code of Ethics Attestation\".",
+   "label": "Campaign name",
+   "action": "type",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/steps/component_step_define.tsx",
+    "startLine": 215,
+    "endLine": 226,
+    "quote": "<Typography variant=\"h4\" as=\"span\">\n            Campaign name\n          </Typography>\n          <Typography variant=\"small\" as=\"span\" tone=\"muted\">\n            This will be visible to you in the dashboard for tracking progress.\n          </Typography>\n        </div>\n        <div className=\"flex flex-1 flex-col gap-2\">\n          <Tooltip content={isChecklistManagedNewHire ? managedTooltip : \"\"} className=\"flex w-full flex-col\">\n            <InputField\n              {...register(\"displayName\", !is"
+   }
+  },
+  {
+   "id": "p03",
+   "instruction": "Under Included templates, click the template dropdown that reads \"Select one or more templates...\".",
+   "label": "Select one or more templates...",
+   "action": "click",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/steps/component_step_define.tsx",
+    "startLine": 267,
+    "endLine": 268,
+    "quote": "placeholder=\"Select one or more templates...\"\n              searchPlaceholder=\"Search templates...\""
+   }
+  },
+  {
+   "id": "p04",
+   "instruction": "Choose the demo company's attestation template (for example, a code of ethics attestation) from the list. It appears as a chip under \"Selected certificate templates\".",
+   "label": "",
+   "action": "select",
+   "evidence": {
+    "verified": false,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/steps/component_step_define.tsx",
+    "startLine": 259,
+    "endLine": 262,
+    "quote": "options={availableTemplates.map((t) => ({\n                value: t.id.toString(),\n                label: t.display_name ?? \"\","
+   }
+  },
+  {
+   "id": "p05",
+   "instruction": "Click \"Next: Campaign audience\" at the top right of the page header.",
+   "label": "Next: Campaign audience",
+   "action": "click",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/logic_config_builder.ts",
+    "startLine": 38,
+    "endLine": 41,
+    "quote": "      key: \"1\",\n      label: \"Campaign details\",\n      description: \"Define what is being sent\",\n      nextLabel: \"Next: Campaign audience\","
+   }
+  },
+  {
+   "id": "p06",
+   "instruction": "In the Include section under Select audience, click the \"Add groups\" button (plus icon) on the right of the Groups row.",
+   "label": "Add groups",
+   "action": "click",
+   "evidence": {
+    "verified": false,
+    "file": "apps/hadrius-app/src/components/forms/audience/component_audience_builder.tsx",
+    "startLine": 814,
+    "endLine": 814,
+    "quote": "<AddMoreButton picker={picker} section={card.section} label={`Add ${card.label.toLowerCase()}`} />"
+   }
+  },
+  {
+   "id": "p07",
+   "instruction": "In the picker panel, check \"All firm users\" in the Everyone section.",
+   "label": "All firm users",
+   "action": "check",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/components/forms/audience/component_audience_picker.tsx",
+    "startLine": 210,
+    "endLine": 210,
+    "quote": "<PickRow label=\"All firm users\" checked={allFirmUsers.selected} onToggle={allFirmUsers.onToggle} />"
+   }
+  },
+  {
+   "id": "p08",
+   "instruction": "Press Escape to close the \"Add to Include\" picker panel.",
+   "label": "Add to Include",
+   "action": "other",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/components/forms/audience/component_audience_picker.tsx",
+    "startLine": 65,
+    "endLine": 65,
+    "quote": "const SIDE_LABEL = { include: \"Add to Include\", exclude: \"Add to Exclude\" } as const;"
+   }
+  },
+  {
+   "id": "p09",
+   "instruction": "Click \"Next: Schedule campaign\" at the top right of the page header.",
+   "label": "Next: Schedule campaign",
+   "action": "click",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/logic_config_builder.ts",
+    "startLine": 34,
+    "endLine": 34,
+    "quote": "const step2NextLabel = autoAssignNewHires ? \"Next: Automation settings\" : \"Next: Schedule campaign\";"
+   }
+  },
+  {
+   "id": "p10",
+   "instruction": "View the schedule: Campaign type is \"One-time\", Start date is today and Due by is 14 days later.",
+   "label": "One-time",
+   "action": "view",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/steps/component_step_schedule.tsx",
+    "startLine": 1705,
+    "endLine": 1705,
+    "quote": "<RadioItem value=\"one_time\" label=\"One-time\" description=\"Single, ad-hoc round.\" />"
+   }
+  },
+  {
+   "id": "p11",
+   "instruction": "Click \"Next: Review\" at the top right of the page header.",
+   "label": "Next: Review",
+   "action": "click",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/logic_config_builder.ts",
+    "startLine": 44,
+    "endLine": 44,
+    "quote": "{ key: \"3\", label: step3Label, description: step3Description, nextLabel: \"Next: Review\" },"
+   }
+  },
+  {
+   "id": "p12",
+   "instruction": "View the Review campaign page: General information, Audience, Timeline and Notifications.",
+   "label": "General information",
+   "action": "view",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/steps/component_step_review.tsx",
+    "startLine": 316,
+    "endLine": 318,
+    "quote": "<Typography variant=\"h4\" as=\"span\">\n            General information\n          </Typography>"
+   }
+  },
+  {
+   "id": "p13",
+   "instruction": "Click the \"Launch campaign\" button (rocket icon) at the top right of the page header.",
+   "label": "Launch campaign",
+   "action": "click",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/components/component_wizard_header.tsx",
+    "startLine": 110,
+    "endLine": 112,
+    "quote": "    : isLaunching\n      ? \"Launching...\"\n      : \"Launch campaign\";"
+   }
+  },
+  {
+   "id": "p14",
+   "instruction": "In the \"Launch campaign\" confirmation dialog, click \"Launch\".",
+   "label": "Launch",
+   "action": "click",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/index.tsx",
+    "startLine": 642,
+    "endLine": 644,
+    "quote": "title=\"Launch campaign\"\n        body={getLaunchConfirmBody()}\n        positiveText=\"Launch\""
+   }
+  },
+  {
+   "id": "p15",
+   "instruction": "Wait for the \"Campaign created\" success toast. The app returns to the Certifications Campaigns list.",
+   "label": "Campaign created",
+   "action": "view",
+   "evidence": {
+    "verified": true,
+    "file": "apps/hadrius-app/src/features/certifications/config_builder/index.tsx",
+    "startLine": 424,
+    "endLine": 426,
+    "quote": "title: \"Campaign created\",\n          description: \"Your certification campaign has been created successfully.\",\n          variant: \"success\","
+   }
+  }
+ ]
+}

@@ -2324,11 +2324,13 @@ const motionRecent = createMotionRecent({ REPO_ROOT, enabled: () => repoEnv('KBS
 // `draw` (drawn screens, tools/motion-chat-drawn.mjs drawRunnerOptions, built there and never from a request): the
 // read-only codebase MCP + company_features + Read of the private reference copies only, --permission-mode dontAsk,
 // built-ins NOT narrowed (ToolSearch must stay or the MCP tools are unreachable); same strict model and effort.
-const motionChatAsk = (prompt, { signal, onMeta, tools = false, image = null, draw = null } = {}) => (image
-  ? withSlideImage(image, (file, dir) => runClaude(visionPrompt(prompt, file), { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, ...slideVisionOptions(file, dir) }))
-  : draw ? runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, allowedTools: draw.allowedTools, permissionMode: draw.permissionMode,
+// `onProgress` (the chat's live activity: tools used, files read, Claude's notes): the strict call streams (stream-json);
+// its answer, model check and cost are the same as without it.
+const motionChatAsk = (prompt, { signal, onMeta, onProgress = null, tools = false, image = null, draw = null } = {}) => (image
+  ? withSlideImage(image, (file, dir) => runClaude(visionPrompt(prompt, file), { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, onProgress, ...slideVisionOptions(file, dir) }))
+  : draw ? runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, onProgress, allowedTools: draw.allowedTools, permissionMode: draw.permissionMode,
     noSessionPersistence: draw.noSessionPersistence, cwd: draw.cwd, maxTurns: draw.maxTurns, timeout: draw.timeout })
-  : runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta,
+  : runClaude(prompt, { strict: true, model: MOTION_MODEL, effort: MOTION_EFFORT, signal, onMeta, onProgress,
     ...(tools ? { allowedTools: MOTION_CLAUDE_TOOLS, maxTurns: 40, timeout: 600000 } : { noTools: true, maxTurns: 2, timeout: 120000 }) }));
 async function motionRecorderSlot({ signal } = {}) {
   const { slotProfileDir } = await loadAiRecord();

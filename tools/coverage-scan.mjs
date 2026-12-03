@@ -5,7 +5,7 @@
 //
 // Usage from CLI (for testing):  node tools/coverage-scan.mjs [--module Employees] > candidates.json
 
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -242,10 +242,141 @@ export function scopedToolArgs({ builtinTools = null, permissionMode = null, res
   return args;
 }
 
-function runClaudeCli(prompt, { maxTurns = 40, timeout = 600000, allowedTools = ALLOWED_TOOLS, noTools = false, systemPrompt = null, addDirs = null, jsonSchema = null, model = planModel(), effort, signal, onMeta,
-  builtinTools = null, permissionMode = null, restricted = false, strictMcp = false, noSessionPersistence = false, cwd = undefined } = {}) {
+const CLI_MAX_BUFFER = 1024 * 1024 * 40;
+
+// The CLI's final envelope (json mode's whole stdout; stream-json's `result` event, which has the same fields) -> the
+// caller's answer. Shared by both modes so the strict model check (onMeta.model), turns and cost read exactly the same.
+// May throw (a non-object envelope, a throwing onMeta): json mode's caller turns that into the raw text, as it always has.
+function settleEnvelope(parsed, raw, stderr, model, onMeta, resolve, reject) {
+  if (parsed.is_error || (parsed.subtype && parsed.subtype !== 'success')) {
+    const msg = parsed.result || parsed.subtype || stderr || 'unknown error';
+    return reject(claudeConnectionError(null, msg) || new Error(`claude: ${msg}`));
+  }
+  // num_turns is the only evidence we get that the model actually went and read the codebase:
+  // one turn means it answered from prior knowledge without calling a single MCP tool.
+  onMeta?.({ model: primaryModel(parsed.modelUsage, model), turns: parsed.num_turns ?? null, costUsd: parsed.total_cost_usd ?? null });
+  return resolve(parsed.result ?? raw);
+}
+
+// ---- live activity: what Claude is doing during a strict call (stream-json events -> short progress items) ----
+// Only tool names, repo-relative paths (an absolute path is cut to its file name), search queries and Claude's own text
+// are ever reported; tool inputs of any other tool are not.
+const oneLine = (v, n) => { const t = String(v ?? '').replace(/\s+/g, ' ').trim(); return t.length <= n ? t : `${t.slice(0, n - 1).trimEnd()}…`; };
+const toolBase = (name) => String(name || '').split('__').pop();
+const repoPath = (p) => {
+  const s = String(p ?? '').trim();
+  if (!s) return '';
+  return /^(\/|~|[A-Za-z]:[\\/])/.test(s) ? path.basename(s) : oneLine(s.replace(/^\.\/+/, ''), 160);
+};
+const scrubPaths = (t) => String(t ?? '').replace(/(?:~|\/(?:Users|home|private|var|tmp|Volumes|opt))(?:\/[^\s'"`:,)]+)+/g, (m) => path.basename(m));
+/** One tool call as a progress item: { text, tool, count: 'file' | 'search' | null }. */
+export function toolActivity(name, input) {
+  const t = toolBase(name), i = input && typeof input === 'object' ? input : {};
+  const quoted = (v, n) => `“${oneLine(v, n)}”`;
+  switch (t) {
+    case 'search_code': return { tool: t, count: 'search', text: `Searching the code for ${quoted(i.query ?? i.pattern ?? '', 120)}` };
+    case 'read_file': return { tool: t, count: 'file', text: `Reading ${repoPath(i.path ?? i.file_path ?? i.file) || 'a file'}` };
+    case 'list_directory': return { tool: t, count: 'search', text: `Listing ${repoPath(i.path ?? i.directory) || 'the repository'}` };
+    case 'file_tree': return { tool: t, count: 'search', text: `Looking at the file tree${i.path ? ` of ${repoPath(i.path)}` : ''}` };
+    case 'company_features': return { tool: t, count: null, text: 'Checking the company features' };
+    case 'Read': return { tool: t, count: 'file', text: `Reading ${i.file_path ? path.basename(String(i.file_path)) : 'a file'}` };
+    case 'ToolSearch': return { tool: t, count: null, text: `Looking up tools${i.query ? ` for ${quoted(i.query, 80)}` : ''}` };
+    default: return { tool: oneLine(t, 60), count: null, text: `Using ${oneLine(t, 60) || 'a tool'}` };
+  }
+}
+/** One parsed stream-json event (not `result`) -> zero or more progress items via emit(item). `state` carries the
+ *  assistant message ids seen (one new id = one more turn) and tool_use id -> tool name (to name a failed tool). Item:
+ *  { kind: 'turn' | 'tool' | 'note' | 'thinking' | 'error', text, tool?, count? }. */
+export function streamActivity(event, state, emit) {
+  if (!event || typeof event !== 'object') return;
+  const blocks = Array.isArray(event.message?.content) ? event.message.content : [];
+  if (event.type === 'assistant') {
+    const id = event.message?.id;
+    if (id && !state.seen.has(id)) { state.seen.add(id); emit({ kind: 'turn', text: '' }); }
+    for (const b of blocks) {
+      if (b?.type === 'tool_use') { state.tools.set(b.id, toolBase(b.name)); emit({ kind: 'tool', ...toolActivity(b.name, b.input) }); }
+      else if (b?.type === 'text' && String(b.text || '').trim()) emit({ kind: 'note', text: oneLine(b.text, 400) });
+      else if (b?.type === 'thinking' && String(b.thinking || '').trim()) emit({ kind: 'thinking', text: oneLine(b.thinking, 600) });
+    }
+  } else if (event.type === 'user') {
+    for (const b of blocks) {
+      if (b?.type !== 'tool_result' || !b.is_error) continue;
+      const raw = typeof b.content === 'string' ? b.content : Array.isArray(b.content) ? b.content.map((x) => x?.text || '').join(' ') : '';
+      const tool = state.tools.get(b.tool_use_id);
+      emit({ kind: 'error', text: `${tool ? `${tool} failed` : 'A tool failed'}${raw.trim() ? `: ${oneLine(scrubPaths(raw), 160)}` : ''}` });
+    }
+  }
+}
+
+/** The strict call as --output-format stream-json --verbose: the same envelope (the `result` event) settles it through
+ *  settleEnvelope, so its answer and onMeta equal json mode's; NDJSON lines before it become onProgress items as they
+ *  arrive. Kill/timeout/cancel match the execFile path: SIGKILL at `timeout`, the process-group backstop, AbortSignal ->
+ *  'cancelled', and output capped at the same 40MB (over it the CLI is killed and the call fails). json mode's "stdout"
+ *  is, here, the result line or else the lines that were not JSON. */
+function runClaudeStream(args, { timeout, signal, cwd, model, onMeta, onProgress }) {
   return new Promise((resolve, reject) => {
-    const args = ['-p', prompt, '--output-format', 'json', '--max-turns', String(maxTurns), '--model', model];
+    const state = { seen: new Set(), tools: new Map() };
+    let result = null, resultLine = '', plain = '', buf = '', stderr = '', overflow = false, timedOut = false, done = false, spawnErr = null;
+    const emit = (item) => { try { onProgress(item); } catch { /* a display callback never breaks the call */ } };
+    const onLine = (s) => {
+      if (!s.trim()) return;
+      let ev;
+      try { ev = JSON.parse(s); } catch { ev = undefined; }
+      if (!ev || typeof ev !== 'object') { plain += `${s}\n`; return; }
+      if (ev.type === 'result') { result = ev; resultLine = s; return; }
+      streamActivity(ev, state, emit);
+    };
+    let child;
+    try {
+      child = spawn('claude', args, { detached: true, signal, killSignal: 'SIGKILL', env: claudeEnv(), stdio: ['pipe', 'pipe', 'pipe'], ...(cwd ? { cwd } : {}) });
+    } catch (e) { return reject(e?.name === 'AbortError' ? new Error('cancelled') : claudeConnectionError(e, '') || cliError(e, '', timeout)); }
+    const kill = () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } };
+    const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
+    timer.unref?.();
+    const clearWatchdog = killProcessGroupSoon(child, timeout, signal);
+    const finish = (code, sig) => {
+      if (done) return;
+      // spawn reports the abort synchronously, before killProcessGroupSoon's own abort listener runs; clearing the
+      // watchdog here would drop that listener, so the cancel kills the whole group itself first.
+      if (spawnErr?.name === 'AbortError') { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } }
+      done = true; clearTimeout(timer); clearWatchdog();
+      if (buf && !overflow) { onLine(buf); buf = ''; }
+      if (spawnErr?.name === 'AbortError') return reject(new Error('cancelled'));
+      const err = spawnErr || (overflow ? { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' } : timedOut ? { killed: true, signal: sig || 'SIGKILL' }
+        : sig ? { signal: sig } : code !== 0 ? { code } : null);
+      if (overflow) return reject(cliError(err, stderr, timeout));
+      const stdout = result ? resultLine : plain;
+      if (err && !stdout) return reject(claudeConnectionError(err, stderr) || cliError(err, stderr, timeout));
+      try {
+        if (!result) throw new Error('no result event');
+        settleEnvelope(result, resultLine, stderr, model, onMeta, resolve, reject);
+      } catch { resolve(stdout.trim()); }
+    };
+    // execFile's maxBuffer, per stream: more than 40MB on stdout or stderr kills the CLI and fails the call.
+    const sizes = { out: 0, err: 0 };
+    const over = (which, n) => { sizes[which] += n; if (sizes[which] > CLI_MAX_BUFFER && !overflow) { overflow = true; kill(); } return overflow; };
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d) => {
+      if (over('out', Buffer.byteLength(d))) return;
+      buf += d;
+      for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) { const s = buf.slice(0, i); buf = buf.slice(i + 1); onLine(s); }
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (d) => { if (!over('err', Buffer.byteLength(d))) stderr += d; });
+    child.on('error', (e) => { spawnErr = e; finish(null, null); });
+    child.on('close', (code, sig) => finish(code, sig));
+    // The prompt is in argv; close stdin or the CLI waits ~3s per call for piped input that never comes.
+    child.stdin?.end();
+  });
+}
+
+function runClaudeCli(prompt, { maxTurns = 40, timeout = 600000, allowedTools = ALLOWED_TOOLS, noTools = false, systemPrompt = null, addDirs = null, jsonSchema = null, model = planModel(), effort, signal, onMeta,
+  builtinTools = null, permissionMode = null, restricted = false, strictMcp = false, noSessionPersistence = false, cwd = undefined, onProgress = null } = {}) {
+  return new Promise((resolve, reject) => {
+    // onProgress (strict callers only, see runClaude): the same call as stream-json, so what Claude is doing can be shown
+    // live. Without it the arguments and the single-JSON parse below are exactly as they always were.
+    const stream = typeof onProgress === 'function';
+    const args = ['-p', prompt, '--output-format', stream ? 'stream-json' : 'json', ...(stream ? ['--verbose'] : []), '--max-turns', String(maxTurns), '--model', model];
     args.push(...claudeEffortArgs(effort));   // undefined keeps KBS_DECISION_EFFORT, as every existing caller gets today
     // (not --bare: it skips the settings the keychain login lookup needs and reports "Not logged in")
     if (noTools) args.push('--tools', '', '--strict-mcp-config', '--no-session-persistence');
@@ -258,20 +389,13 @@ function runClaudeCli(prompt, { maxTurns = 40, timeout = 600000, allowedTools = 
     }
     if (jsonSchema) args.push('--json-schema', typeof jsonSchema === 'string' ? jsonSchema : JSON.stringify(jsonSchema));
     if (systemPrompt) args.push('--system-prompt', systemPrompt);
-    const child = execFile('claude', args, { maxBuffer: 1024 * 1024 * 40, timeout, killSignal: 'SIGKILL', detached: true, signal, env: claudeEnv(), ...(cwd ? { cwd } : {}) }, (err, stdout, stderr) => {
+    if (stream) return runClaudeStream(args, { timeout, signal, cwd, model, onMeta, onProgress }).then(resolve, reject);
+    const child = execFile('claude', args, { maxBuffer: CLI_MAX_BUFFER, timeout, killSignal: 'SIGKILL', detached: true, signal, env: claudeEnv(), ...(cwd ? { cwd } : {}) }, (err, stdout, stderr) => {
       clearWatchdog();
       if (err?.name === 'AbortError') return reject(new Error('cancelled'));
       if (err && !stdout) return reject(claudeConnectionError(err, stderr) || cliError(err, stderr, timeout));
       try {
-        const parsed = JSON.parse(stdout);
-        if (parsed.is_error || (parsed.subtype && parsed.subtype !== 'success')) {
-          const msg = parsed.result || parsed.subtype || stderr || 'unknown error';
-          return reject(claudeConnectionError(null, msg) || new Error(`claude: ${msg}`));
-        }
-        // num_turns is the only evidence we get that the model actually went and read the codebase:
-        // one turn means it answered from prior knowledge without calling a single MCP tool.
-        onMeta?.({ model: primaryModel(parsed.modelUsage, model), turns: parsed.num_turns ?? null, costUsd: parsed.total_cost_usd ?? null });
-        resolve(parsed.result ?? stdout);
+        settleEnvelope(JSON.parse(stdout), stdout, stderr, model, onMeta, resolve, reject);
       } catch { resolve(stdout.trim()); }
     });
     const clearWatchdog = killProcessGroupSoon(child, timeout, signal);
@@ -389,8 +513,9 @@ export async function runClaude(prompt, opts = {}) {
     const { strict, ...rest } = opts;
     const model = rest.model || chatModel(), effort = rest.effort || chatEffort();
     claudeEffortArgs(effort);   // an unknown effort fails here, before any CLI runs
-    return runClaudeCli(prompt, { ...rest, model, effort });
+    return runClaudeCli(prompt, { ...rest, model, effort });   // rest.onProgress (if any) streams; see runClaudeCli
   }
+  if (opts.onProgress) { const { onProgress, ...plainOpts } = opts; opts = plainOpts; }   // live activity is strict-only
   const provider = aiProvider();
   if (provider === 'agy' || provider === 'gemini') return runAgyCli(prompt, opts);
   if (provider === 'codex') return runCodexCli(prompt, opts);

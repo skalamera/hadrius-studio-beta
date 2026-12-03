@@ -48,6 +48,7 @@ async function harness(t, over = {}) {
     if (!r) throw new Error('no fake reply queued');
     if (r.gate) await r.gate;
     if (opts.signal?.aborted) throw new Error('cancelled');
+    for (const it of r.progress || []) opts.onProgress?.(it);   // the runner's live activity items (stream-json)
     if (r.error) throw r.error;
     opts.onMeta?.(r.meta || OPUS);
     return r.text;
@@ -367,7 +368,7 @@ test('an ungrounded step gets ONE grounded step repair (tools, strict model); fi
   const data = stepsData(h.asks[1].prompt);
   assert.deepEqual(data.map((s) => [s.step, s.id, s.instruction, s.label]), [[5, 'p05', 'Click "Send campaign"', 'Send campaign']]);
   assert.equal(data[0].evidence.verified, false);
-  assert.match(data[0].problem, /not verified in the source/);
+  assert.equal(data[0].problem, 'Claude could not confirm "Send campaign" in the code');
   assert.equal(g.plan.steps[4].evidence.file, 'apps/hadrius-app/src/pages/coreloop/attestations/SendDialog.tsx');
   assert.deepEqual(g.plan.steps.slice(0, 4), validatedSteps(campaignPlan()).slice(0, 4), 'the other steps are untouched');
   assert.deepEqual(g.modelEvidence.map((e) => [e.purpose, e.ok]), [['plan', true], ['plan-step-repair', true]]);
@@ -450,8 +451,8 @@ test('a step repair that is still ungrounded fails naming the step; the rejected
   const g = await h.until(a.body.id, h.stateIs('failed'));
   assert.equal(h.asks.length, 2, 'one step repair, never a second');
   assert.equal(g.error.code, 'ungrounded');
-  assert.equal(g.error.message, 'Nothing was planned: step 5 (\'Click "Send campaign"\') could not be confirmed in the app\'s code (its evidence was not verified in the source), even after Claude was asked to check it in the code again. Add detail about that step and send it again.');
-  assert.deepEqual(g.error.steps, [{ n: 5, id: 'p05', instruction: 'Click "Send campaign"', problem: 'its evidence was not verified in the source' }]);
+  assert.equal(g.error.message, 'Nothing was planned: step 5 (\'Click "Send campaign"\') could not be confirmed in the app\'s code (Claude could not confirm "Send campaign" in the code), even after Claude was asked to check it in the code again. Add detail about that step and send it again.');
+  assert.deepEqual(g.error.steps, [{ n: 5, id: 'p05', instruction: 'Click "Send campaign"', problem: 'Claude could not confirm "Send campaign" in the code' }]);
   for (const r of [g.rejectedPlan, journal(h, g.id).rejectedPlan]) {
     assert.equal(r.code, 'ungrounded');
     assert.deepEqual(r.ungrounded.map((u) => u.id), ['p05']);
@@ -470,7 +471,7 @@ test('a step repair that is still ungrounded fails naming the step; the rejected
   const g2 = await h2.until(b.body.id, h2.stateIs('failed'));
   assert.equal(h2.asks.length, 2);
   assert.deepEqual(stepsData(h2.asks[1].prompt).map((s) => s.id), ['p02', 'p05']);
-  assert.match(g2.error.message, /^Nothing was planned: steps 2 \('Click New campaign\.'\) and 5 \('Click "Send campaign"'\) could not be confirmed in the app's code, even after Claude was asked to check them/);
+  assert.match(g2.error.message, /^Nothing was planned: steps 2 \('Click New campaign\.': its label "New campaign" is not in its quoted source\) and 5 \('Click "Send campaign"': Claude could not confirm "Send campaign" in the code\) could not be confirmed in the app's code, even after Claude was asked to check them/);
   assert.deepEqual(g2.error.steps.map((s) => s.n), [2, 5]);
 });
 
@@ -1427,4 +1428,77 @@ test('the capture of one video has a wall-clock budget across its takes', async 
   assert.equal(done.error.code, 'capture_budget');
   assert.equal(h.seen.length, 1, 'no further take started');
   assert.equal(h.draws.length, 0);
+});
+
+// ---------- live activity: what Claude did, kept on the chat (tools/motion-chat-activity.mjs) ----------
+const PROGRESS = [
+  { kind: 'turn', text: '' }, { kind: 'thinking', text: 'Find the People page first.' }, { kind: 'note', text: 'Let me look at the marketing list.' },
+  { kind: 'tool', tool: 'search_code', count: 'search', text: 'Searching the code for “Assign risk”' },
+  { kind: 'turn', text: '' }, { kind: 'tool', tool: 'read_file', count: 'file', text: 'Reading apps/hadrius-app/src/pages/coreloop/marketing/Item.tsx' },
+  { kind: 'error', text: 'read_file failed: not found' },
+];
+
+test('activity: the plan call\'s live activity is kept on the chat (purpose-tagged, counted) without moving its revision', async (t) => {
+  const h = await harness(t);
+  h.replies.push({ text: planReply(), progress: PROGRESS });
+  const a = await h.call('POST', '/motion/chat', { message: 'Show how to assign a risk score.', requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+  assert.equal(g.state, 'awaiting_approval');
+  assert.equal(typeof h.asks[0].opts.onProgress, 'function');
+  assert.deepEqual(g.activity.items.map((i) => [i.kind, i.text, i.purpose]), [
+    ['thinking', 'Find the People page first.', 'plan'], ['note', 'Let me look at the marketing list.', 'plan'],
+    ['tool', 'Searching the code for “Assign risk”', 'plan'], ['tool', 'Reading apps/hadrius-app/src/pages/coreloop/marketing/Item.tsx', 'plan'],
+    ['error', 'read_file failed: not found', 'plan']]);
+  assert.deepEqual(g.activity.counts, { files: 1, searches: 1, turns: 2 });
+  assert.ok(g.activity.items.every((i) => typeof i.at === 'string'));
+  // The same run without activity ends on the same revision: the activity writes are quiet.
+  const h2 = await harness(t);
+  h2.replies.push({ text: planReply() });
+  const b = await h2.call('POST', '/motion/chat', { message: 'Show how to assign a risk score.', requestId: rid() });
+  const g2 = await h2.until(b.body.id, h2.stateIs('awaiting_approval', 'failed'));
+  assert.equal(g.revision, g2.revision);
+  assert.equal(g2.activity, null);
+  // A new turn (the person changes the plan) is a new operation: the old activity is not shown as its own.
+  h.replies.push({ text: planReply(), gate: new Promise(() => {}) });
+  const c = await h.call('POST', '/motion/chat', { id: g.id, revision: g.revision, message: 'Start as an admin.', requestId: rid() });
+  assert.equal(c.status, 202);
+  const busy = (await h.call('GET', `/motion/chat/${g.id}`)).body;
+  assert.equal(busy.state, 'thinking');
+  assert.equal(busy.activity, null);
+});
+
+test('activity: a failed plan keeps what Claude did; repair turns are tagged with their own purpose', async (t) => {
+  const h = await harness(t);
+  h.replies.push({ progress: PROGRESS.slice(0, 4), error: new Error('claude CLI timed out after 600s (killed with SIGKILL)') });
+  const a = await h.call('POST', '/motion/chat', { message: 'Show how to assign a risk score.', requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('failed'));
+  assert.equal(g.activity.items.length, 3);
+  assert.deepEqual(g.activity.counts, { files: 0, searches: 1, turns: 1 });
+  // the record on disk has it too (a restart still shows it)
+  const disk = JSON.parse(fs.readFileSync(path.join(h.root, 'out', '_motion', '_chats', g.id, 'chat.json'), 'utf8'));
+  assert.equal(disk.activity.items.length, 3);
+  // an unreadable answer gets the format turn: its items say plan-format
+  const h2 = await harness(t);
+  h2.replies.push({ text: 'not json', progress: [PROGRESS[2]] }, { text: planReply(), progress: [{ kind: 'note', text: 'Reformatting.' }] });
+  const b = await h2.call('POST', '/motion/chat', { message: 'Show how to assign a risk score.', requestId: rid() });
+  const g2 = await h2.until(b.body.id, h2.stateIs('awaiting_approval', 'failed'));
+  assert.deepEqual(g2.activity.items.map((i) => i.purpose), ['plan', 'plan-format']);
+});
+
+test('activity: slide chat entries and drawn screens keep their own activity', async (t) => {
+  const { h, id, v } = await slideSetup(t);
+  h.replies.push({ text: JSON.stringify({ kind: 'patch', patch: { zoom: 2 } }), progress: [{ kind: 'tool', tool: 'Read', count: 'file', text: 'Reading slide.png' }, { kind: 'note', text: 'The button is top right.' }] });
+  const r = await ask1(h, id, v, 'Zoom in on the Assign risk button.');
+  const g = await h.until(r.body.chatId, h.stateIs('applied', 'refused', 'failed'));
+  assert.equal(g.state, 'applied');
+  assert.deepEqual(g.activity.items.map((i) => [i.kind, i.purpose]), [['tool', 'slide'], ['note', 'slide']]);
+  assert.deepEqual(g.activity.counts, { files: 1, searches: 0, turns: 0 });
+  // drawing: the drawn-screen runner gets onProgress, its items (tagged by drawScreen) land on the create chat
+  const draws = [];
+  const base = fakeDraw(draws);
+  const h2 = await harness(t, { deps: { draw: async (input) => { input.onProgress({ kind: 'tool', count: 'search', text: 'Searching the code for “Assign risk dialog”', purpose: 'draw' }); input.onProgress({ kind: 'note', text: 'Drawing the dialog.', purpose: 'draw-repair' }); return base(input); } } });
+  h2.rec.mode = 'blocked';
+  const done = await approveAndWait(h2);
+  assert.equal(done.state, 'ready', JSON.stringify(done.error));
+  assert.deepEqual(done.activity.items.map((i) => [i.text, i.purpose]), [['Searching the code for “Assign risk dialog”', 'draw'], ['Drawing the dialog.', 'draw-repair']]);
 });

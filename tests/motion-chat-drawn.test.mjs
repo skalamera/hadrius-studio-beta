@@ -143,3 +143,14 @@ test('earlier drawings of the same video go to the prompt as context (last two, 
   const plain = drawnPrompt({ blocked: BLOCKED, source: null, references: [], viewport: VIEW, icons: 'x' });
   assert.doesNotMatch(plain, /drawnBefore/);
 });
+
+test('drawScreen: onProgress reaches the runner, each item tagged with the turn\'s purpose; without it the runner gets none', async (t) => {
+  const ref = await refPng(t);
+  const seen = [], items = [];
+  const ask = async (prompt, opts) => { seen.push(opts); opts.onProgress?.({ kind: 'tool', text: 'Reading ref-1.png' }); opts.onMeta?.(OPUS); return JSON.stringify({ kind: 'drawn', html: GOOD, references: [] }); };
+  await drawScreen({ blocked: BLOCKED, neighbors: [{ file: ref }], viewport: VIEW, onProgress: (i) => items.push(i) }, { ask, fonts: [] });
+  assert.deepEqual(items, [{ kind: 'tool', text: 'Reading ref-1.png', purpose: 'draw' }]);
+  seen.length = 0;
+  await drawScreen({ blocked: BLOCKED, neighbors: [{ file: ref }], viewport: VIEW }, { ask, fonts: [] });
+  assert.equal('onProgress' in seen[0], false);
+});

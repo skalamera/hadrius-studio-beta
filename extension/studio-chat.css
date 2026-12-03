@@ -155,6 +155,36 @@
 @keyframes cc-claude-spin{0%,100%{transform:rotate(0) scale(1)}50%{transform:rotate(45deg) scale(1.08)}}
 @media (prefers-reduced-motion:reduce){.cc-claude-mark{animation:none}}
 
+/* ---- what Claude is doing (live status, counters, details list) and "What Claude did" on finished messages ---- */
+.cc-act{display:flex;flex-direction:column;gap:6px;min-width:0;white-space:normal;font-size:12px;line-height:1.4}
+.cc-act[hidden]{display:none}
+.cc-act-live{margin:-4px 0 0 28px;padding:0 2px}
+.cc-act-done{margin-top:8px;padding-top:7px;border-top:1px solid var(--line)}
+.cc-msg .cc-act-done{border-top-color:rgba(120,120,120,.25)}
+.cc-act-head{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;min-width:0}
+.cc-act-now{flex:1 1 100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink);font-weight:500}
+.cc-act-count{font-size:11px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums}
+.cc-act-toggle{display:inline-flex;align-items:center;gap:4px;background:none;border:0;padding:1px 0;font:inherit;font-size:11.5px;font-weight:600;color:var(--purple2,#4c3dab);cursor:pointer}
+.cc-act-toggle::before{content:"";width:0;height:0;border-left:4px solid currentColor;border-top:3.5px solid transparent;border-bottom:3.5px solid transparent;transition:transform .12s}
+.cc-act-toggle[aria-expanded=true]::before{transform:rotate(90deg)}
+.cc-act-toggle:hover{text-decoration:underline}
+.cc-act-toggle:focus-visible{outline:2px solid var(--purple);outline-offset:2px;border-radius:4px}
+.cc-act-live .cc-act-toggle{margin-left:auto}
+.cc-act-list{list-style:none;margin:0;padding:6px 8px;display:flex;flex-direction:column;gap:5px;max-height:260px;overflow:auto;background:var(--soft);border:1px solid var(--line);border-radius:8px;overscroll-behavior:contain}
+.cc-act-list[hidden]{display:none}
+.cc-act-item{display:flex;gap:6px;align-items:flex-start;min-width:0;color:var(--ink);font-size:11.5px;line-height:1.45}
+.cc-act-ic{flex-shrink:0;display:inline-flex;width:14px;height:14px;margin-top:1px;color:var(--muted)}
+.cc-act-ic svg{width:14px;height:14px}
+.cc-act-text{min-width:0;overflow-wrap:anywhere}
+.cc-act-tool .cc-act-ic{color:var(--purple)}
+.cc-act-note .cc-act-text{color:var(--ink)}
+.cc-act-thinking .cc-act-text{color:var(--muted);font-style:italic}
+.cc-act-error .cc-act-ic,.cc-act-error .cc-act-text{color:#b91c1c}
+.cc-act-tag{flex-shrink:0;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-top:1px}
+.cc-act-sec{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);padding-top:3px;border-top:1px dashed var(--line)}
+.cc-act-sec:first-child{border-top:0;padding-top:0}
+.cc-act-empty{font-size:11.5px;color:var(--muted)}
+
 /* ---- collapsible chat columns (studio-chat-collapse.js) ---- */
 .cc-collapse{margin-left:auto;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border-radius:6px;border:1px solid transparent;background:none;color:var(--muted);flex-shrink:0}
 .sv-chat-head .cc-collapse{margin-left:6px}

@@ -75,13 +75,15 @@ export function createChatStore({ root, now = () => new Date().toISOString(), wr
   }
 
   // fn(copy) mutates/returns the next record, or throws. The revision always rises by one; the write is durable on return.
-  function update(id, fn) {
+  // { quiet: true } (the live activity display only): the same single read-compare-write, but revision and updatedAt
+  // stay as they were, so showing what Claude is doing never makes a cancel or an answer "stale".
+  function update(id, fn, { quiet = false } = {}) {
     const cur = get(id);
     if (!cur) throw new StoreError(404, 'not_found', 'There is no conversation with that id on this Mac.');
     const next = fn(structuredClone(cur)) || null;
     if (!next) return cur;
-    next.revision = cur.revision + 1;
-    next.updatedAt = now();
+    next.revision = quiet ? cur.revision : cur.revision + 1;
+    next.updatedAt = quiet ? cur.updatedAt : now();
     if (next.messages.length > MAX_MESSAGES) next.messages = next.messages.slice(-MAX_MESSAGES);
     if (next.events.length > MAX_EVENTS) next.events = next.events.slice(-MAX_EVENTS);
     write(fileOf(id), next);

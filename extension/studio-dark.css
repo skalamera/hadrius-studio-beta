@@ -832,6 +832,25 @@ html[data-theme=dark] .cc-events ul{color:var(--ink)}
 html[data-theme=dark] .cc-ev-blocked,html[data-theme=dark] .cc-ev-failed{color:#eea0a0}
 html[data-theme=dark] .rv-studio .rv-describe input:not(:disabled){background:#1f1e25;border:1px solid #3d3a48}
 html[data-theme=dark] .rv-studio .rv-describe input:not(:disabled):focus{border-color:var(--purple);box-shadow:0 0 0 3px var(--purple-soft);outline:0}
+html[data-theme=dark] .cc-act-done{border-top:1px solid var(--line)}
+html[data-theme=dark] .cc-msg .cc-act-done{border-top-color:rgba(120,120,120,.25)}
+html[data-theme=dark] .cc-act-now{color:var(--ink)}
+html[data-theme=dark] .cc-act-count{color:var(--muted)}
+html[data-theme=dark] .cc-act-toggle{background:none;border:0;color:var(--purple2,#b4ace1)}
+html[data-theme=dark] .cc-act-toggle::before{border-left:4px solid currentColor;border-top:3.5px solid transparent;border-bottom:3.5px solid transparent}
+html[data-theme=dark] .cc-act-toggle:hover{text-decoration:underline}
+html[data-theme=dark] .cc-act-toggle:focus-visible{outline:2px solid var(--purple);outline-offset:2px}
+html[data-theme=dark] .cc-act-list{background:var(--soft);border:1px solid var(--line)}
+html[data-theme=dark] .cc-act-item{color:var(--ink)}
+html[data-theme=dark] .cc-act-ic{color:var(--muted)}
+html[data-theme=dark] .cc-act-tool .cc-act-ic{color:var(--purple)}
+html[data-theme=dark] .cc-act-note .cc-act-text{color:var(--ink)}
+html[data-theme=dark] .cc-act-thinking .cc-act-text{color:var(--muted)}
+html[data-theme=dark] .cc-act-error .cc-act-ic,html[data-theme=dark] .cc-act-error .cc-act-text{color:#f09e9e}
+html[data-theme=dark] .cc-act-tag{color:var(--muted)}
+html[data-theme=dark] .cc-act-sec{color:var(--muted);border-top:1px dashed var(--line)}
+html[data-theme=dark] .cc-act-sec:first-child{border-top:0}
+html[data-theme=dark] .cc-act-empty{color:var(--muted)}
 html[data-theme=dark] .cc-collapse{border:1px solid transparent;background:none;color:var(--muted)}
 html[data-theme=dark] .cc-collapse:hover,html[data-theme=dark] .cc-rail-open:hover{background:var(--purple-soft,#26242d);color:var(--purple);border-color:var(--purple-border,#37305a)}
 html[data-theme=dark] .cc-rail-open{border:1px solid transparent;background:none;color:var(--muted)}

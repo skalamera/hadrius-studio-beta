@@ -126,26 +126,188 @@ const clip = (v, max, what, opts) => {
   const cut = sentence && sentence[0].length >= max * 0.5 ? sentence[0] : head.replace(/\s+\S*$/, '').replace(/[\s,;:–—-]+$/, '') + '…';
   return cut;
 };
-function evidenceOf(e, what) {
-  if (!e || typeof e !== 'object' || Array.isArray(e)) no('ungrounded', `${what} has no source evidence`);
-  const file = typeof e.file === 'string' ? e.file.trim() : '';
-  if (!SOURCE_FILE.test(file) || file.split('/').some((p) => p === '..' || p === '.')) no('ungrounded', `${what} cites a file outside the Hadrius app source`);
-  if (!Number.isSafeInteger(e.startLine) || !Number.isSafeInteger(e.endLine) || e.startLine < 1 || e.endLine < e.startLine || e.endLine - e.startLine > 400) no('ungrounded', `${what} cites invalid line numbers`);
-  const quote = typeof e.quote === 'string' ? e.quote.trim() : '';
-  if (!quote || quote.length > 500) no('ungrounded', `${what} has no quote from the source`);
-  if (e.verified !== true) no('ungrounded', `${what} was not verified in the source`);
-  return { verified: true, file, startLine: e.startLine, endLine: e.endLine, quote };
+// ---------- source evidence ----------
+// Every step still needs a real quote from a real Hadrius app source file (the anti-hallucination rule); this module
+// cannot re-read the source (no file access), so it checks the evidence's shape and its internal consistency.
+// Quotes: Claude may quote up to QUOTE_MAX characters (a whole JSX block is common, seen live: a correct 700-character
+// quote was rejected as "no quote"); the plan keeps an excerpt of at most QUOTE_KEPT characters around what it proves.
+export const QUOTE_MAX = 4000;
+export const QUOTE_KEPT = 500;
+// Evidence kinds (owner decision 2026-12-03, "stop this from happening all the time"):
+//  - literal (default): the label is written in the source; the quote contains it.
+//  - computed: the label is built at runtime (`Add ${card.label.toLowerCase()}`); the quote shows the template and 1-3
+//    `parts` quote where each variable value is defined ('Groups'). The label must assemble from them (any case).
+//  - data: the choice is a record of the company (a template, a person); its name can never be in the code. The quote
+//    shows the choices rendered from data (.map over records / options={records}); `dataNote` says which record to
+//    pick. The step is flagged liveCheck: the recorder confirms the record in Academy, and a missing record is a
+//    blocked screen (drawn), never a guess.
+export const EVIDENCE_KINDS = Object.freeze(['literal', 'computed', 'data']);
+const flat = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// A needle found in source text: case-insensitive, any whitespace run matches any whitespace run (JSX collapses it).
+const needleRe = (n) => new RegExp(flat(n).split(' ').map(escRe).join('\\s+'), 'i');
+const inText = (text, n) => !!flat(n) && needleRe(n).test(String(text ?? ''));
+// The part of a long quote that proves the claim: whole lines around the first needle found, else the head.
+export function quoteExcerpt(quote, needles = []) {
+  const q = String(quote ?? '');
+  if (q.length <= QUOTE_KEPT) return q;
+  for (const n of needles) {
+    if (!flat(n)) continue;
+    const m = needleRe(n).exec(q);
+    if (!m) continue;
+    const a = m.index, b = m.index + m[0].length;
+    if (b - a >= QUOTE_KEPT) return q.slice(a, a + QUOTE_KEPT);
+    let s = q.lastIndexOf('\n', a - 1) + 1, e = q.indexOf('\n', b); if (e < 0) e = q.length;
+    if (e - s > QUOTE_KEPT) { const pad = Math.floor((QUOTE_KEPT - (b - a)) / 2); e = Math.min(q.length, Math.max(0, a - pad) + QUOTE_KEPT); s = Math.max(0, e - QUOTE_KEPT); return q.slice(s, e); }
+    for (let grew = true; grew;) {
+      grew = false;
+      if (s > 0) { const ps = q.lastIndexOf('\n', s - 2) + 1; if (e - ps <= QUOTE_KEPT) { s = ps; grew = true; } }
+      if (e < q.length) { let ne = q.indexOf('\n', e + 1); if (ne < 0) ne = q.length; if (ne - s <= QUOTE_KEPT) { e = ne; grew = true; } }
+    }
+    return q.slice(s, e);
+  }
+  const head = q.slice(0, QUOTE_KEPT), nl = head.lastIndexOf('\n');
+  return nl > QUOTE_KEPT / 2 ? head.slice(0, nl) : head;
 }
 
-// "step 5 ('Click \"Send campaign\"') could not be confirmed in the app's code (its evidence was not verified in the
-// source)"; several steps are listed (up to three by name). Instructions are plain text (never markup) and shortened.
-const quoteOf = (t) => { const x = String(t ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim(); return x.length > 100 ? `${x.slice(0, 99).replace(/\s+\S*$/, '')}…` : x; };
+// One cited source range: { file, startLine, endLine, quote } (quote untrimmed to QUOTE_MAX). `who` names it in the
+// problem sentence ("its evidence", "its part 1", "the start route's evidence").
+function sourceRef(e, who) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) no('ungrounded', `${who} is missing`);
+  const file = typeof e.file === 'string' ? e.file.trim() : '';
+  if (!file) no('ungrounded', `${who} names no source file`);
+  if (!SOURCE_FILE.test(file) || file.split('/').some((p) => p === '..' || p === '.')) no('ungrounded', `${who} cites a file outside the Hadrius app source (${file.slice(0, 80)})`);
+  if (!Number.isSafeInteger(e.startLine) || !Number.isSafeInteger(e.endLine) || e.startLine < 1 || e.endLine < e.startLine) no('ungrounded', `${who} cites invalid line numbers (${String(e.startLine).slice(0, 12)} to ${String(e.endLine).slice(0, 12)})`);
+  if (e.endLine - e.startLine > 400) no('ungrounded', `${who} cites more than 400 lines`);
+  const quote = typeof e.quote === 'string' ? e.quote.trim() : '';
+  if (!quote) no('ungrounded', `${who} has no quote from the source`);
+  if (quote.length > QUOTE_MAX) no('ungrounded', `${who}: its quote is too long (${quote.length} characters; at most ${QUOTE_MAX})`);
+  return { file, startLine: e.startLine, endLine: e.endLine, quote };
+}
+const kept = (ref, needles) => { const quote = quoteExcerpt(ref.quote, needles); return { file: ref.file, startLine: ref.startLine, endLine: ref.endLine, quote, ...(quote !== ref.quote ? { quoteTrimmed: true } : {}) }; };
+
+// The start route's proof (a route file; checked by the caller).
+function routeEvidenceOf(e) {
+  const ref = sourceRef(e, "the start route's evidence");
+  if (e.verified !== true) no('ungrounded', `Claude could not confirm the start route in the code${reasonOf(e)}`);
+  return { verified: true, ...kept(ref, []) };
+}
+const reasonOf = (e) => { const r = typeof e?.reason === 'string' ? flat(e.reason).replace(/[<>]/g, '') : ''; return r ? ` (${r.length > 150 ? `${r.slice(0, 149).replace(/\s+\S*$/, '')}…` : r})` : ''; };
+
+// ----- computed labels: the templates a quote builds strings with -----
+// Each template is a list of pieces: { lit } (text written in the code) or { expr } (a runtime value). Recognized:
+// template literals (`Add ${x}`), JSX text with expressions (>Add {x}<) and string concatenation ("Add " + x).
+function splitBraces(s, open) {   // open: '${' or '{'
+  const pieces = []; let i = 0, lit = '';
+  while (i < s.length) {
+    if (s.startsWith(open, i)) {
+      let depth = 1, j = i + open.length;
+      for (; j < s.length && depth; j++) { if (s[j] === '{') depth++; else if (s[j] === '}') depth--; }
+      if (depth) return null;
+      if (lit) pieces.push({ lit }); lit = '';
+      pieces.push({ expr: s.slice(i + open.length, j - 1) }); i = j;
+    } else lit += s[i++];
+  }
+  if (lit) pieces.push({ lit });
+  return pieces;
+}
+export function labelTemplates(quote) {
+  const q = String(quote ?? ''), out = [];
+  const add = (pieces, raw) => { if (pieces && pieces.some((p) => p.expr !== undefined) && pieces.some((p) => p.lit !== undefined ? flat(p.lit) : true)) out.push({ pieces, raw }); };
+  for (const m of q.matchAll(/`((?:[^`\\]|\\.)*)`/g)) if (m[1].includes('${')) add(splitBraces(m[1], '${'), m[0]);
+  const noTemplates = q.replace(/`(?:[^`\\]|\\.)*`/g, '``');
+  for (const m of noTemplates.matchAll(/(?:^|>)([^<>]*\{[^<>]*\}[^<>]*)(?=<|$)/g)) {
+    const text = m[1];
+    if (/[=;]/.test(text.replace(/\{[^{}]*\}/g, ''))) continue;   // code, not JSX text
+    add(splitBraces(text, '{'), text);
+  }
+  const STR = String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`, ID = String.raw`[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\([^()\n]*\))*`;
+  for (const m of noTemplates.matchAll(new RegExp(`(?:${STR}|${ID})(?:\\s*\\+\\s*(?:${STR}|${ID}))+`, 'g'))) {
+    const parts = m[0].split(/\s*\+\s*(?=(?:["'A-Za-z_$]))/);
+    const pieces = parts.map((p) => (/^["']/.test(p) ? { lit: p.slice(1, -1) } : { expr: p }));
+    if (pieces.some((p) => p.lit !== undefined)) add(pieces, m[0]);
+  }
+  return out;
+}
+// Can `label` be assembled from a template in `quote` whose variable values all appear in the part quotes (or are
+// string literals inside the expression itself, as in a ternary)? -> { ok, template, values } | { ok:false, problem }.
+export function assembleLabel(quote, label, partQuotes) {
+  const templates = labelTemplates(quote);
+  const want = flat(label);
+  if (!templates.length) return { ok: false, problem: 'its quote does not show how the label is built (no template such as `Add ${name}`, JSX text such as Add {name}, or "Add " + name)' };
+  let missing = null;
+  for (const t of templates) {
+    const re = new RegExp(`^${t.pieces.map((p) => (p.expr !== undefined ? '(.+?)' : flat(p.lit) ? `${/^\s/.test(p.lit) ? '\\s*' : ''}${flat(p.lit).split(' ').map(escRe).join('\\s+')}${/\s$/.test(p.lit) ? '\\s*' : ''}` : '\\s*')).join('')}$`, 'is');
+    const m = re.exec(want);
+    if (!m) continue;
+    const exprs = t.pieces.filter((p) => p.expr !== undefined);
+    const values = m.slice(1).map((v) => flat(v));
+    const unproven = values.find((v, i) => !v || !(partQuotes.some((pq) => inText(pq, v)) || [...exprs[i].expr.matchAll(/"([^"]*)"|'([^']*)'/g)].some((x) => flat(x[1] ?? x[2]).toLowerCase() === v.toLowerCase())));
+    if (unproven === undefined) return { ok: true, template: t.raw, values };
+    missing = missing || unproven;
+  }
+  if (missing !== null) return { ok: false, problem: `its parts do not show where "${missing.slice(0, 60)}" in the label comes from` };
+  return { ok: false, problem: `its label "${want.slice(0, 60)}" cannot be built from the template in its quote` };
+}
+// The quote of a data choice must show the choices being rendered from data, not written in the code.
+const DATA_LIST = /\.(?:map|flatMap)\s*\(|\b(?:options|items|choices|rows|data|records)\s*=\s*\{\s*[A-Za-z_$]/;
+
+// A step's evidence, by kind. Returns the evidence kept on the plan; sets step.liveCheck for a data choice.
+// Throws PolicyError('ungrounded', plain problem).
+function stepEvidenceOf(e, step) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) no('ungrounded', 'it has no source evidence');
+  const kind = e.kind === undefined || e.kind === null || e.kind === '' ? 'literal' : e.kind;
+  if (!EVIDENCE_KINDS.includes(kind)) no('ungrounded', `its evidence kind "${String(kind).slice(0, 20)}" is not literal, computed or data`);
+  const ref = sourceRef(e, 'its evidence');
+  if (e.verified !== true) no('ungrounded', `Claude could not confirm ${step.label ? `"${step.label.slice(0, 60)}"` : 'this step'} in the code${reasonOf(e)}`);
+  if (kind === 'literal') {
+    // A type step's typed value is sample input (in the instruction), never looked for in the code: only the label is.
+    if (step.label && !inText(ref.quote, step.label)) {
+      const hint = labelTemplates(ref.quote).length ? ' (it looks built at runtime: that needs evidence kind "computed" with the part that supplies its value)' : '';
+      no('ungrounded', `its label "${step.label.slice(0, 60)}" is not in its quoted source${hint}`);
+    }
+    return { verified: true, ...kept(ref, [step.label]) };
+  }
+  if (kind === 'computed') {
+    if (!step.label) no('ungrounded', 'it is marked computed but has no label to build');
+    if (!Array.isArray(e.parts) || e.parts.length < 1 || e.parts.length > 3) no('ungrounded', 'it is marked computed but does not quote 1 to 3 parts showing where the label\'s values come from');
+    const parts = e.parts.map((p, i) => sourceRef(p, `its part ${i + 1}`));
+    const a = assembleLabel(ref.quote, step.label, parts.map((p) => p.quote));
+    if (!a.ok) no('ungrounded', a.problem);
+    return { verified: true, kind, ...kept(ref, [a.template]), parts: parts.map((p) => kept(p, a.values)) };
+  }
+  // data
+  if (step.action === 'navigate') no('ungrounded', 'a navigation step cannot be a data choice');
+  const shown = DATA_LIST.exec(ref.quote);
+  if (!shown) no('ungrounded', 'it is marked as a data choice but its quote does not show the choices rendered from data (for example a .map over the records)');
+  const note = typeof e.dataNote === 'string' ? flat(unmark(e.dataNote)) : '';
+  if (note.length < 3) no('ungrounded', 'it is marked as a data choice but has no dataNote saying which record to pick');
+  if (note.length > 300) no('ungrounded', 'its dataNote is too long (at most 300 characters)');
+  step.liveCheck = true;
+  return { verified: true, kind, ...kept(ref, [shown[0]]), dataNote: note };
+}
+
+// What the recorder is given for one approved step. A data choice (liveCheck) is described, never given as an exact
+// label: the recorder picks the matching record in Academy, and when there is none it stops ("fail") so the screen is
+// a blocked step (drawn by the fallback), never an invented record.
+export function recorderStep(s) {
+  const base = { id: s.id, instruction: s.instruction, label: s.label, action: s.action, route: s.route };
+  if (s.liveCheck !== true) return base;
+  const note = s.evidence?.dataNote || 'the record this step describes';
+  const like = s.label ? ` It may read like "${s.label}".` : '';
+  return { ...base, label: '', liveCheck: true, instruction: `${s.instruction} [Live check: this is a record of the company, not a fixed label. Pick the one in Hadrius Academy that matches: ${note}.${like} If no such record exists here, reply "fail" and say which record is missing; never pick an unrelated record.]` };
+}
+
+// "step 5 ('Click \"Send campaign\"') could not be confirmed in the app's code (Claude could not confirm \"Send
+// campaign\" in the code)"; several steps are listed (up to three by name, each with its problem). Instructions are
+// plain text (never markup) and shortened.
+const quoteOf = (t, max = 100) => { const x = String(t ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim(); return x.length > max ? `${x.slice(0, max - 1).replace(/\s+\S*$/, '')}…` : x; };
 export function stepsSentence(steps) {
-  const named = steps.slice(0, 3).map((s) => `${s.n} ('${quoteOf(s.instruction || s.label || s.id)}')`);
+  if (steps.length === 1) return `step ${steps[0].n} ('${quoteOf(steps[0].instruction || steps[0].label || steps[0].id)}') could not be confirmed in the app's code (${steps[0].problem})`;
+  const named = steps.slice(0, 3).map((s) => `${s.n} ('${quoteOf(s.instruction || s.label || s.id, 60)}': ${quoteOf(s.problem, 160)})`);
   const more = steps.length > 3 ? ` and ${steps.length - 3} more` : '';
-  const list = named.length === 1 ? named[0] : `${named.slice(0, -1).join(', ')}${more ? ', ' : ' and '}${named.at(-1)}${more}`;
-  const why = steps.length === 1 ? ` (${steps[0].problem})` : '';
-  return `step${steps.length > 1 ? 's' : ''} ${list} could not be confirmed in the app's code${why}`;
+  const list = `${named.slice(0, -1).join(', ')}${more ? ', ' : ' and '}${named.at(-1)}${more}`;
+  return `steps ${list} could not be confirmed in the app's code`;
 }
 
 // Shape + grounding. `meta.turns` > 1 is the only CLI evidence that the model read the source at all (supplementary).
@@ -166,12 +328,13 @@ export function validatePlan(raw, { turns = null } = {}) {
   if (!Array.isArray(raw.prerequisites) || raw.prerequisites.length > 12) no('invalid_plan', 'the prerequisites are not a short list');
   plan.prerequisites = raw.prerequisites.map((p, i) => clip(p, 300, `prerequisite ${i + 1}`));
   try {
-    plan.start_route_evidence = evidenceOf(raw.start_route_evidence, 'the start route');
+    plan.start_route_evidence = routeEvidenceOf(raw.start_route_evidence);
     if (!/^apps\/hadrius-app\/(pages\/|next\.config\.js$)/.test(plan.start_route_evidence.file)) no('ungrounded', 'the start route is not proven by a route file');
   } catch (e) { if (e instanceof PolicyError) e.scope = 'route'; throw e; }
   if (!Array.isArray(raw.steps) || raw.steps.length < 1 || raw.steps.length > 30) no('invalid_plan', 'the plan needs between 1 and 30 steps');
   const ids = new Set();
-  // A step whose evidence is missing, invalid, unverified or does not contain its label is collected (every such step,
+  // A step whose evidence is missing, invalid, unverified or does not prove its label (stepEvidenceOf: literal, computed
+  // or data) is collected (every such step,
   // not only the first) and reported once all shape checks passed, so the caller can ask for ONE grounded repair of
   // exactly those steps (tools/motion-chat.mjs repairSteps).
   const ungrounded = [];
@@ -190,8 +353,7 @@ export function validatePlan(raw, { turns = null } = {}) {
       evidence: null,
     };
     try {
-      step.evidence = evidenceOf(s.evidence, 'its evidence');
-      if (step.label && !step.evidence.quote.toLowerCase().includes(step.label.toLowerCase())) no('ungrounded', `its label "${step.label.slice(0, 60)}" is not in its quoted source`);
+      step.evidence = stepEvidenceOf(s.evidence, step);
     } catch (e) {
       if (!(e instanceof PolicyError)) throw e;
       ungrounded.push({ n: i + 1, id: s.id, instruction: step.instruction, label: step.label, problem: e.message });
@@ -216,7 +378,7 @@ export function validatePlan(raw, { turns = null } = {}) {
 // Returns null when the repair is acceptable, else a short reason.
 const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
 const sameCanon = (a, b) => JSON.stringify(canon(a ?? null)) === JSON.stringify(canon(b ?? null));
-const STEP_REPAIRABLE = new Set(['instruction', 'label', 'action', 'narration', 'caption', 'evidence']);
+const STEP_REPAIRABLE = new Set(['instruction', 'label', 'action', 'narration', 'caption', 'evidence', 'liveCheck']);
 export function stepRepairProblem(original, repaired, namedIds) {
   const named = new Set(namedIds);
   if (!repaired || typeof repaired !== 'object' || Array.isArray(repaired)) return 'the answer is not a plan';
@@ -249,8 +411,11 @@ export const REJECTED_PLAN_MAX = 64 * 1024;
 export function rejectedPlanOf(raw, err, at) {
   const txt = (v, max) => (typeof v === 'string' ? v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max) : null);
   const int = (v) => (Number.isSafeInteger(v) ? v : null);
+  const ref = (e) => ({ file: txt(e.file, 300), startLine: int(e.startLine), endLine: int(e.endLine), quote: txt(e.quote, 500) });
   const ev = (e) => (e && typeof e === 'object' && !Array.isArray(e)
-    ? { verified: typeof e.verified === 'boolean' ? e.verified : null, file: txt(e.file, 300), startLine: int(e.startLine), endLine: int(e.endLine), quote: txt(e.quote, 500), ...(typeof e.reason === 'string' ? { reason: txt(e.reason, 300) } : {}) }
+    ? { verified: typeof e.verified === 'boolean' ? e.verified : null, ...ref(e), ...(typeof e.reason === 'string' ? { reason: txt(e.reason, 300) } : {}),
+      ...(typeof e.kind === 'string' ? { kind: txt(e.kind, 20) } : {}), ...(typeof e.dataNote === 'string' ? { dataNote: txt(e.dataNote, 300) } : {}),
+      ...(Array.isArray(e.parts) ? { parts: e.parts.slice(0, 3).map((p) => (p && typeof p === 'object' && !Array.isArray(p) ? ref(p) : null)) } : {}) }
     : null);
   const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const out = {
@@ -264,7 +429,7 @@ export function rejectedPlanOf(raw, err, at) {
   };
   // Size cap: drop quotes first, then trailing steps.
   const size = () => Buffer.byteLength(JSON.stringify(out));
-  if (size() > REJECTED_PLAN_MAX) { out.truncated = true; for (const s of out.steps) if (s.evidence) s.evidence.quote = s.evidence.quote ? s.evidence.quote.slice(0, 80) : s.evidence.quote; }
+  if (size() > REJECTED_PLAN_MAX) { out.truncated = true; for (const s of out.steps) if (s.evidence) { s.evidence.quote = s.evidence.quote ? s.evidence.quote.slice(0, 80) : s.evidence.quote; for (const p of s.evidence.parts || []) if (p?.quote) p.quote = p.quote.slice(0, 80); } }
   while (size() > REJECTED_PLAN_MAX && out.steps.length) { out.truncated = true; out.steps.pop(); }
   if (size() > REJECTED_PLAN_MAX) { out.message = out.message.slice(0, 200); out.title = null; }
   return out;

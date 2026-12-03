@@ -93,7 +93,7 @@ export function sourceReferences(raw) {
  * invalid_reply | render_refused | cancelled. `evidence` lists every model call made (requested/actual model, turns, cost).
  */
 export async function drawScreen(input, deps) {
-  const { blocked, source = null, neighbors = [], viewport, previousHtml = null, request = null, drawnBefore = [], signal = null } = input || {};
+  const { blocked, source = null, neighbors = [], viewport, previousHtml = null, request = null, drawnBefore = [], signal = null, onProgress = null } = input || {};
   const { ask, render = renderDrawn, now = () => new Date().toISOString(), tmpRoot } = deps || {};
   const fonts = deps?.fonts ?? defaultDrawnFonts();
   const icons = deps?.icons === undefined ? iconSet() : deps.icons;
@@ -116,7 +116,8 @@ export async function drawScreen(input, deps) {
     const call = async (prompt, purpose) => {
       if (signal?.aborted) throw new DrawError('cancelled', 'No screen was drawn: it was cancelled.', { evidence });
       let meta = null, text;
-      try { text = await ask(prompt, { signal, onMeta: (m) => { meta = m; }, purpose, draw: drawRunnerOptions(copies, dir) }); }
+      // onProgress (optional): the chat's live activity for this drawing, each item tagged with this turn's purpose.
+      try { text = await ask(prompt, { signal, onMeta: (m) => { meta = m; }, purpose, draw: drawRunnerOptions(copies, dir), ...(typeof onProgress === 'function' ? { onProgress: (item) => onProgress({ ...item, purpose }) } : {}) }); }
       catch (e) {
         if (signal?.aborted) throw new DrawError('cancelled', 'No screen was drawn: it was cancelled.', { evidence });
         throw new DrawError('model_error', `No screen was drawn: Claude could not be asked (${String(e?.message || e).slice(0, 200)}).`, { evidence, cause: e });

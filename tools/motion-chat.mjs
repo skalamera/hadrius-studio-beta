@@ -40,10 +40,11 @@ import { extractJson } from './coverage-scan.mjs';
 import { planPrompt, replyFormatPrompt, planRepairPrompt, routeRepairPrompt, stepRepairPrompt, slidePrompt } from './motion-chat-prompts.mjs';
 import {
   MOTION_MODEL, MOTION_EFFORT, ACADEMY, DRAW_UNAVAILABLE, PolicyError, modelEvidence, modelRefusal, checkMessage, validatePlan, validateQuestions,
-  planVersionOf, approvalVersionOf, validateSettings, stepRepairProblem, rejectedPlanOf, attachNarration, applyOneSlide, applyAllSlides, slideAnswer, captureFallback, holdSentence, drawingPhase,
+  planVersionOf, approvalVersionOf, validateSettings, stepRepairProblem, rejectedPlanOf, recorderStep, attachNarration, applyOneSlide, applyAllSlides, slideAnswer, captureFallback, holdSentence, drawingPhase,
   drawingEvent, DRAW_LIMIT, DRAW_LIMIT_LIFTED, drawLimitMessage, drawLimitHard, isDrawAnyway, changesState, appRoute,
 } from './motion-chat-policy.mjs';
 import { pngSize } from './motion-drawn.mjs';
+import { createActivity, publicActivity } from './motion-chat-activity.mjs';
 import { createChatStore, newChatId, fingerprint, pushEvent, writeAtomic, StoreError, CHAT_ID, UUID, ACTIVE, TERMINAL, MAX_MESSAGES } from './motion-chat-state.mjs';
 
 const BODY_LIMIT = 64 * 1024;
@@ -128,7 +129,9 @@ export function createMotionChat(deps) {
   const now = deps.now || (() => new Date().toISOString());
   const uuid = deps.uuid || (() => crypto.randomUUID());
   const bootId = deps.bootId || crypto.randomUUID();
-  const ask = deps.ask;                                     // (prompt, { signal, onMeta, tools, purpose }) -> text  (strict runner)
+  // (prompt, { signal, onMeta, onProgress, tools, purpose }) -> text  (strict runner). A call made with an operation's own
+  // signal also reports Claude's live activity onto that chat (withActivity, below).
+  const ask = deps.ask && ((prompt, opts = {}) => withActivity(opts.signal, opts.purpose, (onProgress) => deps.ask(prompt, { ...opts, onProgress }), () => deps.ask(prompt, opts)));
   const sourceReachable = deps.sourceReachable || (async () => false);
   const record = deps.record;                               // runAiRecord(item, options)
   const recorderSlot = deps.recorderSlot || (async () => ({ profileDir: undefined, release: () => {} }));
@@ -137,9 +140,18 @@ export function createMotionChat(deps) {
   const preflight = deps.preflight || (async () => null);   // (settings) -> null | sentence (ElevenLabs key/balance ...)
   const projectHeld = deps.projectHeld || (() => null);     // M4's held(id): whole-video voicing or recovery
   const imageSize = deps.imageSize || (() => null);
-  const draw = deps.draw || null;                           // (input) -> drawn result (tools/motion-chat-drawn.mjs drawScreen)
+  // (input) -> drawn result (tools/motion-chat-drawn.mjs drawScreen); input.onProgress carries the live activity.
+  const draw = deps.draw ? (input) => withActivity(input?.signal, 'draw', (onProgress) => deps.draw({ ...input, onProgress }), () => deps.draw(input)) : null;
   const clock = deps.clock || (() => Date.now());           // wall clock for CAPTURE_BUDGET_MS (tests inject it)
   const store = deps.store || createChatStore({ root: REPO_ROOT, now });
+  // ---------- live activity (tools/motion-chat-activity.mjs): what Claude is doing, on the chat record ----------
+  const activity = createActivity({ store, now, ...(deps.activityTick ? { tick: deps.activityTick } : {}), ...(deps.activityIntervalMs ? { intervalMs: deps.activityIntervalMs } : {}) });
+  const opOf = new WeakMap();                                // an operation's AbortSignal -> { id, opId } (set by launch)
+  async function withActivity(signal, purpose, tracked, plain) {
+    const o = signal && opOf.get(signal);
+    if (!o) return plain();
+    try { return await tracked(activity.progress(o.id, o.opId, purpose)); } finally { activity.done(o.id); }
+  }
   const jobs = new Map();                                    // chatId -> { opId, abort }
   const abs = (p) => (path.isAbsolute(p) ? p : path.resolve(REPO_ROOT, p));
   // A slide's screenshot as the review serves it, only when it is a real PNG file inside the repo's out/ folder (relative
@@ -240,6 +252,7 @@ export function createMotionChat(deps) {
       progress: c.progress, events: events.slice(-100), eventsTruncated: !!truncated, lastSeq: c.nextSeq - 1,
       projectId: c.projectId, sceneId: c.sceneId, projectRevision: c.baseRevision, projectVersion: c.baseVersion,
       result: c.result, error: c.error, rejectedPlan: c.rejectedPlan || null, modelEvidence: c.modelEvidence, cancelRequested: !!c.operation.cancelRequested,
+      activity: publicActivity(c),
       model: { name: MOTION_MODEL, effort: MOTION_EFFORT }, createdAt: c.createdAt, updatedAt: c.updatedAt,
     };
   }
@@ -258,6 +271,7 @@ export function createMotionChat(deps) {
     const c = store.get(id);
     const abort = new AbortController();
     jobs.set(id, { opId: c.operation.id, abort });
+    opOf.set(abort.signal, { id, opId: c.operation.id });
     setImmediate(() => {
       Promise.resolve().then(() => worker(id, c.operation.id, abort.signal)).catch((e) => finish(id, c.operation.id, failWith(holdSentence('Nothing was done', e))))
         .finally(() => { if (jobs.get(id)?.opId === c.operation.id) jobs.delete(id); });
@@ -481,7 +495,8 @@ export function createMotionChat(deps) {
         const guidance = {
           exists: true, planStepIds: true, summary: plan.summary, prerequisites: plan.prerequisites, completion: plan.completion,
           notes: resuming ? `This take continues an approved walkthrough after a screen that could not be reached. Steps ${plan.steps.slice(0, run.next).map((s) => s.id).join(', ')} came before it and were already captured or will be drawn: do not repeat them. Start on this page and do only the steps listed here, in order; "done" means the last of them has succeeded.` : '',
-          steps: remaining.map(({ id: sid, instruction, label, action, route }) => ({ id: sid, instruction, label, action, route })),
+          // A data choice (liveCheck) goes to the recorder as a described record to confirm in Academy (recorderStep).
+          steps: remaining.map(recorderStep),
         };
         const onMeta = (m) => {
           capture.calls += 1;
