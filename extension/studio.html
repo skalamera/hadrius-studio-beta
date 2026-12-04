@@ -127,6 +127,11 @@
       <aside class="sv-settings">
         <div id="edLock" class="ed-lock sv-edit-only" hidden><p id="edLockText"></p><div class="ed-actions"><button id="edLockBtn" class="primary" type="button">Voice the whole video again…</button></div></div>
         <div id="edQuiet" class="ed-quiet sv-edit-only" hidden><button id="edVoiceBtn" class="link-btn" type="button" hidden>Use another voice…</button><span id="edVoiceInfo" class="muted"></span></div>
+        <section id="edReplaces" class="ed-card ed-replaces" aria-label="Replaces a lesson" hidden>
+          <div class="ed-replaces-head"><strong>Replaces a lesson</strong><span id="edReplacesChip" class="ed-chip ok" hidden>Replaces lesson</span></div>
+          <div id="edReplacesBody"></div>
+          <p id="edReplacesError" class="ed-replaces-error" role="alert" hidden></p>
+        </section>
         <div id="svRightReview"></div>
         <section id="edDraftSave" class="ed-card ed-render" aria-label="Saving and rendering" hidden>
           <p>Studio is saving this video and rendering it on this Mac.</p>
@@ -197,6 +202,7 @@
         <section class="pb-right">
           <div id="pbResult" class="pb-result" role="status" hidden></div>
           <div id="pbProgress" class="pb-card pb-progress" hidden><h3>Publishing</h3><div class="ed-bar"><i id="pbFill"></i></div><p id="pbStageNow" class="pb-stage-now"></p><ol id="pbStages" class="pb-stages"></ol><p class="muted">You can close this sheet; publishing keeps going and the sheet shows it when you open it again.</p></div>
+          <div id="pbReplaces" class="pb-card pb-replaces" hidden><h3>Replaces a published lesson</h3><p id="pbReplacesText"></p><p class="muted">Its Google Drive file is updated in place and only the video inside its Pylon article is swapped; the article keeps its title, text and live/draft state. Nothing new is created.</p></div>
           <div id="pbStop" class="pb-card pb-stop" hidden><h3>Before it can be published</h3><ul id="pbRefusals" class="pb-refusals"></ul></div>
           <div id="pbArticle" class="pb-card pb-article" hidden><h3>The new Pylon article</h3><div id="pbArticleBody"></div></div>
           <div id="pbDrawnBox" class="pb-card" hidden><h3>Drawn slides</h3><ul id="pbDrawn" class="pb-drawn"></ul><p class="muted">Drawn slides are published as they are. They never stop a publish; drift does not check them.</p></div>
@@ -236,5 +242,6 @@
   <script src="studio-chat-collapse.js"></script>
   <script src="studio-connectors.js"></script>
   <script src="studio-publish.js"></script>
+  <script src="studio-replaces.js"></script>
 </body>
 </html>

@@ -98,7 +98,8 @@ async function app(t, over = {}) {
   const review = createMotionReview({ studio, REPO_ROOT: root, enabled: over.enabled || (() => true), voiceLine: fakeVoice(state),
     duration: async () => { if (state.durationFails) throw new Error('no duration'); return 2.5; },
     verifyRender: async (f) => { verified.push(f); return { ok: true, duration: 9 }; },
-    imageSize: () => ({ width: 1600, height: 900 }), nameExists: over.nameExists || (() => false), ...(over.whoami ? { whoami: over.whoami } : {}) });
+    imageSize: () => ({ width: 1600, height: 900 }), nameExists: over.nameExists || (() => false), ...(over.whoami ? { whoami: over.whoami } : {}),
+    ...(over.getLesson ? { getLesson: over.getLesson } : {}), ...(over.lessons ? { lessons: over.lessons } : {}) });
   const server = http.createServer(async (req, res) => { const u = new URL(req.url, 'http://x'); if (await review.handle(req, res, u)) return; studio.handle(req, res, u); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(async () => { await new Promise((r) => server.close(r)); fs.rmSync(root, { recursive: true, force: true }); });
@@ -746,4 +747,90 @@ test('a copy of the real accepted draft: edit, voice (fake), clone, reorder, und
   for (const st of saved.script.steps) if (st.motionCapture) assert.ok(fs.existsSync(path.join(a.root, 'out/_motion/Untitled-walkthrough', st.motionCapture)));
   assert.equal(saved.costs.characters, 316 + 'The People directory lists everyone your firm oversees.'.length);
   assert.equal(sha(path.join(real, 'spec.json')), before, 'the real draft is untouched');
+});
+
+// ---------------------------------------------------------------- "Replace lesson" (tools/motion-replace.mjs)
+const LESSON = (name = 'Demo', extra = {}) => ({ name, title: 'Demo lesson', module: 'Branches', voice: 'el:ZZZZZZZZZZZZZZZZZZZZ', driveVideoId: '1jXXKANxlDi4LwTcUyX1C-NPOC_lFMgy1',
+  driveVideoUrl: 'https://drive.google.com/file/d/1vydUwJTkm20BBr4aHUWCZq35HiM5hjDQ/view', pylonArticleId: 'cf708ef6-c07a-4d3f-9c54-412983b8d250',
+  pylonArticleUrl: 'https://app.usepylon.com/kb/K/articles/cf708ef6-c07a-4d3f-9c54-412983b8d250', recording: { id: 'old' }, steps: [{ index: 0, narration: 'Old.' }], ...extra });
+
+test('Replace lesson: suggested by name, linked only on request, then Save takes the lesson\'s name over its classic script and render', async (t) => {
+  const lessons = { Demo: LESSON() };
+  const asked = [];
+  const a = await app(t, { nameExists: (n) => n === 'Demo', getLesson: async (n) => { asked.push(n); return lessons[n] || null; },
+    lessons: () => [{ name: 'Demo', title: 'Demo lesson', engine: 'classic' }, { name: 'Other', title: 'Other', engine: 'classic' }], whoami: 'stephen' });
+  fs.mkdirSync(path.join(a.root, 'out/Demo'), { recursive: true });                      // the classic render folder
+  let info = (await a.call('GET', '/replaces')).body;
+  assert.deepEqual([info.canLink, info.linked, info.suggestion?.name, info.suggestion?.why], [true, null, 'Demo', 'same name']);
+  assert.deepEqual(asked, [], 'a suggestion reads no lesson script');
+  assert.equal(fs.existsSync(path.join(a.dir, 'replaces.json')), false, 'nothing is linked without the owner');
+  let r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.body.code, 'name_taken');                                              // unlinked: the old rule stands
+  r = await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Demo' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.replaces, { name: 'Demo', title: 'Demo lesson', driveVideoId: LESSON().driveVideoId, pylonArticleId: LESSON().pylonArticleId, module: 'Branches',
+    driveVideoUrl: `https://drive.google.com/file/d/${LESSON().driveVideoId}/view`, pylonArticleUrl: LESSON().pylonArticleUrl, linkedAt: r.body.replaces.linkedAt, linkedBy: 'stephen' });
+  assert.equal(r.body.revision, 0, 'the name did not change, so the spec did not either');
+  info = (await a.call('GET', '/replaces')).body;
+  assert.equal(info.linked.name, 'Demo'); assert.equal(info.suggestion, null);
+  // a retitle keeps the lesson's name while linked
+  r = await a.edit((s) => { s.scenes[0].title = 'A brand new title'; });
+  assert.equal(r.body.spec.name, 'Demo');
+  r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.status, 202, JSON.stringify(r.body));
+  const done = await a.waitSave(DRAFT);
+  assert.equal(done.redirect, 'Demo');
+  const saved = path.join(a.root, 'out/_motion/Demo');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(saved, 'replaces.json'), 'utf8')).driveVideoId, LESSON().driveVideoId);
+  const receipt = JSON.parse(fs.readFileSync(path.join(a.root, 'out/_motion/_receipts', `${DRAFT}.json`), 'utf8'));
+  assert.deepEqual(receipt.replaces, { name: 'Demo', title: 'Demo lesson', driveVideoId: LESSON().driveVideoId, pylonArticleId: LESSON().pylonArticleId });
+  const ops = Object.values(JSON.parse(fs.readFileSync(path.join(saved, 'review.json'), 'utf8')).operations);
+  assert.equal(ops.find((o) => o.kind === 'save').replaces.name, 'Demo');
+  assert.ok(ops.some((o) => o.kind === 'replaces' && o.replaces?.name === 'Demo' && o.by === 'stephen'));
+  assert.ok(fs.existsSync(path.join(a.root, 'out/Demo')), 'the classic render is untouched by Save');
+  assert.equal((await a.get('Demo')).replaces.name, 'Demo');
+  // a saved video cannot be (re)linked
+  r = await a.call('POST', '/replaces', { ...(await a.tokens('Demo')), name: 'Demo' }, 'Demo');
+  assert.equal(r.body.code, 'not_draft');
+});
+
+test('Replace lesson: linking renames the draft to the lesson (an edit Undo reverses); unlinking names it after its title again', async (t) => {
+  const a = await app(t, { getLesson: async (n) => (n === 'Old-lesson' ? LESSON('Old-lesson') : null), lessons: () => [] });
+  let r = await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Old-lesson' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual([r.body.spec.name, r.body.script.name, r.body.revision, r.body.replaces.name], ['Old-lesson', 'Old-lesson', 1, 'Old-lesson']);
+  r = await a.call('POST', '/undo', await a.tokens());
+  assert.deepEqual([r.body.spec.name, r.body.replaces], ['Demo', null], 'Undo took the link back (the file stays inert)');
+  r = await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Old-lesson' });
+  assert.equal(r.body.spec.name, 'Old-lesson');
+  r = await a.call('POST', '/replaces', { ...(await a.tokens()), name: null });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual([r.body.spec.name, r.body.replaces], ['Demo', null]);
+  assert.equal(fs.existsSync(path.join(a.dir, 'replaces.json')), false);
+});
+
+test('Replace lesson refuses: unknown lesson, a Motion lesson, no Drive video, a Motion project already here, a Spanish draft, no resolver', async (t) => {
+  const scripts = { Gone: null, Motion: LESSON('Motion', { engine: 'motion' }), NoDrive: LESSON('NoDrive', { driveVideoId: '' }), Here: LESSON('Here') };
+  const a = await app(t, { getLesson: async (n) => scripts[n] ?? null });
+  fs.mkdirSync(path.join(a.root, 'out/_motion/Here'), { recursive: true });
+  const before = onDisk(a.dir);
+  for (const [name, code, words] of [['Gone', 'lesson_not_found', /no lesson named Gone/], ['Motion', 'lesson_is_motion', /already a Motion video/], ['NoDrive', 'lesson_no_drive_video', /no Google Drive video/],
+    ['Here', 'lesson_is_motion', /already on this Mac/], ['../x', 'bad_name', /not a lesson name/]]) {
+    const r = await a.call('POST', '/replaces', { ...(await a.tokens()), name });
+    assert.deepEqual([r.status, r.body.code], [409, code], name); assert.match(r.body.error, words);
+  }
+  assert.deepEqual(onDisk(a.dir), before); assert.equal(fs.existsSync(path.join(a.dir, 'replaces.json')), false);
+  const p = JSON.parse(fs.readFileSync(path.join(a.dir, 'spec.json'))); p.language = 'es'; p.name = 'Demo__es'; fs.writeFileSync(path.join(a.dir, 'spec.json'), JSON.stringify(p, null, 1));
+  assert.equal((await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Here' })).body.code, 'not_english');
+  const b = await app(t);
+  assert.equal((await b.call('POST', '/replaces', { ...(await b.tokens()), name: 'Demo' })).body.code, 'unavailable');
+  assert.equal((await b.call('GET', '/replaces')).body.canLink, false);
+});
+
+test('a linked draft is still refused when a Motion project of the lesson\'s name appears before Save', async (t) => {
+  const a = await app(t, { nameExists: () => true, getLesson: async () => LESSON() });
+  assert.equal((await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Demo' })).status, 200);
+  fs.mkdirSync(path.join(a.root, 'out/_motion/Demo'), { recursive: true });
+  const r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.body.code, 'name_taken'); assert.match(r.body.error, /a Motion video named Demo already exists/); assert.equal(a.state.renders.length, 0);
 });

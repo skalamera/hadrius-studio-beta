@@ -56,7 +56,7 @@ const TEMPLATE = { schema: 1, title: 'Add a new employee in People', collectionI
 // variant: 'create' (new Drive file + new article, needs Claude) | 'replace' (Drive replace + article swap) | 'unrendered'
 function publishState(variant) {
   const review = variant === 'unrendered' ? null : { sha256: SHA, md5: 'c'.repeat(32), bytes: 123456, specVersion: '0000000000000005', renderedAt: '2026-12-01T15:00:00Z', duration: 83.4, videoUrl: `/motion/${NAME}/publish/video.mp4?sha256=${SHA}` };
-  const create = variant !== 'replace';
+  const create = variant !== 'replace' && variant !== 'lesson';
   const s = { ok: true, enabled: true, id: NAME, revision: 4, version: '0000000000000005', ready: false, refusals: [], confirm: [], notices: [], drawn: [{ slide: 2, sceneId: 's02', label: 'Drawn, not captured', reason: 'The form was drawn from the source code' }],
     review, reviewManifest: review ? { sha256: RSHA } : null,
     plan: { title: 'Add a new employee in People', module: 'People', language: 'en', output: 'video+article', drive: create ? 'create' : 'replace', driveTitle: 'Add a new employee', driveFileId: create ? null : 'drv1',
@@ -64,7 +64,10 @@ function publishState(variant) {
     article: null, script: review ? { before: BEFORE, after: AFTER } : null, published: null, interrupted: [], job: { status: 'idle', stage: null, publishId: null, error: null, steps: null, result: null } };
   s.notices.push('One slide is drawn, not captured (slide 2). They are published as they are and drift does not check them.');
   if (variant === 'unrendered') { s.refusals.push({ code: 'not_rendered', message: 'This video has not been rendered on this Mac yet. Save it so it renders, watch it, then publish.' }); s.plan = null; s.drawn = []; s.notices = []; return s; }
-  s.confirm.push(confirmOf('replaces_shared_script', 'A video with this name is already in the shared library. Publishing replaces its script with this one (Undo puts it back).'));
+  if (variant === 'lesson') {                                        // "Replace lesson": the linked lesson's Drive file + article, in place
+    s.plan.replaces = { name: NAME, title: 'Add a new employee', driveVideoId: 'drv1', pylonArticleId: 'art-77' };
+    s.confirm.push(confirmOf('replaces_lesson', 'This replaces the published lesson "Add a new employee" (same Drive link, same Pylon article).'));
+  } else s.confirm.push(confirmOf('replaces_shared_script', 'A video with this name is already in the shared library. Publishing replaces its script with this one (Undo puts it back).'));
   if (create) {
     s.refusals.push({ code: 'article_review_required', message: 'This video gets a new Pylon article. Prepare its text and read it before publishing.' });
     s.confirm.push(confirmOf('overwrite_bundle', 'Maria saved a different version of this project for the team (2026-11-30T10:00:00Z). Publishing replaces it with yours; theirs is kept on Google Drive.'));
@@ -145,6 +148,16 @@ function fakeBridge(variant = 'create') {
         if (a.body.ok) { s.pub.published = null; s.pub.job = { status: 'idle', stage: null, publishId: null, error: null, steps: null, result: null }; s.pub.refusals = []; s.pub.interrupted = []; }
         return a;
       }
+    }
+    if (action === 'replaces' && id === DRAFT) {
+      const p = s.projects[DRAFT];
+      if (method === 'POST') {
+        assert.deepEqual([body.revision, body.version, typeof body.operationId], [p.revision, p.version, 'string']);
+        s.linked = body.name ? { name: body.name, title: 'Add a new employee', driveVideoId: 'drv1', pylonArticleId: 'art-77', module: 'People', driveVideoUrl: 'https://drive.google.com/file/d/drv1/view', pylonArticleUrl: 'https://app.usepylon.com/kb/x/articles/art-77' } : null;
+        p.revision++; p.replaces = s.linked; p.spec = { ...p.spec, name: s.linked ? NAME : 'Demo' };
+        return { body: p };
+      }
+      return { body: { ok: true, id, revision: p.revision, version: p.version, name: 'Demo', draft: true, canLink: true, linked: s.linked || null, suggestion: s.linked ? null : { name: NAME, title: 'Add a new employee', why: 'same title' } } };
     }
     const p = s.projects[id];
     if (!p) return { status: 404, body: { ok: false, error: 'not found' } };
@@ -397,4 +410,45 @@ test('a failed publish shows the error and what was put back in plain words; "Un
   assert.deepEqual(pubPosts(env).map((m) => m.path), [`/motion/${NAME}/publish`, `/motion/${NAME}/unpublish`]);
   assert.deepEqual(env.errors, []);
   assert.ok(env.escaped.filter((x) => x.includes('127.0.0.1:8787')).length === 0, `escaped ${env.escaped}`);
+});
+
+test('Replace lesson: the draft Editor suggests the lesson, links it only when pressed, shows where it publishes, and can unlink; the Publish sheet says it replaces the lesson', async (t) => {
+  const bridge = fakeBridge('lesson'), env = await launch(t, bridge);
+  const draft = await env.page(`studio.html#editor=${DRAFT}`);
+  await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-go'));
+  assert.equal(await text(draft, '.ed-replaces-go'), 'Replace lesson “Add a new employee”');
+  assert.match(await text(draft, '#edReplaces'), /looks like a re-shoot of the published lesson “Add a new employee”/);
+  assert.equal(env.muts().filter((m) => m.path.endsWith('/replaces')).length, 0, 'a suggestion links nothing');
+  for (const theme of ['light', 'dark']) { await draft.evaluate((th) => window.studioTheme.set(th), theme); await sleep(300); await draft.screenshot({ path: path.join(SHOTS, `replaces-suggest-${theme}.png`) }); }
+  await draft.evaluate(() => window.studioTheme.set('light'));
+  await draft.click('.ed-replaces-go');
+  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'linked');
+  const posts = env.muts().filter((m) => m.path === `/motion/${DRAFT}/replaces`);
+  assert.equal(posts.length, 1); assert.equal(posts[0].body.name, NAME);
+  assert.equal(await draft.locator('#edReplacesChip').isVisible(), true);
+  assert.match(await text(draft, '#edReplaces'), /This draft replaces the published lesson “Add a new employee”/);
+  assert.match(await text(draft, '#edReplaces'), /Same Google Drive link/); assert.match(await text(draft, '#edReplaces'), /Same Pylon article/);
+  assert.equal(await draft.getAttribute('.ed-replaces-where a', 'href'), 'https://drive.google.com/file/d/drv1/view');
+  await until(draft, () => /replacing the lesson “Add a new employee”/.test(document.body.innerText));
+  assert.match(await draft.evaluate(() => document.body.innerText), new RegExp(`Saves on this Mac as ${NAME}, replacing the lesson “Add a new employee”\\.`));
+  for (const theme of ['light', 'dark']) { await draft.evaluate((th) => window.studioTheme.set(th), theme); await sleep(300); await draft.screenshot({ path: path.join(SHOTS, `replaces-linked-${theme}.png`) }); }
+  await draft.evaluate(() => window.studioTheme.set('light'));
+  await draft.click('.ed-replaces-unlink');
+  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'suggested');
+  assert.equal(env.muts().filter((m) => m.path === `/motion/${DRAFT}/replaces`).at(-1).body.name, null);
+  await draft.close();
+  // the Publish sheet of a linked project
+  const studio = await openEditor(env);
+  await studio.click('#edPublish');
+  await until(studio, () => document.querySelector('#pbReplaces')?.hidden === false);
+  assert.equal(await text(studio, '#pbReplacesText'), 'This replaces the published lesson "Add a new employee" (same Drive link, same Pylon article).');
+  assert.equal(await studio.locator('#pbConfirms input[data-code="replaces_lesson"]').count(), 1);
+  await studio.check('#pbReviewed');
+  for (const c of await studio.locator('#pbConfirms input').all()) if ((await c.getAttribute('data-code')) !== 'replaces_lesson') await c.check();
+  assert.equal(await studio.locator('#pbGo').isDisabled(), true, 'Publish waits for the lesson sentence to be ticked');
+  await studio.check('#pbConfirms input[data-code="replaces_lesson"]');
+  assert.equal(await studio.locator('#pbGo').isDisabled(), false);
+  await shots(studio, 'replaces-lesson');
+  assert.deepEqual(pubPosts(env), []);
+  assert.deepEqual(env.errors, []);
 });

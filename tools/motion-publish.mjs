@@ -26,6 +26,7 @@ import { specVersion } from './motion-spec.mjs';
 import { motionArticlePatch } from './drift/motion-article.mjs';
 import { libraryScriptFor, sharedFingerprint, drawnSlides } from './motion-script.mjs';
 import { buildManifest, bundlePaths, pushBlobs, uploadBundle, markSynced, SHARED_MUSIC } from './motion-bundle.mjs';
+import { readReplaces, replacesSummary } from './motion-replace.mjs';
 
 export const MOTION_RENDER_IDENTITY_FILES = Object.freeze(['tools/motion-render.mjs', 'tools/motion-page.mjs', 'tools/motion-spec.mjs', 'renderer/motion/player.html', 'renderer/motion_voice.py', 'renderer/take_provider.py', 'renderer/tts.py']);
 export const PUBLISH_MODEL = 'claude-opus-5-5';
@@ -205,7 +206,8 @@ export function createMotionPublisher(deps) {
     try { spec = JSON.parse(text); } catch { /* damaged: refused below */ }
     const edit = json(path.join(dir, 'review.json'));
     return { name, dir, text, spec, version: specVersion(text), revision: Number.isSafeInteger(edit?.revision) ? edit.revision : null, edit, script: json(path.join(dir, 'script.json')),
-      render: json(path.join(dir, 'render.json')), mp4: path.join(dir, `${name}.motion.mp4`), baseline: readMotionBaseline(REPO_ROOT, name), origin: json(path.join(dir, 'origin.json')), bundle: json(path.join(dir, 'bundle.json')) };
+      render: json(path.join(dir, 'render.json')), mp4: path.join(dir, `${name}.motion.mp4`), baseline: readMotionBaseline(REPO_ROOT, name), origin: json(path.join(dir, 'origin.json')), bundle: json(path.join(dir, 'bundle.json')),
+      replaces: readReplaces(dir, name) };
   }
   const publicJob = (name) => { const j = jobs.get(name); return { status: j?.status || 'idle', stage: j?.stage || null, publishId: j?.publishId || null, error: j?.error || null, steps: j?.steps || null, result: j?.result || null }; };
   const journalOf = (dir, id) => path.join(dir, 'publish', id, 'journal.json');
@@ -259,16 +261,33 @@ export function createMotionPublisher(deps) {
     if (shared === undefined) return base;
     const ids = english ? shared?.script : shared?.script?.translations?.es;
     if (!english && !shared) no('english_missing', 'The English video has to be published before its Spanish version.');
-    const known = p.baseline ? p.baseline.script?.fingerprint : p.origin?.sharedFingerprint;
+    // "Replace lesson" (tools/motion-replace.mjs): until its first publish, a project linked to a classic lesson replaces
+    // exactly the Drive video and Pylon article recorded when the owner linked it. Nothing is looked up by title and
+    // nothing is created: a lesson that moved, a missing video or a missing article stops the publish.
+    const lesson = english && !p.baseline ? p.replaces : null;
+    if (lesson) {
+      const lessonTitle = lesson.title || name;
+      const moved = (cur, was) => !!cur && cur !== was;
+      if (shared?.script?.engine === 'motion') no('lesson_is_motion', `"${lessonTitle}" is already a Motion video in the shared library (someone published one). Open it from the Library instead.`);
+      else if (moved(ids?.driveVideoId, lesson.driveVideoId) || moved(ids?.pylonArticleId, lesson.pylonArticleId || null))
+        no('lesson_moved', `The lesson "${lessonTitle}" now points at a different Google Drive video or Pylon article than when this draft was linked to it, so it was not replaced. Nothing was changed.`);
+      base.replaces = replacesSummary(lesson);
+    }
+    const known = p.baseline ? p.baseline.script?.fingerprint : (p.origin?.sharedFingerprint || lesson?.sharedFingerprint || null);
     if (english && shared) {
-      if (known && sharedFingerprint(shared.script) !== known) no('script_changed', `The shared script for this video was changed${shared.updatedBy ? ` by ${shared.updatedBy}` : ''} after you opened it. Open the video again from the Library to get that version, then make your edits again.`);
+      if (lesson && known && sharedFingerprint(shared.script) !== known) confirm.push({ code: 'lesson_script_changed', message: `The lesson's shared script was changed${shared.updatedBy ? ` by ${shared.updatedBy}` : ''} after this video was linked to it. Publishing replaces that version too (Undo puts it back).` });
+      else if (known && sharedFingerprint(shared.script) !== known) no('script_changed', `The shared script for this video was changed${shared.updatedBy ? ` by ${shared.updatedBy}` : ''} after you opened it. Open the video again from the Library to get that version, then make your edits again.`);
       else if (!known) confirm.push({ code: 'replaces_shared_script', message: 'A video with this name is already in the shared library. Publishing replaces its script with this one (Undo puts it back).' });
     }
     let live = null, gone = false;
-    const fileId = ids?.driveVideoId || p.baseline?.drive?.fileId || null;
+    const fileId = lesson ? lesson.driveVideoId : ids?.driveVideoId || p.baseline?.drive?.fileId || null;
     if (fileId) {
       try { live = await drive.getFile(fileId); } catch (e) { if (/\b404\b|not found/i.test(String(e?.message || e))) gone = true; else return (hold('drive_unreadable', 'The video on Google Drive')(e), base); }
       if (live?.trashed) { no('drive_changed', 'The video this project is linked to is in the Google Drive trash. Restore it or remove the link before publishing.'); live = null; }
+    }
+    if (lesson && !live) {
+      if (gone) no('lesson_video_missing', `The Google Drive video of the lesson "${lesson.title || name}" is gone, so it cannot be replaced in place. Nothing was changed.`);
+      return base;                                                     // never fall back to a title search: that could create a file
     }
     if (!live && !gone) {
       const found = await findVideo(driveTitle, module).catch(hold('drive_unreadable', 'The module folder on Google Drive'));
@@ -281,17 +300,23 @@ export function createMotionPublisher(deps) {
     }
     if (live && base.review && live.md5Checksum === base.review.md5) no('already_on_drive', 'This exact video is already the one on Google Drive.');
     else if (live && p.baseline?.drive?.fileId === live.id && live.md5Checksum !== p.baseline.drive.md5) no('drive_changed', 'The video on Google Drive is not the one this project last published: someone replaced it since. Open the video again before publishing over it.');
+    if (lesson) confirm.unshift({ code: 'replaces_lesson', message: lesson.pylonArticleId
+      ? `This replaces the published lesson "${lesson.title || name}" (same Drive link, same Pylon article).`
+      : `This replaces the published lesson "${lesson.title || name}" (same Drive link; the lesson has no Pylon article).` });
     if (live) confirm.push({ code: 'replaces_published_video', message: `This replaces the video on Google Drive (${live.name || driveTitle}). Its link stays the same, and the current video is kept so Undo can put it back.` });
     const livePermissions = live ? await drive.listPermissions(live.id).catch(hold('drive_unreadable', 'The sharing of the video on Google Drive')) : [];
     if (livePermissions === undefined) return base;
-    const wantsArticle = english && p.spec.output === 'video+article';
+    // A linked lesson's article always gets the new video (whatever the draft's output setting), and only that article.
+    const wantsArticle = english && (lesson ? !!lesson.pylonArticleId : p.spec.output === 'video+article');
     let swap = null, prepared = null;
     if (wantsArticle) {
       const py = await pylonConnected().catch((e) => ({ connected: false, detail: String(e?.message || e) }));
       if (!py?.connected) no('pylon_not_connected', `Pylon is not connected on this Mac, so the article could not be written. ${py?.detail || ''}`.trim());
       else {
-        const article = ids?.pylonArticleId ? await pylon.getArticle(ids.pylonArticleId).catch(hold('pylon_unreadable', 'The Pylon article')) : null;
+        const articleId = lesson ? lesson.pylonArticleId : ids?.pylonArticleId;
+        const article = articleId ? await pylon.getArticle(articleId).catch(hold('pylon_unreadable', 'The Pylon article')) : null;
         if (article === undefined) return base;
+        if (lesson && !article) { no('lesson_article_missing', `The Pylon article of the lesson "${lesson.title || name}" is gone, so its video cannot be swapped. Nothing was changed.`); return base; }
         const state = article && articleState(article);
         if (state?.pendingDraft) no('pylon_pending_draft', 'The Pylon article for this video has edits that are not published yet. Publish or discard that draft in Pylon first.');
         else if (state?.pendingReview) no('pylon_pending_review', 'The Pylon article for this video is waiting for review in Pylon. Finish that review first.');
@@ -304,15 +329,17 @@ export function createMotionPublisher(deps) {
           if (!prepared?.template || prepared.revision !== p.revision || prepared.specVersion !== p.version || prepared.sha256 !== base.review?.sha256) { prepared = null; no('article_review_required', 'This video gets a new Pylon article. Prepare its text and read it before publishing.'); }
         }
       }
-    } else if (english && ids?.pylonArticleId) notices.push('The Pylon article keeps the video it has now, because this video is set to video only.');
+    } else if (english && !lesson && ids?.pylonArticleId) notices.push('The Pylon article keeps the video it has now, because this video is set to video only.');
+    if (lesson && !lesson.pylonArticleId) notices.push('The lesson has no Pylon article, so only its Google Drive video is replaced.');
     if (!english) notices.push('Spanish videos are published as a video only: no Pylon article and no Academy sheet link.');
     const head = await store.head(name).catch(hold('bundle_unreadable', 'The shared project on Google Drive'));
     if (head === undefined) return base;
     if (head && head.manifest?.contentSha256 !== p.bundle?.contentSha256) confirm.push({ code: 'overwrite_bundle', message: `${head.manifest?.savedBy || 'Someone'} saved a different version of this project for the team${head.manifest?.savedAt ? ` (${head.manifest.savedAt})` : ''}. Publishing replaces it with yours; theirs is kept on Google Drive.` });
     const plan = { title, module, language: lang, output: wantsArticle ? 'video+article' : 'video', drive: live ? 'replace' : 'create', driveTitle, driveFileId: live?.id || null,
+      ...(lesson ? { replaces: replacesSummary(lesson) } : {}),
       article: !wantsArticle ? 'none' : !swap ? 'create' : swap.plan.mode === 'drive_link' ? 'unchanged' : 'swap', articleId: swap?.article.id || null,
       library: shared ? 'replace' : 'create', sheet: english ? 'fill-if-empty' : 'none', bundle: head ? 'replace' : 'create',
-      links: { drive: ids?.driveVideoUrl || (live ? drive.viewUrl?.(live.id) || null : null), pylon: ids?.pylonArticleUrl || null } };
+      links: { drive: (lesson ? live?.webViewLink || drive.viewUrl?.(live.id) : ids?.driveVideoUrl) || (live ? drive.viewUrl?.(live.id) || null : null), pylon: (lesson ? lesson.pylonArticleUrl || (swap ? pylon.articleUrl?.(swap.article) : null) : ids?.pylonArticleUrl) || null } };
     const f = { ...base, plan, script, module, title, driveTitle, shared, live, livePermissions, swap, wantsArticle, prepared, head, assets };
     f.reviewManifest = bindReview({ name, revision: p.revision, version: p.version, lang, plan, review: base.review, script, shared, live, livePermissions, swap, wantsArticle, prepared, head },
       { root: REPO_ROOT, assets, renderer: rendererIdentity(REPO_ROOT), rendererFiles: MOTION_RENDER_IDENTITY_FILES, localScript: scriptPath(baseName) });
@@ -435,7 +462,7 @@ export function createMotionPublisher(deps) {
       drive: { fileId: c.up.id, url: c.up.url, md5: c.review.md5, revisionId: c.up.revisionId, created: !c.live },
       pylon: y?.articleId ? { articleId: y.articleId, url: y.url || null, mode: y.mode } : null,
       replaces: c.prevBaseline ? { engine: 'motion', publishId: c.prevBaseline.publishId, sha256: c.prevBaseline.mp4?.sha256 || null, driveMd5: c.live?.md5Checksum || null, driveRevisionId: c.live?.headRevisionId || null }
-        : c.live ? { engine: c.shared?.script?.engine === 'motion' ? 'motion' : 'classic', driveMd5: c.live.md5Checksum, driveRevisionId: c.live.headRevisionId } : null,
+        : c.live ? { engine: c.shared?.script?.engine === 'motion' ? 'motion' : 'classic', driveMd5: c.live.md5Checksum, driveRevisionId: c.live.headRevisionId, ...(c.plan?.replaces ? { lesson: c.plan.replaces } : {}) } : null,
       ...(certified ? { certified: { jobId: c.jobId || null } } : {}) };
     c.live_record = { schema: 1, name: c.name, jobId: c.publishId, originalSha256: c.review.sha256, driveMd5: c.review.md5, publishedSha256: c.review.sha256, similarity: null, promotedAt: c.publishedAt,
       engine: 'motion', specVersion: c.specVersion, driveFileId: c.up.id };

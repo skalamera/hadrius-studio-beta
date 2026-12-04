@@ -209,3 +209,16 @@ html[data-theme=dark] .sv-theme-moon{display:none}
 .pb-danger{background:#b42318}
 .pb-danger:hover{background:#912018}
 .pb-modal button:focus-visible,.pb-modal input:focus-visible,.pb-modal a:focus-visible{outline:2px solid var(--purple);outline-offset:2px}
+
+/* "Replace lesson": a draft linked to the published lesson it re-shoots (studio-replaces.js), and its Publish sheet card */
+.ed-replaces-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px}
+.ed-replaces p{margin:0;font-size:12.5px;line-height:1.5}
+.ed-replaces[data-state="linked"]{border-color:var(--purple-border);border-left:4px solid var(--purple)}
+.ed-replaces-where{margin:0;padding-left:18px;font-size:12.5px;line-height:1.6}
+.ed-replaces-go{align-self:flex-start;max-width:100%;white-space:normal;text-align:left}
+.ed-replaces-row{display:flex;gap:6px}
+.ed-replaces-row input{flex:1;min-width:0;font-size:12px}
+.ed-replaces-error{color:#b42318}
+.ed-replaces .link-btn{align-self:flex-start;font-size:11.5px}
+.pb-replaces{border-color:var(--purple-border);border-left:4px solid var(--purple)}
+.pb-replaces #pbReplacesText{font-weight:600}

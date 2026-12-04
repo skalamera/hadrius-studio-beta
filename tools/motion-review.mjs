@@ -25,6 +25,7 @@ import { spawn, execFile } from 'node:child_process';
 import { stepKey, sourceHash, titleHash } from './translation.mjs';
 import { specVersion, validateSpecEdit, narrationEdits, applyTake } from './motion-spec.mjs';
 import { recordSpend, DRAFT_ID, draftsDir } from './motion-build.mjs';
+import { readReplaces, writeReplaces, removeReplaces, resolveLesson, replacesRecord, replacesSummary, suggestLesson } from './motion-replace.mjs';
 
 export const HISTORY_LIMIT = 30;
 const OPERATIONS_LIMIT = 300;
@@ -284,6 +285,10 @@ export function createMotionReview(deps) {
   const verifyRender = deps.verifyRender || verifyMp4;
   const imageSize = deps.imageSize || ((f) => pngSize(f));
   const nameExists = deps.nameExists || (() => false);
+  // "Replace lesson" (tools/motion-replace.mjs): getLesson(name) -> the lesson's shared (else local) script, lessons() ->
+  // [{name,title,engine}] for the suggestion. Without getLesson a draft cannot be linked (the route says so).
+  const getLesson = deps.getLesson || null;
+  const lessons = deps.lessons || (() => []);
   const safeName = deps.safeName || safeFolderName;
   const now = deps.now || (() => new Date().toISOString());
   const author = typeof deps.whoami === 'function' ? deps.whoami : () => deps.whoami || null;
@@ -353,8 +358,10 @@ export function createMotionReview(deps) {
         drawn: p.spec.scenes.filter((s) => s.source === 'drawn').map((s) => ({ sceneId: s.id, label: DRAWN_LABEL, reason: s.drawn?.reason || null })),
       },
       save: job ? { ...job, published: false } : lastSave ? { operationId: lastSave.operationId, status: lastSave.status, phase: null, error: lastSave.error || null, id: lastSave.id || id, published: false } : null,
+      replaces: linkedView(readReplaces(dir, p.spec.name)),
     };
   }
+  const linkedView = (r) => (r ? { ...replacesSummary(r), module: r.module || '', driveVideoUrl: r.driveVideoUrl || null, pylonArticleUrl: r.pylonArticleUrl || null, linkedAt: r.linkedAt || null, linkedBy: r.linkedBy || null } : null);
   const ok = (id, extra = {}) => ({ status: 200, body: { ...view(id), ...extra } });
 
   // ---- the shared guarded-mutation wrapper ----
@@ -397,8 +404,9 @@ export function createMotionReview(deps) {
   const receipt = (kind, hash, extra = {}) => ({ kind, hash, status: 'done', at: now(), ...extra });
 
   // The folder name a draft would be saved under after this edit, or null when the name stays as it is.
-  function draftName(id, before, after) {
+  function draftName(id, before, after, dir = null) {
     if (!DRAFT_ID.test(id) || (after.language && after.language !== 'en')) return null;
+    if (dir && readReplaces(dir, before.name)) return null;          // a draft that replaces a lesson keeps the lesson's name
     const title = (s) => s.scenes.find((x) => x.type === 'title')?.title;
     const t = title(after);
     if (typeof t !== 'string' || !t.trim() || t === title(before)) return null;
@@ -434,7 +442,7 @@ export function createMotionReview(deps) {
       // A draft is saved under its title: a changed English title renames the draft's future folder (spec.name), so a
       // name already used on this Mac can be fixed by retitling. A saved project keeps its folder name; a Spanish draft
       // keeps its English base name (the title there is the translation).
-      const renamed = draftName(id, cur.spec, v.spec);
+      const renamed = draftName(id, cur.spec, v.spec, dir);
       if (renamed) v.spec.name = renamed;
       if (same(v.spec, cur.spec)) return ok(id, { changed: false });
       const script = syncScript(v.spec, cur.script);
@@ -716,9 +724,14 @@ export function createMotionReview(deps) {
   }
 
   // ---- POST /motion/:id/save : render on this Mac; a draft is then promoted to out/_motion/<name>/ ----
-  function nameProblem(name) {
+  // A draft linked to the lesson it replaces (replaces.json naming its current name) may take that lesson's name: the
+  // classic script and render stay where they are until Publish replaces the lesson. A Motion project of that name never.
+  function nameProblem(name, draftDir = null) {
     if (typeof name !== 'string' || !SAVED_NAME.test(name) || name.includes('..') || DRAFT_ID.test(name)) return 'Nothing was saved: the video name cannot be used as a folder name.';
     if (/^(chat|drafts|fonts|open)$/i.test(name)) return `Nothing was saved: ${name} is a name Studio keeps for itself. Give the video another title.`;   // /motion/<name> routes
+    if (draftDir && readReplaces(draftDir, name)) {
+      return fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', name)) ? `Nothing was saved: a Motion video named ${name} already exists on this Mac. Nothing was overwritten.` : null;
+    }
     if (fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', name)) || fs.existsSync(path.join(REPO_ROOT, 'out', name)) || nameExists(name)) {
       return `Nothing was saved: a video named ${name} already exists on this Mac. Nothing was overwritten.`;
     }
@@ -773,10 +786,10 @@ export function createMotionReview(deps) {
       // A retitled draft still holds renders under its earlier names; the saved project keeps only its own video.
       for (const f of fs.readdirSync(staging)) if (f.endsWith('.motion.mp4') && f !== `${name}.motion.mp4`) fs.rmSync(path.join(staging, f), { force: true });
       put(path.join(staging, 'review.json'), withReceipt(meta, operationId, { ...rec, status: 'done', id: name, fromDraft: draftId, published: false, at: now() }));
-      if (nameProblem(name)) throw new Error(`a video named ${name} appeared while saving`);
+      if (nameProblem(name, src)) throw new Error(`a video named ${name} appeared while saving`);
       fs.renameSync(staging, dest);
     } catch (e) { fs.rmSync(staging, { recursive: true, force: true }); throw e; }
-    put(path.join(receiptsDir, `${draftId}.json`), { operationId, draftId, id: name, status: 'done', version: specVersion(fs.readFileSync(path.join(dest, 'spec.json'), 'utf8')), at: now() });
+    put(path.join(receiptsDir, `${draftId}.json`), { operationId, draftId, id: name, status: 'done', version: specVersion(fs.readFileSync(path.join(dest, 'spec.json'), 'utf8')), at: now(), ...(rec.replaces ? { replaces: rec.replaces } : {}) });
     removeDraft(draftId);
   }
 
@@ -790,9 +803,10 @@ export function createMotionReview(deps) {
       if (studio.rendering() || studio.building() || studio.classicRendering()) return fail(409, 'project_busy', 'Nothing was saved: Studio is rendering or building another video. Try again when it finishes.');
       const draft = DRAFT_ID.test(id);
       const name = cur.spec.name;
-      if (draft) { const problem = nameProblem(name); if (problem) return fail(409, 'name_taken', problem); }
+      if (draft) { const problem = nameProblem(name, dir); if (problem) return fail(409, 'name_taken', problem); }
       else if (name !== id) return fail(409, 'invalid_edit', 'Nothing was saved: the video name does not match its folder.');
-      const rec = { kind: 'save', hash, status: 'started', at: now(), revision: cur.revision, version: cur.version, ...(draft ? { target: name } : {}) };
+      const linked = draft ? readReplaces(dir, name) : null;
+      const rec = { kind: 'save', hash, status: 'started', at: now(), revision: cur.revision, version: cur.version, ...(draft ? { target: name } : {}), ...(linked ? { replaces: replacesSummary(linked) } : {}) };
       writeMeta(dir, withReceipt(cur.meta, operationId, rec));
       keep();
       busy.set(id, 'save');
@@ -835,6 +849,58 @@ export function createMotionReview(deps) {
     });
   }
 
+  // ---- GET/POST /motion/:id/replaces : link a draft to the classic lesson it replaces (tools/motion-replace.mjs) ----
+  // GET: { linked, suggestion, canLink }. POST { revision, version, operationId, name: <lesson name> | null }: the owner's
+  // explicit "Replace lesson <title>" (or "Don't replace"). Linking reads the lesson's script, records its Drive/Pylon
+  // ids in replaces.json and gives the draft the lesson's name (an edit with Undo); unlinking names it after its title again.
+  function replacesInfo(id) {
+    const dir = projectDir(id), p = readProject(dir);
+    const draft = DRAFT_ID.test(id), english = !p.spec.language || p.spec.language === 'en';
+    const linked = readReplaces(dir, p.spec.name);
+    const title = p.spec.scenes.find((s) => s.type === 'title')?.title || '';
+    let suggestion = null;
+    if (draft && english && !linked) {
+      let list = [];
+      try { list = lessons() || []; } catch { list = []; }
+      const s = suggestLesson({ title, name: p.spec.name }, list);
+      if (s && !fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', s.name))) suggestion = s;
+    }
+    return { ok: true, id, revision: p.revision, version: p.version, name: p.spec.name, draft, canLink: draft && english && !!getLesson, linked: linkedView(linked), suggestion };
+  }
+  async function replacesRoute(id, body) {
+    const want = body?.name;
+    if (want !== null && typeof want !== 'string') return fail(400, 'bad_request', 'Nothing was changed: say which lesson this draft replaces (or none).');
+    return guarded(id, body, 'replaces', { name: want }, async ({ dir, cur, operationId, hash }) => {
+      if (!DRAFT_ID.test(id)) return fail(409, 'not_draft', 'Only a new draft can be linked to the lesson it replaces. Nothing was changed.');
+      if (cur.spec.language && cur.spec.language !== 'en') return fail(409, 'not_english', 'Only an English draft can replace a lesson. Nothing was changed.');
+      if (!getLesson) return fail(409, 'unavailable', 'Linking a draft to a lesson is not available on this Mac. Nothing was changed.');
+      const linked = readReplaces(dir, cur.spec.name);
+      const commitName = (name, extra) => {
+        const spec = { ...cur.spec, name }, script = { ...cur.script, name };
+        commitProject(dir, cur, spec, script, { meta: withReceipt(cur.meta, operationId, receipt('replaces', hash, extra)) });
+      };
+      if (want === null) {
+        if (!linked) return ok(id, { changed: false });
+        removeReplaces(dir);
+        const t = cur.spec.scenes.find((s) => s.type === 'title')?.title;
+        const name = typeof t === 'string' && t.trim() ? safeName(t.trim()) : cur.spec.name;
+        if (name === cur.spec.name) writeMeta(dir, withReceipt(cur.meta, operationId, receipt('replaces', hash, { replaces: null })));
+        else commitName(name, { replaces: null });
+        lastError.delete(id);
+        return ok(id, { changed: true });
+      }
+      const r = await resolveLesson(want, { getScript: getLesson });
+      if (!r.ok) return fail(409, r.code, r.message);
+      if (fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', want))) return fail(409, 'lesson_is_motion', `A Motion version of "${r.lesson.title}" is already on this Mac. Open it in the Editor instead. Nothing was linked.`);
+      const record = replacesRecord(r.lesson, { at: now(), by: author() });
+      writeReplaces(dir, record, put);                                     // inert until the draft carries the lesson's name
+      if (cur.spec.name === want) writeMeta(dir, withReceipt(cur.meta, operationId, receipt('replaces', hash, { replaces: replacesSummary(record) })));
+      else commitName(want, { replaces: replacesSummary(record) });
+      lastError.delete(id);
+      return ok(id, { changed: true });
+    });
+  }
+
   // ---- DELETE /motion/:id : dismiss a draft ----
   async function dismiss(id, body) {
     if (!DRAFT_ID.test(id)) {
@@ -861,11 +927,12 @@ export function createMotionReview(deps) {
     const m = req.method, route = m === 'GET' && !action ? 'get' : m === 'DELETE' && !action ? 'dismiss'
       : m === 'POST' && action === 'spec' && !arg ? 'spec' : m === 'POST' && action === 'voice' && arg ? 'voice'
         : m === 'POST' && action === 'slides' && !arg ? 'slides' : m === 'POST' && action === 'undo' && !arg ? 'undo'
-          : m === 'POST' && action === 'save' && !arg ? 'save' : null;
+          : m === 'POST' && action === 'save' && !arg ? 'save' : m === 'GET' && action === 'replaces' && !arg ? 'replacesInfo'
+            : m === 'POST' && action === 'replaces' && !arg ? 'replaces' : null;
     if (!route) return false;
     try {
       let body = {};
-      if (route !== 'get') {
+      if (route !== 'get' && route !== 'replacesInfo') {
         try { body = await readBody(req); } catch { send(res, 400, { ok: false, code: 'bad_request', error: 'Nothing was changed: the request is not valid JSON.' }); return true; }
       }
       let found;
@@ -890,6 +957,7 @@ export function createMotionReview(deps) {
       if (route === 'dismiss' && !DRAFT_ID.test(id)) { send(res, 409, { ok: false, code: 'saved_project', error: 'A saved video cannot be dismissed. Nothing was deleted.' }); return true; }
       if (!isV2(found.cur.spec)) return false;                           // a version 1 project keeps M1's own routes
       if (route === 'get') { send(res, 200, view(id)); return true; }
+      if (route === 'replacesInfo') { send(res, 200, replacesInfo(id)); return true; }
       if (route === 'save') {
         const job = saveJobs.get(id);
         if (job && job.operationId === String(body.operationId || '').toLowerCase() && !['done', 'failed'].includes(job.status)) {
@@ -897,7 +965,7 @@ export function createMotionReview(deps) {
         }
       }
       const out = route === 'spec' ? await editSpec(id, body) : route === 'voice' ? await voice(id, arg, body) : route === 'slides' ? await addSlideRoute(id, body)
-        : route === 'undo' ? await undoRoute(id, body) : route === 'save' ? await saveRoute(id, body) : await dismiss(id, body);
+        : route === 'undo' ? await undoRoute(id, body) : route === 'save' ? await saveRoute(id, body) : route === 'replaces' ? await replacesRoute(id, body) : await dismiss(id, body);
       send(res, out.status, out.body);
       return true;
     } catch (e) {

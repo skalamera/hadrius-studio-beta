@@ -194,6 +194,16 @@
     notes.replaceChildren(...(s.notices || []).filter((n) => !(ul.children.length && /drawn, not captured/i.test(n))).map((n) => el('li', null, n)));
     notes.hidden = !notes.children.length;
   }
+  // "Replace lesson": this project takes over a published classic lesson (same Drive file, same Pylon article). Said in
+  // its own card and again as the first sentence to tick (replaces_lesson), so it is never a surprise.
+  function paintReplaces(s) {
+    const r = s.plan?.replaces, box = $('#pbReplaces');
+    if (!box) return;
+    box.hidden = !r;
+    if (!r) return;
+    const c = (s.confirm || []).find((x) => x.code === 'replaces_lesson');
+    $('#pbReplacesText').textContent = c?.message || `This replaces the published lesson "${r.title || r.name}" (same Drive link, same Pylon article).`;
+  }
   function paintConfirms(s) {
     const host = $('#pbConfirms'), was = new Set(boxes().filter((c) => c.checked).map((c) => c.dataset.token));
     host.replaceChildren();
@@ -269,10 +279,10 @@
     const chip = $('#pbChip');
     chip.textContent = busy ? 'Publishing' : live?.current ? (articleDraft ? 'Pylon draft' : 'Published') : live ? 'An older version is published' : s.ready ? 'Ready to publish' : 'Not ready';
     chip.dataset.state = busy ? 'busy' : live?.current ? 'live' : s.ready ? 'ready' : 'stop';
-    paintVideo(s); paintChanges(s); paintRefusals(s); paintArticle(s); paintDrawn(s); paintConfirms(s); paintProgress(s); paintResult(s);
+    paintVideo(s); paintChanges(s); paintRefusals(s); paintArticle(s); paintDrawn(s); paintReplaces(s); paintConfirms(s); paintProgress(s); paintResult(s);
     const showGo = !(live?.current && s.job?.status !== 'failed') || !!pb.result;
     // Once this version is live the plan is about a next publish that would change nothing: only the result is shown.
-    if (!showGo) for (const sel of ['#pbChangesBox', '#pbStop', '#pbArticle', '#pbDrawnBox', '#pbNotices']) $(sel).hidden = true;
+    if (!showGo) for (const sel of ['#pbChangesBox', '#pbStop', '#pbArticle', '#pbDrawnBox', '#pbNotices', '#pbReplaces']) $(sel).hidden = true;
     const phase = busy ? 'busy' : !showGo ? 'live' : s.job?.status === 'failed' ? 'failed' : pb.result ? 'undone' : 'plan';
     if (phase !== pb.phase) { pb.phase = phase; $('.pb-right').scrollTop = 0; }
     $('#pbReviewedRow').hidden = !showGo || busy;
@@ -315,7 +325,7 @@
     try { window.studioEdit?.review?.pause(); } catch { /* none */ }
     try { $('#edVideo').pause(); } catch { /* none */ }
     $('#pbSheet').hidden = false; $('#pbAsk').hidden = true;
-    for (const sel of ['#pbStop', '#pbArticle', '#pbDrawnBox', '#pbProgress', '#pbResult', '#pbChangesBox', '#pbConfirmBox']) $(sel).hidden = true;
+    for (const sel of ['#pbStop', '#pbArticle', '#pbDrawnBox', '#pbProgress', '#pbResult', '#pbChangesBox', '#pbConfirmBox', '#pbReplaces']) $(sel).hidden = true;
     $('#pbReviewed').checked = false; $('#pbConfirms').replaceChildren();
     $('#pbVideo').hidden = true; $('#pbVideo').removeAttribute('src'); $('#pbVideoMeta').replaceChildren(); $('#pbNoVideo').hidden = false;
     $('#pbTitle').textContent = 'Publish this video'; $('#pbSub').textContent = window.studioEdit?.title || id;

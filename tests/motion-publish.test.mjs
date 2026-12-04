@@ -22,6 +22,7 @@ import { expectedLiveMd5 } from '../tools/drift/live-version.mjs';
 import { clearAcademyVideoLink } from '../tools/academy-lessons.mjs';
 import { fakePylon, ARTICLE_BODY } from './drift/publish-fakes.mjs';
 import { memoryStore } from './motion-publish-fakes.mjs';
+import { lessonFromScript, replacesRecord, REPLACES_FILE } from '../tools/motion-replace.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const md5 = (b) => crypto.createHash('md5').update(b).digest('hex'), sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
@@ -669,4 +670,113 @@ test('articleContent ignores Pylon formatting but not wording, media or structur
 test('M6 changed nothing under tools/drift', () => {
   const out = execFileSync('git', ['status', '--porcelain', '--', 'tools/drift'], { cwd: REPO, encoding: 'utf8' });
   assert.equal(out.trim(), '');
+});
+
+// ---------------------------------------------------------------- "Replace lesson": a linked project takes over a classic lesson
+const linkLesson = (x, script = SHARED()) => { const l = lessonFromScript(x.name, script); assert.equal(l.ok, true, l.message); x.w(`${x.P}/${REPLACES_FILE}`, JSON.stringify(replacesRecord(l.lesson, { at: '2026-12-04T10:00:00.000Z' }))); return l.lesson; };
+const LESSON_SENTENCE = 'This replaces the published lesson "Demo video" (same Drive link, same Pylon article).';
+
+test('Replace lesson: publish updates the lesson\'s Drive file in place and swaps the video in its EXISTING article (live stays live), only after the explicit confirmation', async (t) => {
+  const x = world(t, { library: { Demo: SHARED() }, spec: { output: 'video' } });     // video-only draft: the lesson's article still gets the new video
+  x.put('FILE1', CLASSIC); const localBytes = JSON.stringify(SHARED(), null, 2); x.w('scripts/Demo.script.json', localBytes);
+  const mp4 = x.render(); linkLesson(x);
+  const st = await x.pub.status('Demo');
+  assert.deepEqual(st.refusals, []);
+  assert.deepEqual(st.confirm.map((c) => c.code), ['replaces_lesson', 'replaces_published_video', 'replaces_article_video'], 'no "replaces_shared_script": the link is the approval of that script');
+  assert.equal(st.confirm[0].message, LESSON_SENTENCE);
+  assert.deepEqual((({ drive, driveFileId, article, articleId, output, library, replaces }) => ({ drive, driveFileId, article, articleId, output, library, replaces }))(st.plan),
+    { drive: 'replace', driveFileId: 'FILE1', article: 'swap', articleId: 'ART1', output: 'video+article', library: 'replace', replaces: { name: 'Demo', title: 'Demo video', driveVideoId: 'FILE1', pylonArticleId: 'ART1' } });
+  // without the lesson confirmation nothing is written
+  const no = await x.go(x.tokens(st).slice(1));
+  assert.equal(no.r.code, 409); assert.deepEqual(no.r.body.confirm.map((c) => c.code), ['replaces_lesson']);
+  assert.deepEqual([x.files.get('FILE1').revisions.length, x.basePylon.patches.length, x.lib.get('Demo').engine], [1, 0, undefined]);
+  const { after } = await x.go();
+  assert.equal(after.job.status, 'published', after.job.error);
+  // Drive: the same file got a new revision; nothing was created
+  assert.deepEqual([x.files.size, x.files.get('FILE1').revisions.length, md5(x.files.get('FILE1').revisions.at(-1).content)], [1, 2, mp4.md5]);
+  assert.equal(x.calls.filter((c) => c[0] === 'uploadVideo' || c[0] === 'createArticle').length, 0);
+  // Pylon: the same article, only its video src, still published
+  assert.equal(x.made.size, 0);
+  assert.equal(x.basePylon.patches.length, 1); assert.equal(x.basePylon.patches[0].publish, true);
+  assert.equal(x.basePylon.patches[0].bodyHtml.replace(/new-1\.mp4\?a=1&(amp;)?b=2/, 'old%20video.mp4'), ARTICLE_BODY);
+  assert.equal(x.basePylon.article.is_published, true);
+  // Library: ONE lesson, now the Motion version, with the lesson's ids
+  assert.deepEqual([...x.lib.keys()], ['Demo']);
+  const lib = x.lib.get('Demo');
+  assert.deepEqual([lib.engine, lib.driveVideoId, lib.pylonArticleId, lib.voice, typeof lib.motionPublish?.publishId, lib.motionPublish?.sha256], ['motion', 'FILE1', 'ART1', VOICE, 'string', mp4.sha256]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(x.scriptPath('Demo'), 'utf8')), lib);
+  const b = readMotionBaseline(x.root, 'Demo');
+  assert.deepEqual([b.drive.fileId, b.drive.created, b.pylon.articleId, b.replaces.engine, b.replaces.lesson.name], ['FILE1', false, 'ART1', 'classic', 'Demo']);
+  assert.equal(after.published.current, true);
+  // the next publish of this project is an ordinary Motion update (no lesson sentence any more)
+  x.spec.scenes[1].caption = 'Edited'; x.saveSpec(); x.render('motion-mp4-v2');
+  const next = await x.pub.status('Demo');
+  assert.equal(next.confirm.some((c) => c.code === 'replaces_lesson'), false);
+  assert.equal(next.plan.driveFileId, 'FILE1'); assert.equal(next.plan.replaces, undefined);
+});
+
+test('Replace lesson: a draft article stays a draft; a lesson without an article replaces only the Drive video and never creates one', async (t) => {
+  const x = world(t, { library: { Demo: SHARED() }, pylon: { published: false } });
+  x.put('FILE1', CLASSIC); x.render(); linkLesson(x);
+  const { after } = await x.go();
+  assert.equal(after.job.status, 'published', after.job.error);
+  assert.deepEqual([x.basePylon.patches.length, x.basePylon.patches[0].publish, x.basePylon.article.is_published, x.made.size], [1, false, false, 0]);
+
+  const noArt = { ...SHARED(), pylonArticleId: undefined };
+  const y = world(t, { library: { Demo: noArt } });                                   // spec output video+article
+  y.put('FILE1', CLASSIC); const mp4 = y.render(); linkLesson(y, noArt);
+  const st = await y.pub.status('Demo');
+  assert.deepEqual(st.refusals, [], JSON.stringify(st.refusals));
+  assert.equal(st.confirm[0].message, 'This replaces the published lesson "Demo video" (same Drive link; the lesson has no Pylon article).');
+  assert.deepEqual([st.plan.article, st.plan.output], ['none', 'video']);
+  const r = await y.go();
+  assert.equal(r.after.job.status, 'published', r.after.job.error);
+  assert.deepEqual([y.files.size, md5(y.files.get('FILE1').revisions.at(-1).content), y.made.size, y.state.drafts], [1, mp4.md5, 0, 0]);
+  assert.equal(y.calls.filter((c) => c[0] === 'uploadVideo' || c[0] === 'createArticle').length, 0);
+});
+
+test('Replace lesson refuses instead of creating: the lesson\'s Drive video or article is gone, the lesson moved, or it already became Motion; a changed lesson script needs its own confirmation', async (t) => {
+  const gone = world(t, { library: { Demo: SHARED() } }); gone.render(); linkLesson(gone);       // FILE1 never existed
+  assert.deepEqual(await codes(gone), ['lesson_video_missing']);
+  const trashed = world(t, { library: { Demo: SHARED() } }); trashed.put('FILE1', CLASSIC).trashed = true; trashed.render(); linkLesson(trashed);
+  assert.deepEqual(await codes(trashed), ['drive_changed']);
+  const noArticle = world(t, { library: { Demo: SHARED() }, pylon: { id: 'ART9' } }); noArticle.put('FILE1', CLASSIC); noArticle.render(); linkLesson(noArticle);
+  assert.deepEqual(await codes(noArticle), ['lesson_article_missing']);
+  const moved = world(t, { library: { Demo: { ...SHARED(), driveVideoId: 'FILE2' } } }); moved.put('FILE1', CLASSIC); moved.put('FILE2', CLASSIC); moved.render(); linkLesson(moved);
+  assert.ok((await codes(moved)).includes('lesson_moved'));
+  const movedArt = world(t, { library: { Demo: { ...SHARED(), pylonArticleId: 'ART2' } } }); movedArt.put('FILE1', CLASSIC); movedArt.render(); linkLesson(movedArt);
+  assert.ok((await codes(movedArt)).includes('lesson_moved'));
+  const motion = world(t, { library: { Demo: { ...SHARED(), engine: 'motion' } } }); motion.put('FILE1', CLASSIC); motion.render(); linkLesson(motion);
+  assert.ok((await codes(motion)).includes('lesson_is_motion'));
+  for (const w of [gone, trashed, noArticle, moved, movedArt, motion]) {
+    const st = await w.pub.status('Demo');
+    const r = await w.pub.publish('Demo', { revision: st.revision, version: st.version, sha256: st.review.sha256, reviewSha256: 'a'.repeat(64), reviewedOutputs: true, confirm: [] });
+    assert.equal(r.code, 409);
+    assert.equal(w.calls.length, 0); assert.equal(w.made.size, 0); assert.equal(w.basePylon.patches.length, 0);
+  }
+  const changed = world(t, { library: { Demo: SHARED() } }); changed.put('FILE1', CLASSIC); changed.render(); linkLesson(changed);
+  changed.lib.get('Demo').steps[0].narration = 'A teammate changed the lesson.';
+  const st = await changed.pub.status('Demo');
+  assert.deepEqual(st.refusals, []);
+  assert.deepEqual(st.confirm.map((c) => c.code), ['replaces_lesson', 'lesson_script_changed', 'replaces_published_video', 'replaces_article_video']);
+  assert.match(st.confirm[1].message, /changed by benhuber after this video was linked/);
+  // a link that names another project is ignored (the file is inert)
+  const other = world(t, { library: { Demo: SHARED() } }); other.put('FILE1', CLASSIC); other.render();
+  const l = lessonFromScript('Other', { ...SHARED(), name: 'Other' }).lesson; other.w(`${other.P}/${REPLACES_FILE}`, JSON.stringify(replacesRecord(l, { at: 'x' })));
+  assert.equal((await other.pub.status('Demo')).confirm.some((c) => c.code === 'replaces_lesson'), false);
+});
+
+test('Replace lesson: Undo of the replacing publish puts the classic lesson back (same Drive file, same article, the classic script)', async (t) => {
+  const x = world(t, { library: { Demo: SHARED() } });
+  x.put('FILE1', CLASSIC); const localBytes = JSON.stringify(SHARED(), null, 2); x.w('scripts/Demo.script.json', localBytes);
+  x.render(); linkLesson(x);
+  assert.equal((await x.go()).after.job.status, 'published');
+  const un = await x.pub.unpublish('Demo', {});
+  assert.deepEqual([un.code, un.body.ok], [200, true], JSON.stringify(un.body));
+  assert.equal(md5(x.files.get('FILE1').revisions.at(-1).content), md5(CLASSIC));
+  assert.equal(x.basePylon.article.current_published_content_html, ARTICLE_BODY);
+  assert.deepEqual(x.lib.get('Demo'), SHARED());
+  assert.equal(fs.readFileSync(x.scriptPath('Demo'), 'utf8'), localBytes);
+  assert.equal(readMotionBaseline(x.root, 'Demo'), null);
+  assert.equal((await x.pub.status('Demo')).confirm[0].code, 'replaces_lesson', 'unpublished: it again replaces the lesson');
 });

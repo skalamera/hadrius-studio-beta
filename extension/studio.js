@@ -61,6 +61,7 @@ function show(view) {
 function switchView(name) {
   if (name === 'edit') {
     if (sv.draft) { try { sv.draft.dispose(); } catch (_) { /* gone */ } sv.draft = null; }
+    window.studioReplaces?.hide();
     $('#edOpen').dataset.mode = 'edit';
     return show('editor');
   }
@@ -84,13 +85,14 @@ async function openDraft(id) {
   $('#edOpen').dataset.mode = 'draft';
   $('#edOpen').hidden = false;
   history.replaceState(null, '', `#editor=${encodeURIComponent(id)}`);
-  const done = (to) => { sv.draft = null; $('#edOpen').hidden = true; show(to); };
+  const done = (to) => { sv.draft = null; window.studioReplaces?.hide(); $('#edOpen').hidden = true; show(to); };
   sv.draft = await window.StudioReview.mount($('#edReview'), { ...window.studioReviewLayout(), id, mode: 'draft',
     onSaving: (g) => draftSaveProgress(g),
     // Saved: the draft is now a saved video. Open it in the Editor like one opened from the Library (rendered video,
     // Render, Publish…), so there is no second "Save on this Mac" to wonder about.
     onSaved: (savedId) => {
       draftSaveProgress(null);
+      window.studioReplaces?.hide();
       history.replaceState(null, '', `#editor=${encodeURIComponent(savedId)}`);
       toast(`Saved on this Mac as ${savedId}. Nothing was published.`);
       setTimeout(async () => {
@@ -100,6 +102,8 @@ async function openDraft(id) {
     },
     onDismiss: () => { done('create'); toast('The draft was dismissed. Your recording was not deleted.'); },
     onClose: () => done('library') });
+  // "Replace lesson": the link between this draft and the classic lesson it re-shoots (studio-replaces.js).
+  window.studioReplaces?.show(id, sv.draft);
   return sv.draft;
 }
 // A draft's Save renders the video: the same bar and "phase · N of M frames" line as Render in the Editor. The render

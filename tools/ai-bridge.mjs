@@ -21,6 +21,7 @@ import { getAcademyLessons, recordAcademyVideoLink, clearAcademyVideoLink } from
 import { createDeckStudio } from './deck-studio.mjs';
 import { createMotionStudio, freshElevenLabsCredits } from './motion-studio.mjs';
 import { createMotionReview, pngSize } from './motion-review.mjs';
+import { localLessons } from './motion-replace.mjs';
 import { createMotionOpen } from './motion-open.mjs';
 import { createMotionRecent } from './motion-recent.mjs';
 import { createMotionChat } from './motion-chat.mjs';
@@ -2298,10 +2299,15 @@ const motionStudio = createMotionStudio({
 });
 // M3 review (tools/motion-review.mjs): the one writer of a version 2 project's spec + script + history + costs, over the
 // same studio gate (main plan §10.2). Mounted before motionStudio.handle; anything it does not own falls through to M1.
-// Save is local only: a draft name already used by a local script (scripts/<name>.script.json) is refused, never overwritten.
+// Save is local only: a draft name already used by a local script (scripts/<name>.script.json) is refused, never overwritten,
+// unless the owner linked the draft to that classic lesson ("Replace lesson", tools/motion-replace.mjs): the link reads
+// the lesson's script fresh from the shared library (else scripts/) for its Drive/Pylon ids; the suggestion reads only
+// local scripts/. motionLibraryGet is declared further down and only called per request.
 const motionReview = createMotionReview({
   studio: motionStudio, REPO_ROOT, enabled: studioV2On, whoami: WHOAMI,   // receipts name who (Library Updated by)
   nameExists: (name) => fs.existsSync(path.join(REPO_ROOT, 'scripts', `${name}.script.json`)),
+  getLesson: async (name) => (await motionLibraryGet(name))?.script || motionSavedScript(name),
+  lessons: () => localLessons(REPO_ROOT),
 });
 // M4 Edit tab (tools/motion-open.mjs): GET/POST /motion/open and GET/POST /motion/:id/revoice-all, sharing the one studio
 // gate and the one review writer. Opening reads the saved script from the shared library first WITHOUT the /library route

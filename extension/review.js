@@ -602,8 +602,10 @@
       setValue(q('kicker'), tv?.kicker || '');
       q('titleText').disabled = q('kicker').disabled = !title || saving;
       const name = st.spec.name || id;
-      q('nameHint').textContent = draft ? (st.spec.language && st.spec.language !== 'en'
-        ? `Saves on this Mac as ${name}.` : `Saves on this Mac as ${name}. Change the title to save it under another name.`) : `Saved on this Mac as ${id}.`;
+      // A draft linked to the lesson it replaces (GET .replaces, tools/motion-replace.mjs) keeps that lesson's name.
+      q('nameHint').textContent = draft ? (st.replaces?.name === name ? `Saves on this Mac as ${name}, replacing the lesson “${st.replaces.title || name}”.`
+        : st.spec.language && st.spec.language !== 'en'
+          ? `Saves on this Mac as ${name}.` : `Saves on this Mac as ${name}. Change the title to save it under another name.`) : `Saved on this Mac as ${id}.`;
       q('nameError').hidden = !nameError; q('nameError').textContent = nameError;
       setValue(q('captions'), patched('', 'captions')?.value || st.spec.captions || 'narration');
       // carousel
