@@ -92,7 +92,7 @@ test('GET /motion/recent: drafts, saved and classic recorded here, newest record
   assert.deepEqual(rows, [
     [DRAFT, 'draft', 'recorded', 'stephen'],            // recorded a minute ago, here
     ['Classic-Here', 'classic', 'recorded', 'stephen'], // recorded here 2 minutes ago (its save 20 s later is part of it)
-    ['Published', 'saved', 'edited', 'carol'],          // recorded 5 days ago, published 10 minutes ago
+    ['Published', 'saved', 'published', 'carol'],       // recorded 5 days ago, published 10 minutes ago (the last change)
     ['Saved-Old', 'saved', 'edited', 'ben'],            // recorded 3 days ago, edited an hour ago: above a 2-hour-old recording
     ['Saved-Fresh', 'saved', 'recorded', null],         // recorded 2 hours ago; no recording folder here, so nobody named
   ]);
@@ -136,6 +136,31 @@ test('edit vs record: the later of the two orders the list and names the row; a 
     put(root, 'out/_motion/Saved-Fresh/review.json', { schema: 1, revision: 2, history: [], operations: { z: { kind: 'edit', status: 'done', at: at(NOW), by: 'dana' } } }, NOW);
     const top = recentItems(root, { whoami: 'stephen' })[0];
     assert.deepEqual([top.id, top.lastActivity, top.lastActivityBy], ['Saved-Fresh', 'edited', 'dana']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('published: a publish (new or in place) that is the last change reads published; a later edit or an unpublish reads edited', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'motion-recent-pub-'));
+  try {
+    // like a real publish in place: the linked save at T, the publish starts 13 s later and finishes (baseline.json) 85 s later
+    const T = NOW - HOUR, dir = path.join(root, 'out/_motion/Lesson');
+    project(root, 'out/_motion/Lesson', { title: 'Lesson', recordedAt: T - 20 * MIN, mtime: T });
+    put(root, 'out/_motion/Lesson/review.json', { schema: 1, revision: 3, history: [], operations: { s: { kind: 'save', status: 'done', at: at(T), by: 'stephen' } } }, T);
+    put(root, 'out/_motion/Lesson/render.json', { renderedAt: at(T - 20e3) }, T);
+    put(root, 'out/_motion/Lesson/replaces.json', { schema: 1, name: 'Lesson' }, T);
+    put(root, 'out/_motion/Lesson/baseline.json', { schema: 1, engine: 'motion', status: 'live', publishedAt: at(T + 13e3), publishedBy: 'stephen', drive: { fileId: 'same' } }, T + 98e3);
+    let row = recentItems(root, { whoami: 'stephen' })[0];
+    assert.deepEqual([row.id, row.lastActivity, row.lastActivityAt, row.lastActivityBy], ['Lesson', 'published', at(T + 13e3), 'stephen']);
+    assert.equal('publishedLast' in row, false, 'an internal field never reaches the route');
+    // an edit after the publish: edited
+    put(root, 'out/_motion/Lesson/review.json', { schema: 1, revision: 4, history: [], operations: { e: { kind: 'edit', status: 'done', at: at(T + 10 * MIN), by: 'ben' } } }, T + 10 * MIN);
+    row = recentItems(root, { whoami: 'stephen' })[0];
+    assert.deepEqual([row.lastActivity, row.lastActivityBy], ['edited', 'ben']);
+    // unpublished (no live baseline): never published
+    put(root, 'out/_motion/Lesson/review.json', { schema: 1, revision: 3, history: [], operations: {} }, T);
+    put(root, 'out/_motion/Lesson/baseline.json', { schema: 1, engine: 'motion', status: 'unpublished', publishedAt: at(T + 13e3), publishedBy: 'stephen' }, T + 98e3);
+    assert.equal(recentItems(root, { whoami: 'stephen' })[0].lastActivity, 'edited');
+    assert.equal(motionEntry(root, dir, 'Lesson', 'saved', {}).published, false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

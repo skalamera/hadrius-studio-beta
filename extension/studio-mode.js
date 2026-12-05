@@ -256,7 +256,10 @@
             : ['saved', 'Pylon draft', 'Its Pylon article is a draft'])
           : it.published === true ? ['published', 'Published', 'Published by Studio (video only, no Pylon article)']
             : ['saved', 'Saved on this Mac', 'Saved on this Mac, not published'];
-      const act = when(it.lastActivityAt), verb = it.lastActivity === 'edited' ? 'Edited' : 'Recorded';
+      // A publish (new or in place) that is the last change reads "Published" (the state badge says whether its Pylon
+      // article is live or still a draft).
+      const verb = it.lastActivity === 'published' ? 'Published' : it.lastActivity === 'edited' ? 'Edited' : 'Recorded';
+      const act = when(it.lastActivityAt);
       // a classic script's last edit is credited by the shared library's updated_by when that save is the same one
       let by = it.lastActivityBy || null;
       if (!by && it.kind === 'classic' && it.lastActivity === 'edited' && art?.libraryUpdatedBy && Math.abs((t(art.libraryUpdatedAt) ?? 0) - (t(it.lastActivityAt) ?? 1e15)) <= 5000) by = art.libraryUpdatedBy;

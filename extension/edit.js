@@ -160,6 +160,8 @@
     catch (e) { if (current(gen)) gate({ text: e.message }); return; }
     if (!current(gen)) { h.dispose(); return; }
     ed.review = h;
+    // Studio page only: a saved video that set an older converted copy aside can put it back (studio-replaces.js).
+    window.studioReplaces?.show?.(ed.id, h);
     if (seen.outcome === 'converted' && typeof toast === 'function') toast('Converted. The published video has not changed.');
     clearInterval(ed.tick); ed.tick = setInterval(paintRender, 1000);
     paintRender();
@@ -199,6 +201,7 @@
     clearTimeout(ed.voicePoll); ed.voicePoll = null;
     clearTimeout(ed.renderPoll); ed.renderPoll = null;
     try { ed.review?.dispose(); } catch { /* gone either way */ }
+    if (ed.review) window.studioReplaces?.hide?.();
     ed.review = null; ed.id = null; ed.voice = null; ed.rendering = false; ed.voicing = false; ed.published = null;
     $('#edVoice').hidden = true;
     if ($('#pbSheet') && !$('#pbSheet').hidden) window.studioPublish?.close?.();

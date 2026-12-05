@@ -219,6 +219,7 @@ html[data-theme=dark] .sv-theme-moon{display:none}
 .ed-replaces-row{display:flex;gap:6px}
 .ed-replaces-row input{flex:1;min-width:0;font-size:12px}
 .ed-replaces-error{color:#b42318}
+.ed-replaces-superseded{padding:6px 8px;border-radius:6px;background:#fffaeb;color:#93370d;border:1px solid #fedf89}
 .ed-replaces .link-btn{align-self:flex-start;font-size:11.5px}
 .pb-replaces{border-color:var(--purple-border);border-left:4px solid var(--purple)}
 .pb-replaces #pbReplacesText{font-weight:600}

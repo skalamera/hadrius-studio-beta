@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createMotionStudio } from '../tools/motion-studio.mjs';
-import { createMotionReview } from '../tools/motion-review.mjs';
+import { createMotionReview, applyLineTake } from '../tools/motion-review.mjs';
 import { specVersion } from '../tools/motion-spec.mjs';
 
 const REAL = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -833,4 +833,169 @@ test('a linked draft is still refused when a Motion project of the lesson\'s nam
   fs.mkdirSync(path.join(a.root, 'out/_motion/Demo'), { recursive: true });
   const r = await a.call('POST', '/save', await a.tokens());
   assert.equal(r.body.code, 'name_taken'); assert.match(r.body.error, /a Motion video named Demo already exists/); assert.equal(a.state.renders.length, 0);
+});
+
+// ---------------------------------------------------------------- Replace lesson over an older converted copy
+// /motion/open's conversion of the classic render leaves out/_motion/<lesson> with the OLD screenshots. Never published
+// as Motion, it no longer blocks a re-shoot: Save moves it aside (never deleted), the receipts name where, and the saved
+// video can put it back until it is published.
+const SUPERSEDE_SENTENCE = 'An older converted copy of this lesson (old screenshots) will be kept aside and replaced.';
+function convertedCopy(root, name = 'Demo', { how = 'converted', by = 'stephen', ops = {}, from = null } = {}) {
+  const dir = path.join(root, 'out/_motion', name);
+  const w = (p, data) => { fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true }); fs.writeFileSync(path.join(dir, p), typeof data === 'string' ? data : JSON.stringify(data, null, 1)); };
+  w('open.json', { how, at: '2026-12-02T23:56:41.794Z', by, from });
+  w('origin.json', { schema: 1, sharedFingerprint: 'abc', recordedAt: '2026-12-02T23:56:41.798Z', source: 'opened' });
+  w('spec.json', { version: 2, engine: 'motion', name, scenes: [{ id: 'title', type: 'title', title: 'Old conversion' }] });
+  w('script.json', { name, title: 'Demo lesson', steps: [] });
+  w('review.json', { schema: 1, revision: 0, nextScene: 1, history: [], operations: { 'aaaaaaaa-0000-4000-8000-000000000001': { kind: 'save', status: 'done', at: '2026-12-02T23:57:12.291Z' }, ...ops } });
+  w('assets/slides/s01.png', 'OLD SIDEBAR');
+  w(`${name}.motion.mp4`, 'old classic-converted mp4');
+  return dir;
+}
+const tree = (dir) => {
+  const out = {};
+  const walk = (rel) => { for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) { const r = rel ? `${rel}/${e.name}` : e.name; if (e.isDirectory()) walk(r); else out[r] = sha(path.join(dir, r)); } };
+  walk('');
+  return out;
+};
+const asides = (root) => { try { return fs.readdirSync(path.join(root, 'out/_motion/_superseded')).sort(); } catch { return []; } };
+
+test('Replace lesson over an older CONVERTED copy: the card says so, Save keeps the old copy aside (receipts name it), and Undo puts it back byte for byte', async (t) => {
+  const a = await app(t, { nameExists: (n) => n === 'Demo', getLesson: async (n) => (n === 'Demo' ? LESSON() : null), whoami: 'stephen',
+    lessons: () => [{ name: 'Demo', title: 'Demo lesson', engine: 'classic' }] });
+  const old = convertedCopy(a.root), before = tree(old);
+  let info = (await a.call('GET', '/replaces')).body;
+  assert.equal(info.suggestion?.name, 'Demo', 'an old conversion no longer hides the suggestion');
+  assert.deepEqual([info.suggestion.supersedes.replaceable, info.suggestion.supersedes.how, info.suggestion.supersedes.sentence], [true, 'converted', SUPERSEDE_SENTENCE]);
+  let r = await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Demo' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  info = (await a.call('GET', '/replaces')).body;
+  assert.deepEqual([info.linked.name, info.linked.supersedes?.replaceable, info.linked.supersedes?.sentence], ['Demo', true, SUPERSEDE_SENTENCE]);
+  assert.deepEqual(tree(old), before, 'linking moves nothing');
+  r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.status, 202, JSON.stringify(r.body));
+  const done = await a.waitSave(DRAFT);
+  assert.equal(done.redirect, 'Demo', JSON.stringify(done));
+  // the old copy is aside, intact, with a note of why; nothing deleted
+  const [aside, ...more] = asides(a.root);
+  assert.deepEqual(more, []); assert.match(aside, /^Demo-\d{14}$/);
+  const asideDir = path.join(a.root, 'out/_motion/_superseded', aside), moved = tree(asideDir);
+  const note = JSON.parse(fs.readFileSync(path.join(asideDir, 'superseded.json'), 'utf8'));
+  delete moved['superseded.json'];
+  assert.deepEqual(moved, before, 'the older copy is kept byte for byte');
+  assert.deepEqual([note.name, note.kind, note.how, note.convertedAt, note.by, note.replacedBy.draftId, note.lesson.name], ['Demo', 'converted-copy', 'converted', '2026-12-02T23:56:41.794Z', 'stephen', DRAFT, 'Demo']);
+  // the new project holds the name; both receipts name where the old copy went
+  const saved = path.join(a.root, 'out/_motion/Demo');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(saved, 'spec.json'), 'utf8')).scenes.length, 3);
+  const rel = `out/_motion/_superseded/${aside}`;
+  const receipt = JSON.parse(fs.readFileSync(path.join(a.root, 'out/_motion/_receipts', `${DRAFT}.json`), 'utf8'));
+  assert.deepEqual([receipt.supersedes.path, receipt.supersedes.how, receipt.replaces.name], [rel, 'converted', 'Demo']);
+  const saveOp = Object.values(JSON.parse(fs.readFileSync(path.join(saved, 'review.json'), 'utf8')).operations).find((o) => o.kind === 'save');
+  assert.equal(saveOp.supersedes.path, rel);
+  // the saved video offers Undo while it is not published
+  info = (await a.call('GET', '/replaces', undefined, 'Demo')).body;
+  assert.deepEqual([info.draft, info.superseded.path, info.superseded.canRestore, info.superseded.how], [false, rel, true, 'converted']);
+  assert.match(info.superseded.sentence, /older converted copy of this lesson \(old screenshots\) was kept aside/);
+  const newTree = tree(saved);
+  r = await a.call('POST', '/superseded/restore', await a.tokens('Demo'), 'Demo');
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.restoredFrom, rel);
+  assert.deepEqual(tree(saved), before, 'the older copy is back exactly as it was');
+  const back = asides(a.root);
+  assert.deepEqual(back.length, 1); assert.match(back[0], /^Demo-\d{14}-replacement$/);
+  const keptNew = tree(path.join(a.root, 'out/_motion/_superseded', back[0]));
+  const keptNote = JSON.parse(fs.readFileSync(path.join(a.root, 'out/_motion/_superseded', back[0], 'superseded.json'), 'utf8'));
+  assert.deepEqual([keptNote.kind, keptNote.restored, r.body.setAside], ['replacement', rel, `out/_motion/_superseded/${back[0]}`]);
+  assert.equal(keptNew['spec.json'], newTree['spec.json'], 'the re-shoot is kept aside, not deleted');
+  assert.ok(Object.values(JSON.parse(fs.readFileSync(path.join(a.root, 'out/_motion/_superseded', back[0], 'review.json'), 'utf8')).operations).some((o) => o.kind === 'restore-superseded' && o.restored === rel));
+});
+
+test('an UPGRADED (M1) copy made here qualifies too; published, shared, downloaded or teammate-edited copies keep the lesson_is_motion refusal', async (t) => {
+  const cases = [
+    ['upgraded here', {}, null, 200],
+    ['published', {}, (d) => fs.writeFileSync(path.join(d, 'baseline.json'), '{"schema":1,"engine":"motion","status":"live"}'), /published or shared/],
+    ['shared bundle', {}, (d) => fs.writeFileSync(path.join(d, 'bundle.json'), '{}'), /published or shared/],
+    ['publish started', {}, (d) => fs.mkdirSync(path.join(d, 'publish')), /published or shared/],
+    ['downloaded', { how: 'downloaded' }, null, /not converted from the classic video/],
+    ['from a teammate', { from: { specVersion: 'x' } }, null, /not converted from the classic video/],
+    ['edited by ben', { ops: { 'aaaaaaaa-0000-4000-8000-000000000009': { kind: 'edit', status: 'done', at: '2026-12-03T00:00:00Z', by: 'ben' } } }, null, /edits by ben/],
+  ];
+  for (const [label, opts, after, want] of cases) {
+    const a = await app(t, { getLesson: async () => LESSON(), whoami: 'stephen' });
+    const d = convertedCopy(a.root, 'Demo', { how: label === 'upgraded here' ? 'upgraded' : 'converted', ...opts });
+    after?.(d);
+    const before = tree(d);
+    const r = await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Demo' });
+    if (want === 200) { assert.equal(r.status, 200, `${label}: ${JSON.stringify(r.body)}`); continue; }
+    assert.deepEqual([r.status, r.body.code], [409, 'lesson_is_motion'], label); assert.match(r.body.error, want, label);
+    assert.deepEqual(tree(d), before, label); assert.deepEqual(asides(a.root), [], label);
+  }
+});
+
+test('the older copy is re-checked at Save (published since the link: refused, nothing moved) and while it is busy (refused); Undo stops once the re-shoot is published', async (t) => {
+  const a = await app(t, { nameExists: () => true, getLesson: async () => LESSON(), whoami: 'stephen' });
+  const old = convertedCopy(a.root);
+  assert.equal((await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Demo' })).status, 200);
+  // busy (e.g. open in a render)
+  const hold = a.studio.reserve('Demo', 'render');
+  let r = await a.call('POST', '/save', await a.tokens());
+  assert.deepEqual([r.status, r.body.code], [409, 'project_busy']); assert.match(r.body.error, /older converted copy of Demo/);
+  hold.release();
+  // published as Motion after the link
+  fs.writeFileSync(path.join(old, 'baseline.json'), '{"schema":1,"engine":"motion","status":"live"}');
+  const before = tree(old);
+  assert.equal((await a.call('GET', '/replaces')).body.linked.supersedes.replaceable, false);
+  r = await a.call('POST', '/save', await a.tokens());
+  assert.deepEqual([r.status, r.body.code], [409, 'name_taken']); assert.match(r.body.error, /published or shared/);
+  assert.deepEqual(tree(old), before); assert.deepEqual(asides(a.root), []); assert.equal(a.state.renders.length, 0);
+  // not published after all: Save goes through, then the re-shoot is published, and Undo is refused
+  fs.rmSync(path.join(old, 'baseline.json'));
+  r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.status, 202, JSON.stringify(r.body));
+  assert.equal((await a.waitSave(DRAFT)).redirect, 'Demo');
+  const saved = path.join(a.root, 'out/_motion/Demo');
+  fs.writeFileSync(path.join(saved, 'baseline.json'), '{"schema":1,"engine":"motion","status":"live"}');
+  const info = (await a.call('GET', '/replaces', undefined, 'Demo')).body;
+  assert.deepEqual([info.superseded.canRestore, /was published/.test(info.superseded.why)], [false, true]);
+  const savedBefore = tree(saved), asideBefore = asides(a.root);
+  r = await a.call('POST', '/superseded/restore', await a.tokens('Demo'), 'Demo');
+  assert.deepEqual([r.status, r.body.code], [409, 'cannot_restore']);
+  assert.deepEqual(tree(saved), savedBefore); assert.deepEqual(asides(a.root), asideBefore);
+  // a draft has nothing to put back
+  const b = await app(t);
+  assert.equal((await b.call('POST', '/superseded/restore', await b.tokens())).body.code, 'not_saved');
+});
+
+// ---------------------------------------------------------------- re-voice: the slide length follows the new take
+test('voicing a slide that had no take: its length follows the new take only (a moved line\'s copied length is not added again); a manual longer length and a re-voiced take keep the old rules', async (t) => {
+  const a = await app(t);                                                // the fake take lasts 2.5 s
+  const voice = async (id) => { const r = await a.call('POST', `/voice/${id}`, await a.tokens()); assert.equal(r.status, 200, JSON.stringify(r.body)); return r.body.spec.scenes.find((s) => s.id === id); };
+  const edit = async (id, patch) => { const r = await a.edit((s) => Object.assign(s.scenes.find((x) => x.id === id), patch)); assert.equal(r.status, 200, JSON.stringify(r.body)); };
+  // drop both takes: silent slides
+  await edit('s01', { narration: '' }); await voice('s01');
+  await edit('s02', { narration: '' }); let s = await voice('s02');
+  assert.deepEqual([s.audio, s.dur], [null, 3]);
+  // the re-shoot case: a line moved onto a silent slide WITH its length (4.4 s = the 2.5 s take + 1.9)
+  await edit('s02', { narration: 'Moved line.', dur: 4.4 });
+  s = await voice('s02');
+  assert.equal(s.dur, 4.4, 'take 2.5 + 1.9 tail, not 4.4 + 2.5 = 6.9');
+  // a silent slide at the 1.9 s hold gets take + tail, as before
+  await edit('s01', { narration: 'New words.', dur: 1.9 });
+  s = await voice('s01');
+  assert.equal(s.dur, 4.4);
+  // re-voicing an existing take keeps a length the owner set by hand (moves by the difference between takes: 2.5 - 2.5)
+  await edit('s01', { narration: 'Other words.', dur: 9 });
+  assert.equal((await voice('s01')).dur, 9);
+});
+
+test('applyLineTake: no take before -> max(voice delay + take + 1.9, the slide\'s own length); a take before -> the old difference rule', () => {
+  const silent = (extra) => ({ id: 's', narration: 'Hi.', audio: null, audioDur: 0, audioText: '', dur: 1.9, ...extra });
+  assert.equal(applyLineTake(silent(), { audio: 'a.mp3', audioDur: 3 }).dur, 4.9);
+  assert.equal(applyLineTake(silent({ dur: 4.9 }), { audio: 'a.mp3', audioDur: 3 }).dur, 4.9, 'a copied length is not added to');
+  assert.equal(applyLineTake(silent({ dur: 12 }), { audio: 'a.mp3', audioDur: 3 }).dur, 12, 'a longer length set by hand stays');
+  assert.equal(applyLineTake(silent({ voiceDelay: 0.5 }), { audio: 'a.mp3', audioDur: 3 }).dur, 5.4, 'the voice delay is part of the slide');
+  assert.equal(applyLineTake(silent(), { audio: 'a.mp3', audioDur: 0.01 }).dur, 1.91);
+  const voiced = { id: 's', narration: 'New.', audio: 'old.mp3', audioDur: 2, audioText: 'Old.', dur: 8 };
+  assert.equal(applyLineTake(voiced, { audio: 'b.mp3', audioDur: 3 }).dur, 9, 'an existing take: length moves by the difference');
+  assert.deepEqual([applyLineTake({ ...voiced }, null).dur, applyLineTake({ ...voiced }, null).audio], [6, null]);
 });

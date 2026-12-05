@@ -25,7 +25,7 @@ import { spawn, execFile } from 'node:child_process';
 import { stepKey, sourceHash, titleHash } from './translation.mjs';
 import { specVersion, validateSpecEdit, narrationEdits, applyTake } from './motion-spec.mjs';
 import { recordSpend, DRAFT_ID, draftsDir } from './motion-build.mjs';
-import { readReplaces, writeReplaces, removeReplaces, resolveLesson, replacesRecord, replacesSummary, suggestLesson } from './motion-replace.mjs';
+import { readReplaces, writeReplaces, removeReplaces, resolveLesson, replacesRecord, replacesSummary, suggestLesson, localMotionCopy, supersededPath, supersededFolder, SUPERSEDED_FILE } from './motion-replace.mjs';
 
 export const HISTORY_LIMIT = 30;
 const OPERATIONS_LIMIT = 300;
@@ -274,6 +274,22 @@ const send = (res, status, body) => { res.writeHead(status, { 'Content-Type': 'a
 export function readSaveReceiptAt(root, draftId) {
   if (!DRAFT_ID.test(String(draftId))) return null;
   try { const r = read(path.join(root, 'out', '_motion', '_receipts', `${draftId}.json`)); return r?.status === 'done' && typeof r.id === 'string' ? r : null; } catch { return null; }
+}
+
+// A new take on a slide (one line re-voiced in the review, or a whole-video voicing). A slide that already had a take
+// keeps any length the owner added by hand: its length moves by the difference between the takes (applyTake). A slide
+// that had NO take gets a length that follows the new take only, as a build gives it (voice delay + take + the 1.9 s
+// tail, never under the 1.9 s hold), unless the owner had already made it longer by hand. Without this, a line moved
+// onto a slide that already carried that line's length came out at old length + take (12.7 s instead of 6.4 s).
+const TAKE_TAIL = 1.9, NO_NARRATION_HOLD = 1.9;
+export function applyLineTake(scene, take) {
+  const silent = !scene.audio, before = Number(scene.dur);
+  applyTake(scene, take);
+  if (take && silent) {
+    const natural = Math.max(NO_NARRATION_HOLD, (Number(scene.voiceDelay) > 0 ? Number(scene.voiceDelay) : 0) + take.audioDur + TAKE_TAIL);
+    scene.dur = Math.round(Math.max(natural, Number.isFinite(before) ? before : 0) * 1000) / 1000;
+  }
+  return scene;
 }
 
 export function createMotionReview(deps) {
@@ -557,7 +573,7 @@ export function createMotionReview(deps) {
             return finish({ status: 'failed', characters: take.characters, error: `Voiced, but could not attach the take. ${take.characters} ElevenLabs characters were counted; the line keeps its old audio.` }, null, 502, 'voice_failed');
           }
           const now2 = readProject(dir), spec = structuredClone(now2.spec);
-          applyTake(spec.scenes.find((s) => s.id === sceneId), { audio: relRepo(file), audioDur });
+          applyLineTake(spec.scenes.find((s) => s.id === sceneId), { audio: relRepo(file), audioDur });
           const result = { voiced: true, characters: take.characters, cached: !!take.cached };
           commitProject(dir, now2, spec, syncScript(spec, now2.script), { history: false, meta: withReceipt(now2.meta, operationId, { ...started, status: 'done', characters: take.characters, result }) });
           lastError.delete(id);
@@ -730,7 +746,10 @@ export function createMotionReview(deps) {
     if (typeof name !== 'string' || !SAVED_NAME.test(name) || name.includes('..') || DRAFT_ID.test(name)) return 'Nothing was saved: the video name cannot be used as a folder name.';
     if (/^(chat|drafts|fonts|open)$/i.test(name)) return `Nothing was saved: ${name} is a name Studio keeps for itself. Give the video another title.`;   // /motion/<name> routes
     if (draftDir && readReplaces(draftDir, name)) {
-      return fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', name)) ? `Nothing was saved: a Motion video named ${name} already exists on this Mac. Nothing was overwritten.` : null;
+      // An older conversion of the lesson's classic render (old screenshots, never published as Motion) is set aside
+      // on Save (promote); a real Motion project of that name never is.
+      const copy = localMotionCopy(REPO_ROOT, name, { whoami: author });
+      return copy && !copy.replaceable ? `Nothing was saved: a Motion video named ${name} already exists on this Mac (${copy.why}). Nothing was overwritten.` : null;
     }
     if (fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', name)) || fs.existsSync(path.join(REPO_ROOT, 'out', name)) || nameExists(name)) {
       return `Nothing was saved: a video named ${name} already exists on this Mac. Nothing was overwritten.`;
@@ -743,7 +762,8 @@ export function createMotionReview(deps) {
     try { doneMeta = read(path.join(dest, 'review.json')); } catch { return false; }
     const r = doneMeta?.operations?.[operationId];
     if (r?.kind !== 'save' || r.status !== 'done' || r.fromDraft !== draftId) return false;
-    put(path.join(receiptsDir, `${draftId}.json`), { operationId, draftId, id: target, status: 'done', version: specVersion(fs.readFileSync(path.join(dest, 'spec.json'), 'utf8')), at: now() });
+    put(path.join(receiptsDir, `${draftId}.json`), { operationId, draftId, id: target, status: 'done', version: specVersion(fs.readFileSync(path.join(dest, 'spec.json'), 'utf8')), at: now(),
+      ...(r.replaces ? { replaces: r.replaces } : {}), ...(r.supersedes ? { supersedes: r.supersedes } : {}) });
     removeDraft(draftId);
     return true;
   }
@@ -766,6 +786,19 @@ export function createMotionReview(deps) {
     const src = projectDir(draftId), motionDir = path.join(REPO_ROOT, 'out', '_motion');
     const staging = path.join(motionDir, `.${name}.${operationId}.saving`), dest = path.join(motionDir, name);
     fs.rmSync(staging, { recursive: true, force: true });
+    // A linked draft taking over an older conversion of the lesson (nameProblem allowed it): that copy is moved aside,
+    // never deleted, under the lesson's own reservation, and the receipts name where it went.
+    let aside = null, hold = null;
+    const linked = readReplaces(src, name);
+    if (linked && fs.existsSync(dest)) {
+      const copy = localMotionCopy(REPO_ROOT, name, { whoami: author });
+      if (!copy?.replaceable) throw new Error(`a Motion video named ${name} already exists on this Mac${copy?.why ? ` (${copy.why})` : ''}`);
+      try { hold = studio.reserve(name, 'supersede'); }
+      catch (e) { if (e?.code === 'BUSY') throw new Error(`the older converted copy of ${name} is busy (${e.held}); try again when that finishes`); throw e; }
+      const at = now();
+      aside = { ...supersededPath(REPO_ROOT, name, at), how: copy.how, convertedAt: copy.at, at };
+      rec = { ...rec, supersedes: { name, path: aside.rel, how: copy.how, convertedAt: copy.at, at } };
+    }
     try {
       noSymlinks(src);
       fs.cpSync(src, staging, { recursive: true, errorOnExist: true, force: false });
@@ -787,10 +820,25 @@ export function createMotionReview(deps) {
       for (const f of fs.readdirSync(staging)) if (f.endsWith('.motion.mp4') && f !== `${name}.motion.mp4`) fs.rmSync(path.join(staging, f), { force: true });
       put(path.join(staging, 'review.json'), withReceipt(meta, operationId, { ...rec, status: 'done', id: name, fromDraft: draftId, published: false, at: now() }));
       if (nameProblem(name, src)) throw new Error(`a video named ${name} appeared while saving`);
-      fs.renameSync(staging, dest);
+      if (aside) {
+        fs.mkdirSync(path.dirname(aside.abs), { recursive: true });
+        fs.renameSync(dest, aside.abs);
+        try {
+          put(path.join(aside.abs, SUPERSEDED_FILE), { schema: 1, name, kind: 'converted-copy', how: aside.how, convertedAt: aside.convertedAt, supersededAt: aside.at,
+            by: author() || null, replacedBy: { draftId, operationId }, lesson: replacesSummary(linked) });
+          fs.renameSync(staging, dest);
+        } catch (e) {                                                      // put the older copy back exactly where it was
+          if (!fs.existsSync(dest)) { fs.rmSync(path.join(aside.abs, SUPERSEDED_FILE), { force: true }); fs.renameSync(aside.abs, dest); }
+          throw e;
+        }
+      } else fs.renameSync(staging, dest);
     } catch (e) { fs.rmSync(staging, { recursive: true, force: true }); throw e; }
-    put(path.join(receiptsDir, `${draftId}.json`), { operationId, draftId, id: name, status: 'done', version: specVersion(fs.readFileSync(path.join(dest, 'spec.json'), 'utf8')), at: now(), ...(rec.replaces ? { replaces: rec.replaces } : {}) });
+    finally { hold?.release(); }
+    recovered.delete(name); lastError.delete(name);
+    put(path.join(receiptsDir, `${draftId}.json`), { operationId, draftId, id: name, status: 'done', version: specVersion(fs.readFileSync(path.join(dest, 'spec.json'), 'utf8')), at: now(),
+      ...(rec.replaces ? { replaces: rec.replaces } : {}), ...(rec.supersedes ? { supersedes: rec.supersedes } : {}) });
     removeDraft(draftId);
+    return rec;
   }
 
   async function saveRoute(id, body) {
@@ -806,6 +854,7 @@ export function createMotionReview(deps) {
       if (draft) { const problem = nameProblem(name, dir); if (problem) return fail(409, 'name_taken', problem); }
       else if (name !== id) return fail(409, 'invalid_edit', 'Nothing was saved: the video name does not match its folder.');
       const linked = draft ? readReplaces(dir, name) : null;
+      if (linked && studio.held(name)) return fail(409, 'project_busy', `Nothing was saved: the older converted copy of ${name} on this Mac is busy (${studio.held(name)}). Try again when that finishes.`);
       const rec = { kind: 'save', hash, status: 'started', at: now(), revision: cur.revision, version: cur.version, ...(draft ? { target: name } : {}), ...(linked ? { replaces: replacesSummary(linked) } : {}) };
       writeMeta(dir, withReceipt(cur.meta, operationId, rec));
       keep();
@@ -838,9 +887,10 @@ export function createMotionReview(deps) {
             return;
           }
           job.phase = 'Saving on this Mac';
-          try { promote(id, name, operationId, rec); }
+          let promoted;
+          try { promoted = promote(id, name, operationId, rec); }
           catch (e) { return failSave(`Nothing was saved: ${String(e?.message || e)}. The draft is unchanged.`); }
-          Object.assign(job, { status: 'done', phase: 'Saved', id: name });
+          Object.assign(job, { status: 'done', phase: 'Saved', id: name, ...(promoted?.supersedes ? { supersedes: promoted.supersedes } : {}) });
           lastError.delete(id);
         } catch (e) { failSave(`Nothing was saved: ${String(e?.message || e)}.`); }
         finally { busy.delete(id); r.release(); }
@@ -863,9 +913,59 @@ export function createMotionReview(deps) {
       let list = [];
       try { list = lessons() || []; } catch { list = []; }
       const s = suggestLesson({ title, name: p.spec.name }, list);
-      if (s && !fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', s.name))) suggestion = s;
+      const copy = s ? localMotionCopy(REPO_ROOT, s.name, { whoami: author }) : null;
+      if (s && (!copy || copy.replaceable)) suggestion = copy ? { ...s, supersedes: supersedeView(copy) } : s;
     }
-    return { ok: true, id, revision: p.revision, version: p.version, name: p.spec.name, draft, canLink: draft && english && !!getLesson, linked: linkedView(linked), suggestion };
+    const linkedOut = linkedView(linked);
+    if (linkedOut && draft) {
+      const copy = localMotionCopy(REPO_ROOT, linked.name, { whoami: author });
+      if (copy) linkedOut.supersedes = copy.replaceable ? supersedeView(copy) : { replaceable: false, why: copy.why, sentence: `A Motion video named ${linked.name} is already on this Mac (${copy.why}), so this draft cannot be saved under the lesson's name.` };
+    }
+    return { ok: true, id, revision: p.revision, version: p.version, name: p.spec.name, draft, canLink: draft && english && !!getLesson, linked: linkedOut, suggestion,
+      ...(draft ? {} : { superseded: supersededView(id, dir, p.meta) }) };
+  }
+  const SUPERSEDE_SENTENCE = 'An older converted copy of this lesson (old screenshots) will be kept aside and replaced.';
+  const supersedeView = (copy) => ({ replaceable: true, how: copy.how, convertedAt: copy.at, sentence: SUPERSEDE_SENTENCE });
+  // The older copy a saved project's Save set aside (its newest save receipt with `supersedes`), and whether it can go back.
+  function lastSuperseded(meta) {
+    return Object.entries(meta?.operations || {}).filter(([, r]) => r?.kind === 'save' && r.status === 'done' && r.supersedes?.path)
+      .sort((a, b) => String(a[1].at).localeCompare(String(b[1].at))).map(([operationId, r]) => ({ operationId, ...r.supersedes })).pop() || null;
+  }
+  function restoreProblem(id, dir, s) {
+    if (!s) return 'This video did not set an older copy aside.';
+    if (!supersededFolder(REPO_ROOT, s.path, id)) return `The older copy is no longer in ${s.path}, so it cannot be put back.`;
+    if (['baseline.json', 'bundle.json', 'drive-live.json', 'publish'].some((f) => fs.existsSync(path.join(dir, f)))) return 'This video was published (or a publish was started), so the older copy stays aside. It is kept in ' + s.path + '.';
+    return null;
+  }
+  function supersededView(id, dir, meta) {
+    const s = lastSuperseded(meta);
+    if (!s) return null;
+    const why = restoreProblem(id, dir, s);
+    return { path: s.path, how: s.how || null, convertedAt: s.convertedAt || null, at: s.at || null, canRestore: !why, why: why || null,
+      sentence: 'An older converted copy of this lesson (old screenshots) was kept aside when this video was saved.' };
+  }
+  // ---- POST /motion/:name/superseded/restore : Undo the take-over (puts the older converted copy back) ----
+  // { revision, version, operationId } of the saved project. Only before it is published. Nothing is deleted: this
+  // project moves to out/_motion/_superseded/<name>-<time>-replacement/ and the older copy returns byte for byte.
+  async function restoreRoute(id, body) {
+    return guarded(id, body, 'restore-superseded', {}, async ({ dir, cur, operationId, hash }) => {
+      if (DRAFT_ID.test(id)) return fail(409, 'not_saved', 'Only a saved video can put back an older copy. Nothing was changed.');
+      if (busy.get(id) || studio.rendering(id) || saveJobs.get(id)?.status === 'rendering') return fail(409, 'project_busy', 'Nothing was changed: this video is busy.');
+      const s = lastSuperseded(cur.meta), why = restoreProblem(id, dir, s);
+      if (why) return fail(409, s ? 'cannot_restore' : 'nothing_superseded', `${why} Nothing was changed.`);
+      const old = supersededFolder(REPO_ROOT, s.path, id), at = now();
+      const mine = supersededPath(REPO_ROOT, id, at, '-replacement');
+      writeMeta(dir, withReceipt(cur.meta, operationId, receipt('restore-superseded', hash, { restored: s.path, setAside: mine.rel })));
+      fs.renameSync(dir, mine.abs);
+      try {
+        fs.renameSync(old.abs, dir);
+      } catch (e) { if (!fs.existsSync(dir)) fs.renameSync(mine.abs, dir); throw e; }
+      fs.rmSync(path.join(dir, SUPERSEDED_FILE), { force: true });           // the older copy is back exactly as it was
+      try { put(path.join(mine.abs, SUPERSEDED_FILE), { schema: 1, name: id, kind: 'replacement', supersededAt: at, by: author() || null, restored: s.path, saveOperationId: s.operationId }); }
+      catch { /* the folder is kept either way; the receipt in its review.json says what happened */ }
+      recovered.delete(id); lastError.delete(id); saveJobs.delete(id);
+      return { status: 200, body: { ok: true, id, restored: true, restoredFrom: s.path, setAside: mine.rel } };
+    });
   }
   async function replacesRoute(id, body) {
     const want = body?.name;
@@ -891,7 +991,9 @@ export function createMotionReview(deps) {
       }
       const r = await resolveLesson(want, { getScript: getLesson });
       if (!r.ok) return fail(409, r.code, r.message);
-      if (fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', want))) return fail(409, 'lesson_is_motion', `A Motion version of "${r.lesson.title}" is already on this Mac. Open it in the Editor instead. Nothing was linked.`);
+      // An older conversion of the classic render (never published as Motion) may be taken over: Save sets it aside.
+      const copy = localMotionCopy(REPO_ROOT, want, { whoami: author });
+      if (copy && !copy.replaceable) return fail(409, 'lesson_is_motion', `A Motion version of "${r.lesson.title}" is already on this Mac (${copy.why}). Open it in the Editor instead. Nothing was linked.`);
       const record = replacesRecord(r.lesson, { at: now(), by: author() });
       writeReplaces(dir, record, put);                                     // inert until the draft carries the lesson's name
       if (cur.spec.name === want) writeMeta(dir, withReceipt(cur.meta, operationId, receipt('replaces', hash, { replaces: replacesSummary(record) })));
@@ -928,7 +1030,7 @@ export function createMotionReview(deps) {
       : m === 'POST' && action === 'spec' && !arg ? 'spec' : m === 'POST' && action === 'voice' && arg ? 'voice'
         : m === 'POST' && action === 'slides' && !arg ? 'slides' : m === 'POST' && action === 'undo' && !arg ? 'undo'
           : m === 'POST' && action === 'save' && !arg ? 'save' : m === 'GET' && action === 'replaces' && !arg ? 'replacesInfo'
-            : m === 'POST' && action === 'replaces' && !arg ? 'replaces' : null;
+            : m === 'POST' && action === 'replaces' && !arg ? 'replaces' : m === 'POST' && action === 'superseded' && arg === 'restore' ? 'restore' : null;
     if (!route) return false;
     try {
       let body = {};
@@ -965,7 +1067,8 @@ export function createMotionReview(deps) {
         }
       }
       const out = route === 'spec' ? await editSpec(id, body) : route === 'voice' ? await voice(id, arg, body) : route === 'slides' ? await addSlideRoute(id, body)
-        : route === 'undo' ? await undoRoute(id, body) : route === 'save' ? await saveRoute(id, body) : route === 'replaces' ? await replacesRoute(id, body) : await dismiss(id, body);
+        : route === 'undo' ? await undoRoute(id, body) : route === 'save' ? await saveRoute(id, body) : route === 'replaces' ? await replacesRoute(id, body)
+          : route === 'restore' ? await restoreRoute(id, body) : await dismiss(id, body);
       send(res, out.status, out.body);
       return true;
     } catch (e) {

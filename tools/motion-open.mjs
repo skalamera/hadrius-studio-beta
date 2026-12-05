@@ -20,7 +20,7 @@ import { spawn } from 'node:child_process';
 import { buildSpecForVideo, adoptAssets, specVersion, narrationEdits, applyTake } from './motion-spec.mjs';
 import { stepKey, renderableSteps, normalizeLanguage } from './translation.mjs';
 import { recordSpend, DRAFT_ID, draftsDir } from './motion-build.mjs';
-import { syncScript, rebaseSpecPaths, ReviewError } from './motion-review.mjs';
+import { syncScript, rebaseSpecPaths, ReviewError, applyLineTake } from './motion-review.mjs';
 
 const RESERVED = new Set(['open', 'drafts', 'chat', 'fonts']);   // route words under /motion: never a video name
 const EL_VOICE = /^el:[A-Za-z0-9]{20}$/;
@@ -654,7 +654,7 @@ export function createMotionOpen(deps) {
             if (!file || !Number.isFinite(d) || d <= 0) throw new Error(`slide ${scene.id} has no proven take`);
             const audio = relRepo(file);
             if (scene.audio === audio && said(scene.audioText) === text) continue;   // kept as it is
-            applyTake(scene, { audio, audioDur: d });
+            applyLineTake(scene, { audio, audioDur: d });   // a slide that had no take: its length follows the new one
           }
           spec.voice = voice;
           spec.voiceFilter = typeof out.voiceFilter === 'string' ? out.voiceFilter : '';

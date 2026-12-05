@@ -157,7 +157,19 @@ function fakeBridge(variant = 'create') {
         p.revision++; p.replaces = s.linked; p.spec = { ...p.spec, name: s.linked ? NAME : 'Demo' };
         return { body: p };
       }
-      return { body: { ok: true, id, revision: p.revision, version: p.version, name: 'Demo', draft: true, canLink: true, linked: s.linked || null, suggestion: s.linked ? null : { name: NAME, title: 'Add a new employee', why: 'same title' } } };
+      const sup = s.supersede ? { supersedes: { replaceable: true, how: 'converted', convertedAt: '2026-12-02T23:56:41.794Z', sentence: 'An older converted copy of this lesson (old screenshots) will be kept aside and replaced.' } } : {};
+      return { body: { ok: true, id, revision: p.revision, version: p.version, name: 'Demo', draft: true, canLink: true, linked: s.linked ? { ...s.linked, ...sup } : null, suggestion: s.linked ? null : { name: NAME, title: 'Add a new employee', why: 'same title', ...sup } } };
+    }
+    // a saved video whose Save set an older converted copy aside (only when the test turns it on)
+    if (action === 'replaces' && id === NAME && method === 'GET' && s.superseded !== undefined) {
+      const p = s.projects[NAME];
+      return { body: { ok: true, id, revision: p.revision, version: p.version, name: NAME, draft: false, canLink: false, linked: null, suggestion: null, superseded: s.superseded } };
+    }
+    if (action === 'superseded' && sub === 'restore' && id === NAME && method === 'POST') {
+      const p = s.projects[NAME];
+      assert.deepEqual([body.revision, body.version, typeof body.operationId], [p.revision, p.version, 'string']);
+      s.superseded = null;
+      return { body: { ok: true, id, restored: true, restoredFrom: 'out/_motion/_superseded/Add-a-new-employee-20261204150000', setAside: 'out/_motion/_superseded/Add-a-new-employee-20261204160000-replacement' } };
     }
     const p = s.projects[id];
     if (!p) return { status: 404, body: { ok: false, error: 'not found' } };
@@ -451,4 +463,41 @@ test('Replace lesson: the draft Editor suggests the lesson, links it only when p
   await shots(studio, 'replaces-lesson');
   assert.deepEqual(pubPosts(env), []);
   assert.deepEqual(env.errors, []);
+});
+
+test('Replace lesson over an older converted copy: the draft card says it is kept aside; the saved video can put it back (two clicks), then reopens', async (t) => {
+  const bridge = fakeBridge('lesson'), env = await launch(t, bridge);
+  bridge.supersede = true;
+  const SENT = 'An older converted copy of this lesson (old screenshots) will be kept aside and replaced.';
+  const draft = await env.page(`studio.html#editor=${DRAFT}`);
+  await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-go'));
+  assert.equal(await text(draft, '.ed-replaces-superseded'), SENT);
+  await draft.click('.ed-replaces-go');
+  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'linked');
+  assert.equal(await text(draft, '.ed-replaces-superseded'), SENT);
+  for (const theme of ['light', 'dark']) { await draft.evaluate((th) => window.studioTheme.set(th), theme); await sleep(300); await draft.screenshot({ path: path.join(SHOTS, `replaces-superseded-${theme}.png`) }); }
+  await draft.close();
+  // the saved video: Undo of the take-over
+  bridge.superseded = { path: 'out/_motion/_superseded/Add-a-new-employee-20261204150000', how: 'converted', convertedAt: '2026-12-02T23:56:41.794Z', at: '2026-12-04T15:00:00Z', canRestore: true, why: null,
+    sentence: 'An older converted copy of this lesson (old screenshots) was kept aside when this video was saved.' };
+  const studio = await openEditor(env);
+  await until(studio, () => document.querySelector('#edReplaces')?.dataset.state === 'superseded' && !document.querySelector('#edReplaces').hidden);
+  assert.match(await text(studio, '#edReplaces'), /older converted copy of this lesson \(old screenshots\) was kept aside when this video was saved\. It is kept in out\/_motion\/_superseded\/Add-a-new-employee-20261204150000\./);
+  const opensBefore = bridge.requests.filter((r) => r.path === `/motion/open?name=${NAME}`).length;
+  await studio.click('.ed-replaces-restore');
+  assert.equal(env.muts().filter((m) => m.path.endsWith('/superseded/restore')).length, 0, 'the first click only asks');
+  await studio.click('.ed-replaces-restore-go');
+  await until(studio, () => document.querySelector('#edReplaces')?.hidden === true);
+  const posts = env.muts().filter((m) => m.path === `/motion/${NAME}/superseded/restore`);
+  assert.equal(posts.length, 1);
+  for (let i = 0; i < 200 && bridge.requests.filter((r) => r.path === `/motion/open?name=${NAME}`).length <= opensBefore; i++) await sleep(50);
+  assert.ok(bridge.requests.filter((r) => r.path === `/motion/open?name=${NAME}`).length > opensBefore, 'the Editor reopens the video (now the older copy)');
+  // a published re-shoot: no button, the reason instead
+  bridge.superseded = { ...bridge.superseded, canRestore: false, why: 'This video was published (or a publish was started), so the older copy stays aside.' };
+  await studio.evaluate((n) => window.studioOpenVideo(n, 'Add a new employee'), NAME);
+  await until(studio, () => document.querySelector('#edReplaces')?.dataset.state === 'superseded' && !document.querySelector('#edReplaces').hidden);
+  assert.equal(await studio.locator('.ed-replaces-restore').count(), 0);
+  assert.match(await text(studio, '#edReplaces'), /was published/);
+  assert.deepEqual(env.errors, []);
+  assert.ok(env.escaped.filter((x) => x.includes('127.0.0.1:8787')).length === 0, `escaped ${env.escaped}`);
 });

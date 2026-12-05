@@ -1,7 +1,8 @@
 // Hadrius Studio Library: "Recently recorded" and the Created / Updated columns (behind KBS_STUDIO_V2=1).
 //
 //   GET /motion/recent?limit=5   the videos recorded or edited most recently on this Mac, newest activity first (limit
-//                                1..20, default 5); each with lastActivity 'recorded'|'edited' and lastActivityAt
+//                                1..20, default 5); each with lastActivity 'recorded'|'edited'|'published' and
+//                                lastActivityAt ('published': the last change IS a Motion publish, in place or new)
 //   GET /motion/times            created / updated / recorded times of every saved Motion project and local classic script
 //
 // Read only and fast: directory listings, stat() and small JSON files (script.json, render.json, baseline.json; spec.json
@@ -78,6 +79,13 @@ export function motionEntry(root, dir, id, kind, { whoami = null } = {}) {
   ].filter(([t, by]) => t != null && typeof by === 'string' && by.trim() && by !== 'unknown');
   const last = authored.sort((a, b) => b[0] - a[0])[0];
   const updatedBy = last && updatedAt != null && updatedAt - last[0] <= AUTHOR_MATCH_MS ? last[1] : null;
+  // The last change was the publish: a live baseline whose publish started at the last change (publishedAt), or that
+  // finished after every edit, save and render (baseline.json is written when the publish finishes; a publish writes
+  // nothing else in the project that counts as an edit).
+  const pubAt = live ? ms(baseline.publishedAt) : null;
+  const edits = max(specSt.mtimeMs, statOf(path.join(dir, 'script.json'))?.mtimeMs, statOf(path.join(dir, 'review.json'))?.mtimeMs, ms(render?.renderedAt));
+  const pubDone = pubAt != null ? max(pubAt, statOf(path.join(dir, 'baseline.json'))?.mtimeMs) : null;
+  const publishedLast = pubAt != null && (edits == null || edits <= pubDone + AUTHOR_MATCH_MS);
   // Recorded by: script.json recording.by when a recorder wrote it; otherwise this Mac's user, only when the recording
   // folder on this Mac was made during that recording (so it was recorded here, not downloaded).
   const here = recordedOnThisMac(recDir, recAt);
@@ -90,7 +98,7 @@ export function motionEntry(root, dir, id, kind, { whoami = null } = {}) {
     // a draft is never published; a saved video is when its Motion publish is live, unknown when it carries a classic
     // article or Drive video (the Library knows from Pylon), otherwise not
     published: kind === 'draft' ? false : live ? true : (script.pylonArticleId || script.driveVideoId) ? null : false,
-    open: { editor: id },
+    open: { editor: id }, publishedLast,
   };
 }
 
@@ -132,15 +140,15 @@ export function clampLimit(raw) {
   return Math.min(20, Math.max(1, n));
 }
 
-// Which happened last: the recording, or an edit (any save, render, re-voice, publish, conversion: updatedAt). A save
-// within EDIT_GRACE_MS of the recording is the recording's own save, not an edit.
+// Which happened last: the recording, a publish, or an edit (any save, render, re-voice, unpublish, conversion: updatedAt).
+// A save within EDIT_GRACE_MS of the recording is the recording's own save, not an edit.
 const EDIT_GRACE_MS = 60e3;
 export function lastActivity(e) {
   const rec = ms(e.recordedAt), upd = ms(e.updatedAt);
-  if (upd != null && (rec == null || upd - rec > EDIT_GRACE_MS)) return { lastActivity: 'edited', lastActivityAt: iso(upd), lastActivityBy: e.updatedBy || null };
+  if (upd != null && (rec == null || upd - rec > EDIT_GRACE_MS)) return { lastActivity: e.publishedLast ? 'published' : 'edited', lastActivityAt: iso(upd), lastActivityBy: e.updatedBy || null };
   return rec != null ? { lastActivity: 'recorded', lastActivityAt: iso(rec), lastActivityBy: e.recordedBy || null } : { lastActivity: null, lastActivityAt: null, lastActivityBy: null };
 }
-const strip = ({ recordedHere, ...rest }) => rest;
+const strip = ({ recordedHere, publishedLast, ...rest }) => rest;
 // Recent videos: recorded OR edited most recently on this Mac, newest activity first. Classic scripts take part only
 // when they were recorded on this Mac (see the header); a teammate's script mirrored into scripts/ never does.
 export function recentItems(root, { limit = 5, whoami = null } = {}) {

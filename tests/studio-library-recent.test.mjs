@@ -37,7 +37,7 @@ const RECENT = [
   { id: 'Classic-One', kind: 'classic', engine: 'classic', title: 'Classic one', module: 'Testing program', recordedAt: at(NOW - 3 * DAY), createdAt: at(NOW - 9 * DAY), updatedAt: at(NOW - 3 * DAY),
     recordedBy: 'stephen', recordedByThisMac: true, createdBy: null, updatedBy: null, published: null, open: { editor: 'Classic-One' }, lastActivity: 'recorded', lastActivityAt: at(NOW - 3 * DAY), lastActivityBy: 'stephen' },
   { id: 'Uploaded', kind: 'saved', engine: 'motion', title: 'Uploaded video', module: 'Marketing', recordedAt: at(NOW - 30 * DAY), createdAt: at(NOW - 30 * DAY), updatedAt: at(NOW - 30 * DAY),
-    recordedBy: null, recordedByThisMac: false, createdBy: null, updatedBy: null, published: true, open: { editor: 'Uploaded' }, lastActivity: 'edited', lastActivityAt: at(NOW - 30 * DAY), lastActivityBy: null },
+    recordedBy: null, recordedByThisMac: false, createdBy: null, updatedBy: null, published: true, open: { editor: 'Uploaded' }, lastActivity: 'published', lastActivityAt: at(NOW - 30 * DAY), lastActivityBy: null },
 ];
 const TIMES = {
   Saved: { kind: 'saved', createdAt: at(NOW - 20 * DAY), updatedAt: at(NOW - HOUR), recordedAt: at(NOW - 20 * DAY), createdBy: null, updatedBy: 'ben', recordedBy: null, recordedByThisMac: false },
@@ -145,6 +145,9 @@ test('Recent videos: top of the Library, newest activity first, badges, state, w
   assert.match(rows[0].whenTitle, /^Recorded .+ by stephen \(this Mac's user\)$/);
   assert.match(rows[1].meta, /^Marketing · Edited by ben · (1 hour ago|Yesterday)$/);
   assert.match(rows[2].meta, /^Testing program · Recorded by stephen · [A-Z][a-z]{2} \d{1,2}, \d{4}$/);
+  // the last change was a publish (new or in place): "Published", not "Edited"
+  assert.match(rows[3].meta, /^Marketing · Published · [A-Z][a-z]{2} \d{1,2}, \d{4}$/);
+  assert.match(rows[3].whenTitle, /^Published /);
   assert.match(rows[0].created, /^(5 minutes ago|Yesterday) stephen$/);
   assert.match(rows[1].updated, /^(1 hour ago|Yesterday) ben$/);
   assert.equal(rows[1].created.split(' ').length, 3, 'a date, no person (nobody known)');
