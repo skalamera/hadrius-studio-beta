@@ -524,6 +524,39 @@ export const SNAPSHOT_FN = new Function(`
   return { url: location.href, title: document.title, elements: out, text };
 `);
 
+// Bring the step's target into the viewport before it is measured and captured (a viewport screenshot). The app is a
+// fixed-height (100vh) shell whose pages scroll inside their own container, but the DOCUMENT can still scroll a little
+// (something overflows it). scrollIntoView then also scrolls the document, the whole shell moves up and the slide gets
+// a blank band at the bottom with the sidebar cut off at the top (seen on long settings forms). So after scrolling,
+// the document scroll is put back to 0 whenever the target stays visible that way (its own container is scrolled to
+// it instead); a page that really scrolls as a document keeps its scroll. Exported for tests (runs in the page).
+export function BRING_INTO_VIEW_FN(id) {
+  const t = document.querySelector('[data-kb-ai-id="' + id + '"]');
+  if (!t) return null;
+  const vis = () => { const r = t.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; };
+  const r = t.getBoundingClientRect();
+  if (r.top < 40 || r.bottom > innerHeight - 40 || r.left < 0 || r.right > innerWidth) t.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+  const se = document.scrollingElement || document.documentElement;
+  if (!se || (!se.scrollTop && !se.scrollLeft)) return { reset: false };
+  const top = se.scrollTop, left = se.scrollLeft;
+  se.scrollTop = 0; se.scrollLeft = 0;
+  if (!vis()) {
+    // Scroll only the target's own scroll container (never the document) to it.
+    let p = t.parentElement;
+    while (p && p !== document.body && p !== document.documentElement) {
+      const cs = getComputedStyle(p);
+      if (/(auto|scroll|overlay)/.test(cs.overflowY) && p.scrollHeight > p.clientHeight + 1) break;
+      p = p.parentElement;
+    }
+    if (p && p !== document.body && p !== document.documentElement) {
+      const tr = t.getBoundingClientRect(), pr = p.getBoundingClientRect();
+      p.scrollTop += (tr.top + tr.height / 2) - (pr.top + pr.height / 2);
+    }
+  }
+  if (!vis()) { se.scrollTop = top; se.scrollLeft = left; return { reset: false, kept: top }; }
+  return { reset: true, was: top };
+}
+
 // Full fingerprint for one element (by the id assigned in SNAPSHOT_FN), matching the shape
 // extension/content.js records so renderer/replay.mjs can resolve it the same way.
 const FINGERPRINT_FN = new Function('id', `
@@ -1633,12 +1666,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       // would otherwise get a box past the image's bottom edge and a slide that doesn't show it.
       // (The spotlight scrolls later too, but that's after the capture.) Instant, not smooth — the
       // measurement follows immediately.
-      await page.evaluate((id) => {
-        const t = document.querySelector('[data-kb-ai-id="' + id + '"]');
-        if (!t) return;
-        const r = t.getBoundingClientRect();
-        if (r.top < 40 || r.bottom > innerHeight - 40 || r.left < 0 || r.right > innerWidth) t.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
-      }, elementId).catch(() => {});
+      await page.evaluate(BRING_INTO_VIEW_FN, elementId).catch(() => {});
       await page.waitForTimeout(150);
 
       // Fingerprint BEFORE acting: a click that navigates or closes a dialog unmounts the element.
