@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { lessonFromScript, resolveLesson, suggestLesson, readReplaces, replacesRecord, localLessons, isLessonName, REPLACES_FILE } from '../tools/motion-replace.mjs';
+import { lessonFromScript, resolveLesson, suggestLesson, readReplaces, replacesRecord, replacesSummary, localLessons, isLessonName, ownMotionLesson, reshootSentence, REPLACES_FILE } from '../tools/motion-replace.mjs';
 
 const SCRIPT = { name: 'How-to-raise-a-corrective-action-during-test-review', title: 'How to raise a corrective action during test review', module: 'Testing program', voice: 'el:ZoiZ8fuDWInAcwPXaVeq',
   driveVideoId: '1jXXKANxlDi4LwTcUyX1C-NPOC_lFMgy1', driveVideoUrl: 'https://drive.google.com/file/d/1vydUwJTkm20BBr4aHUWCZq35HiM5hjDQ/view?usp=drivesdk',
@@ -63,4 +63,52 @@ test('the bridge wires the lesson reader and the suggestion into the review (sou
   assert.match(src, /lessons: \(\) => localLessons\(REPO_ROOT\),/);
   assert.match(src, /^const motionLibraryGet = async/m);
   assert.match(src, /^async function motionSavedScript\(/m);
+});
+
+test('a Motion lesson links only with its own published project here: ids from the shared script (repointed article), engine motion in the record', () => {
+  const motion = { ok: true, motion: { publishId: 'p1', driveFileId: SCRIPT.driveVideoId, driveMd5: 'm', articleId: 'old-article', bundleSha256: null } };
+  const script = { ...SCRIPT, engine: 'motion', pylonArticleId: 'e20affa9-183f-4916-b2c5-74fd064e62b0' };
+  assert.equal(lessonFromScript('X', script).code, 'lesson_is_motion');
+  const l = lessonFromScript('X', script, { motion });
+  assert.equal(l.ok, true); assert.deepEqual([l.lesson.engine, l.lesson.pylonArticleId, l.lesson.motion.publishId], ['motion', 'e20affa9-183f-4916-b2c5-74fd064e62b0', 'p1']);
+  const rec = replacesRecord(l.lesson, { at: 'now' });
+  assert.equal(rec.engine, 'motion'); assert.deepEqual(replacesSummary(rec), { name: 'X', title: SCRIPT.title, driveVideoId: SCRIPT.driveVideoId, pylonArticleId: 'e20affa9-183f-4916-b2c5-74fd064e62b0', engine: 'motion', publishId: 'p1' });
+  assert.equal(replacesRecord(lessonFromScript('X', SCRIPT).lesson, { at: 'now' }).engine, 'classic');
+  assert.equal(lessonFromScript('X', script, { motion: { ok: false, code: 'unpublished_edits', message: 'ben changed "<title>".' } }).message, `ben changed "${SCRIPT.title}".`);
+  assert.equal(lessonFromScript('X', script, { motion: { ok: true, motion: { ...motion.motion, driveFileId: 'other' } } }).code, 'lesson_moved');
+  assert.equal(reshootSentence('Launching a Certification Campaign'), 'This re-shoot replaces the current Motion video of "Launching a Certification Campaign" (the current version is kept aside and can be restored).');
+  const list = [{ name: 'Demo', title: 'Demo lesson', engine: 'motion' }];
+  assert.equal(suggestLesson({ name: 'Demo' }, list), null, 'never without the motion check');
+  assert.deepEqual(suggestLesson({ name: 'Demo' }, list, { motionOk: () => true }), { name: 'Demo', title: 'Demo lesson', why: 'same name', engine: 'motion' });
+});
+
+test('ownMotionLesson: only a live published project here; teammate edits since the publish and unfinished publishes refuse; own edits are noted', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'own-motion-'));
+  try {
+    const dir = path.join(root, 'out/_motion/Demo'), w = (p, d) => { fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true }); fs.writeFileSync(path.join(dir, p), typeof d === 'string' ? d : JSON.stringify(d)); };
+    assert.equal(ownMotionLesson(root, 'Demo'), null);
+    w('spec.json', 'SPEC');
+    assert.equal(ownMotionLesson(root, 'Demo'), null, 'no baseline: not published');
+    const sha = (await import('node:crypto')).createHash('sha256').update('SPEC').digest('hex');
+    w('baseline.json', { schema: 1, engine: 'motion', status: 'live', publishId: 'p1', publishedAt: '2026-12-01T09:00:00Z', drive: { fileId: 'F', md5: 'M' }, pylon: { articleId: 'A' }, spec: { sha256: sha, version: sha.slice(0, 16) } });
+    w('bundle.json', { contentSha256: 'B' });
+    let o = ownMotionLesson(root, 'Demo', { whoami: 'stephen' });
+    assert.deepEqual([o.ok, o.motion.publishId, o.motion.driveMd5, o.motion.articleId, o.motion.bundleSha256, o.motion.localEdits], [true, 'p1', 'M', 'A', 'B', false]);
+    w('spec.json', 'SPEC edited here');
+    assert.equal(ownMotionLesson(root, 'Demo', { whoami: 'stephen' }).motion.localEdits, true);
+    w('review.json', { operations: { a: { kind: 'edit', at: '2026-11-30T00:00:00Z', by: 'ben' }, b: { kind: 'edit', at: '2026-12-02T00:00:00Z', by: 'stephen' } } });
+    assert.equal(ownMotionLesson(root, 'Demo', { whoami: 'stephen' }).ok, true, 'ben\'s edit is older than the publish; mine do not count');
+    w('review.json', { operations: { a: { kind: 'edit', at: '2026-12-02T00:00:00Z', by: 'ben' } } });
+    o = ownMotionLesson(root, 'Demo', { whoami: 'stephen' });
+    assert.deepEqual([o.ok, o.code], [false, 'unpublished_edits']);
+    w('review.json', { operations: {} });
+    w('publish/11111111-1111-4111-8111-111111111111/journal.json', { startedAt: '2026-12-01T09:00:00Z' });
+    assert.equal(ownMotionLesson(root, 'Demo').code, 'recovery_required');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the bridge gives the review the publisher\'s read-only lesson checks, lazily (source pin)', () => {
+  const src = fs.readFileSync(new URL('../tools/ai-bridge.mjs', import.meta.url), 'utf8');
+  assert.match(src, /checkMotionLesson: \(name, lesson\) => motionPublish\.checkMotionLesson\(name, lesson\),/);
+  assert.ok(src.indexOf('checkMotionLesson: (name, lesson)') < src.indexOf('const motionPublish = createMotionPublisher('), 'read only per request, after motionPublish exists');
 });

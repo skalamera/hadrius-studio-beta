@@ -19,6 +19,7 @@ const SHOTS = path.join(os.homedir(), '.hermes/cache/scratch');
 const A = 'el:AAAAAAAAAAAAAAAAAAAA';
 const DRAFT = 'd0123456789ab';
 const NAME = 'Add-a-new-employee';
+const RESHOOT_SENT = 'This re-shoot replaces the current Motion video of "Add a new employee" (the current version is kept aside and can be restored).';
 const SHA = 'a'.repeat(64), RSHA = 'b'.repeat(64);
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAJCAIAAAC0SDtlAAAAEklEQVR4nGNgGAWjYBSMAggAAAQQAAGFP6pVAAAAAElFTkSuQmCC', 'base64');
 const EVIL = '<img src=x onerror="window.__xss=1">';
@@ -154,11 +155,14 @@ function fakeBridge(variant = 'create') {
       if (method === 'POST') {
         assert.deepEqual([body.revision, body.version, typeof body.operationId], [p.revision, p.version, 'string']);
         s.linked = body.name ? { name: body.name, title: 'Add a new employee', driveVideoId: 'drv1', pylonArticleId: 'art-77', module: 'People', driveVideoUrl: 'https://drive.google.com/file/d/drv1/view', pylonArticleUrl: 'https://app.usepylon.com/kb/x/articles/art-77' } : null;
+        if (s.linked && s.reshoot) Object.assign(s.linked, { engine: 'motion', reshoot: { sentence: RESHOOT_SENT } });
         p.revision++; p.replaces = s.linked; p.spec = { ...p.spec, name: s.linked ? NAME : 'Demo' };
         return { body: p };
       }
       const sup = s.supersede ? { supersedes: { replaceable: true, how: 'converted', convertedAt: '2026-12-02T23:56:41.794Z', sentence: 'An older converted copy of this lesson (old screenshots) will be kept aside and replaced.' } } : {};
-      return { body: { ok: true, id, revision: p.revision, version: p.version, name: 'Demo', draft: true, canLink: true, linked: s.linked ? { ...s.linked, ...sup } : null, suggestion: s.linked ? null : { name: NAME, title: 'Add a new employee', why: 'same title', ...sup } } };
+      const own = s.reshoot ? { engine: 'motion', reshoot: { sentence: RESHOOT_SENT } } : {};
+      const ownAside = s.reshoot ? { supersedes: { replaceable: true, how: 'published', sentence: 'On Save, the current Motion video is moved aside (kept, not deleted) and can be put back until this re-shoot is published.' } } : {};
+      return { body: { ok: true, id, revision: p.revision, version: p.version, name: 'Demo', draft: true, canLink: true, linked: s.linked ? { ...s.linked, ...sup, ...ownAside } : null, suggestion: s.linked ? null : { name: NAME, title: 'Add a new employee', why: 'same title', ...sup, ...own } } };
     }
     // a saved video whose Save set an older converted copy aside (only when the test turns it on)
     if (action === 'replaces' && id === NAME && method === 'GET' && s.superseded !== undefined) {
@@ -500,4 +504,23 @@ test('Replace lesson over an older converted copy: the draft card says it is kep
   assert.match(await text(studio, '#edReplaces'), /was published/);
   assert.deepEqual(env.errors, []);
   assert.ok(env.escaped.filter((x) => x.includes('127.0.0.1:8787')).length === 0, `escaped ${env.escaped}`);
+});
+
+test('Re-shoot over its own published Motion lesson: the draft card says plainly that it replaces the current Motion video (kept aside, restorable)', async (t) => {
+  const bridge = fakeBridge('lesson'), env = await launch(t, bridge);
+  bridge.reshoot = true;
+  const draft = await env.page(`studio.html#editor=${DRAFT}`);
+  await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-go'));
+  assert.match(await text(draft, '#edReplaces'), /looks like a re-shoot of “Add a new employee”, which is already a published Motion video/);
+  assert.match(await text(draft, '#edReplaces'), /This re-shoot replaces the current Motion video of "Add a new employee" \(the current version is kept aside and can be restored\)\./);
+  await draft.click('.ed-replaces-go');
+  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'linked' && document.querySelector('#edReplaces')?.dataset.kind === 'reshoot');
+  const card = await text(draft, '#edReplaces');
+  assert.match(card, /This re-shoot replaces the current Motion video of “Add a new employee” \(the current version is kept aside and can be restored\)\. Publish updates it in place:/);
+  assert.match(card, /Same Google Drive link/); assert.match(card, /Same Pylon article/);
+  assert.match(card, /On Save, the current Motion video is moved aside \(kept, not deleted\)/);
+  await until(draft, () => /replacing the current Motion video of “Add a new employee” \(kept aside, can be restored\)/.test(document.body.innerText));
+  for (const theme of ['light', 'dark']) { await draft.evaluate((th) => window.studioTheme.set(th), theme); await sleep(300); await draft.screenshot({ path: path.join(SHOTS, `replaces-reshoot-${theme}.png`) }); }
+  assert.deepEqual(pubPosts(env), []);
+  assert.deepEqual(env.errors, []);
 });

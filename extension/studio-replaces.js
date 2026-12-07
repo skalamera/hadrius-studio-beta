@@ -10,6 +10,9 @@
 // never published as Motion) does not block the link: the card says it is kept aside and replaced on Save. In a saved
 // video that set such a copy aside, the card offers to put it back (POST /motion/:name/superseded/restore) until the
 // video is published.
+// A re-shoot of a lesson that is ALREADY a published Motion video (its project on this Mac) links the same way: the card
+// says the re-shoot replaces the current Motion video (kept aside, restorable), Save moves that version aside and Publish
+// replaces the video in the same Drive file and the same Pylon article.
 // Uses studio.js globals: $, BRIDGE, toast. studio.js calls window.studioReplaces.show(draftId, reviewHandle) / hide().
 (() => {
   'use strict';
@@ -69,7 +72,7 @@
         body: JSON.stringify({ revision: now.revision, version: now.version, operationId: uuid() }) });
       if (gen !== st.gen) return;
       st.confirming = false;
-      if (typeof toast === 'function') toast(`The older copy is back. This version is kept in ${r.setAside}. Nothing was published.`);
+      if (typeof toast === 'function') toast(`The ${st.info?.superseded?.how === 'published' ? 'previous version' : 'older copy'} is back. This version is kept in ${r.setAside}. Nothing was published.`);
       st.busy = false;
       if (window.studioEdit?.open) { window.studioEdit.open(id); return; }   // reopen: the Editor shows the older copy now
     } catch (e) { if (gen === st.gen) st.error = e.message; }
@@ -85,12 +88,14 @@
     body.append(el('p', 'ed-replaces-text ed-replaces-superseded', `${s.sentence} It is kept in ${s.path}.`));
     if (!s.canRestore) { body.append(el('p', 'muted', s.why || 'It cannot be put back.')); return; }
     if (!st.confirming) {
-      const b = btn('Put the older copy back…', 'link-btn ed-replaces-restore', () => { st.confirming = true; paint(); });
+      const b = btn(s.how === 'published' ? 'Put the previous version back…' : 'Put the older copy back…', 'link-btn ed-replaces-restore', () => { st.confirming = true; paint(); });
       b.disabled = st.busy;
       body.append(b);
       return;
     }
-    body.append(el('p', 'muted', 'This video is set aside (kept, not deleted) and the older converted copy returns under the lesson\'s name. Nothing is published.'));
+    body.append(el('p', 'muted', s.how === 'published'
+      ? 'This re-shoot is set aside (kept, not deleted) and the previously published Motion video returns under the lesson\'s name. Nothing is published.'
+      : 'This video is set aside (kept, not deleted) and the older converted copy returns under the lesson\'s name. Nothing is published.'));
     const row = el('div', 'ed-replaces-row');
     const yes = btn(st.busy ? 'Putting it back…' : 'Put it back', 'secondary ed-replaces-restore-go', () => restore());
     const no = btn('Cancel', 'link-btn ed-replaces-restore-cancel', () => { st.confirming = false; paint(); });
@@ -110,10 +115,15 @@
     c.hidden = false;
     chip.hidden = !i.linked;
     c.dataset.state = i.linked ? 'linked' : i.suggestion ? 'suggested' : 'none';
+    delete c.dataset.kind;
     if (i.linked) {
       const l = i.linked;
       const p = el('p', 'ed-replaces-text');
-      p.append('This draft replaces the published lesson ', el('strong', null, `“${l.title || l.name}”`), '. It saves under that lesson\'s name, and Publish updates it in place:');
+      if (l.engine === 'motion') {
+        c.dataset.kind = 'reshoot';
+        p.classList.add('ed-replaces-reshoot');
+        p.append('This re-shoot replaces the current Motion video of ', el('strong', null, `“${l.title || l.name}”`), ' (the current version is kept aside and can be restored). Publish updates it in place:');
+      } else p.append('This draft replaces the published lesson ', el('strong', null, `“${l.title || l.name}”`), '. It saves under that lesson\'s name, and Publish updates it in place:');
       const ul = el('ul', 'ed-replaces-where');
       const a = el('li'); a.append('Same Google Drive link '); a.append(anchor(l.driveVideoUrl, 'Open')); ul.append(a);
       const b = el('li'); if (l.pylonArticleId) { b.append('Same Pylon article '); b.append(anchor(l.pylonArticleUrl, 'Open')); } else b.textContent = 'The lesson has no Pylon article; only its video is replaced.'; ul.append(b);
@@ -129,11 +139,13 @@
     if (i.suggestion) {
       const s = i.suggestion;
       const p = el('p', 'ed-replaces-text');
-      p.append('This looks like a re-shoot of the published lesson ', el('strong', null, `“${s.title || s.name}”`), '.');
+      if (s.engine === 'motion') p.append('This looks like a re-shoot of ', el('strong', null, `“${s.title || s.name}”`), ', which is already a published Motion video.');
+      else p.append('This looks like a re-shoot of the published lesson ', el('strong', null, `“${s.title || s.name}”`), '.');
       const go = btn(st.busy ? 'Linking…' : `Replace lesson “${s.title || s.name}”`, 'primary ed-replaces-go', () => link(s.name));
       go.disabled = st.busy;
       body.append(p);
       if (s.supersedes?.sentence) body.append(el('p', 'ed-replaces-superseded', s.supersedes.sentence));
+      if (s.reshoot?.sentence) body.append(el('p', 'ed-replaces-superseded', s.reshoot.sentence));
       body.append(go, el('p', 'muted', 'Without this, Publish makes a new lesson next to the old one.'));
     } else body.append(el('p', 'muted', 'Publishing makes a new lesson. If this video re-shoots a published one, link it so the lesson is updated in place.'));
     if (!st.picking) { body.append(btn(i.suggestion ? 'Replace a different lesson…' : 'Replace an existing lesson…', 'link-btn ed-replaces-pick', () => { st.picking = true; paint(); $('#edReplacesName')?.focus(); })); return; }

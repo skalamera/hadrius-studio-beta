@@ -780,3 +780,81 @@ test('Replace lesson: Undo of the replacing publish puts the classic lesson back
   assert.equal(readMotionBaseline(x.root, 'Demo'), null);
   assert.equal((await x.pub.status('Demo')).confirm[0].code, 'replaces_lesson', 'unpublished: it again replaces the lesson');
 });
+
+// ---------------------------------------------------------------- Re-shoot over the lesson's OWN published Motion video
+// The published project was moved aside on Save; the re-shoot carries replaces.json with engine 'motion', the lesson's
+// CURRENT ids from the shared script (the article may have been repointed since that publish) and what that publish was.
+const OLD_MOTION = Buffer.from('old-published-motion-mp4');
+const MOTION_SHARED = (extra = {}) => ({ ...SHARED(), engine: 'motion', voice: VOICE, motionPublish: { publishId: 'old-publish' }, ...extra });
+const linkOwn = (x, { script = MOTION_SHARED(), motion = {} } = {}) => {
+  const l = lessonFromScript(x.name, script, { motion: { ok: true, motion: { publishId: 'old-publish', publishedAt: '2026-12-01T09:00:00.000Z', publishedBy: 'stephen', driveFileId: 'FILE1', driveMd5: md5(OLD_MOTION), articleId: 'ART-OLD', bundleSha256: null, ...motion } } });
+  assert.equal(l.ok, true, l.message);
+  x.w(`${x.P}/${REPLACES_FILE}`, JSON.stringify(replacesRecord(l.lesson, { at: '2026-12-07T10:00:00.000Z' })));
+  return l.lesson;
+};
+
+test('Re-shoot over its own Motion lesson: publish replaces the video in place (same Drive file) in the article the shared script names NOW, with the same lesson sentence', async (t) => {
+  // The lesson was published as Motion with article ART-OLD, then repointed to ART1 (the live one) in the shared script.
+  const x = world(t, { library: { Demo: MOTION_SHARED() }, spec: { output: 'video' } });
+  x.put('FILE1', OLD_MOTION);
+  const mp4 = x.render(); const lesson = linkOwn(x);
+  assert.deepEqual([lesson.engine, lesson.pylonArticleId], ['motion', 'ART1']);
+  const st = await x.pub.status('Demo');
+  assert.deepEqual(st.refusals, [], JSON.stringify(st.refusals));
+  assert.deepEqual(st.confirm.map((c) => c.code), ['replaces_lesson', 'replaces_published_video', 'replaces_article_video']);
+  assert.equal(st.confirm[0].message, LESSON_SENTENCE);
+  assert.deepEqual([st.plan.drive, st.plan.driveFileId, st.plan.article, st.plan.articleId], ['replace', 'FILE1', 'swap', 'ART1']);
+  const { after } = await x.go();
+  assert.equal(after.job.status, 'published', after.job.error);
+  assert.deepEqual([x.files.size, x.files.get('FILE1').revisions.length, md5(x.files.get('FILE1').revisions.at(-1).content)], [1, 2, mp4.md5]);
+  assert.equal(x.calls.filter((c) => c[0] === 'uploadVideo' || c[0] === 'createArticle').length, 0, 'nothing new is created');
+  assert.deepEqual([x.basePylon.patches.length, x.basePylon.patches[0].publish, x.basePylon.article.is_published, x.made.size], [1, true, true, 0]);
+  assert.equal(x.basePylon.patches[0].bodyHtml.replace(/new-1\.mp4\?a=1&(amp;)?b=2/, 'old%20video.mp4'), ARTICLE_BODY, 'only the video changed');
+  const lib = x.lib.get('Demo');
+  assert.deepEqual([lib.engine, lib.driveVideoId, lib.pylonArticleId], ['motion', 'FILE1', 'ART1']);
+  const b = readMotionBaseline(x.root, 'Demo');
+  assert.deepEqual([b.drive.fileId, b.pylon.articleId], ['FILE1', 'ART1']);
+  assert.equal(after.published.article.live, true, 'live is read from the repointed article');
+});
+
+test('Re-shoot over its own Motion lesson refuses: Drive changed since that publish, a teammate shared another version, the Drive video or article is gone, or the lesson moved', async (t) => {
+  const changed = world(t, { library: { Demo: MOTION_SHARED() } }); changed.put('FILE1', Buffer.from('someone-else')); changed.render(); linkOwn(changed);
+  assert.deepEqual(await codes(changed), ['drive_changed']);
+  const team = world(t, { library: { Demo: MOTION_SHARED() } }); team.put('FILE1', OLD_MOTION); team.render(); linkOwn(team, { motion: { bundleSha256: 'a'.repeat(64) } });
+  await team.store.putManifest('Demo', { contentSha256: 'b'.repeat(64), savedBy: 'benhuber', savedAt: '2026-12-07T11:00:00Z' });
+  assert.ok((await codes(team)).includes('teammate_edits'));
+  const gone = world(t, { library: { Demo: MOTION_SHARED() } }); gone.render(); linkOwn(gone);
+  assert.deepEqual(await codes(gone), ['lesson_video_missing']);
+  const noArticle = world(t, { library: { Demo: MOTION_SHARED() }, pylon: { id: 'ART9' } }); noArticle.put('FILE1', OLD_MOTION); noArticle.render(); linkOwn(noArticle);
+  assert.deepEqual(await codes(noArticle), ['lesson_article_missing']);
+  const moved = world(t, { library: { Demo: MOTION_SHARED() } }); moved.put('FILE1', OLD_MOTION); moved.render(); linkOwn(moved);
+  moved.lib.get('Demo').pylonArticleId = 'ART2';
+  assert.ok((await codes(moved)).includes('lesson_moved'));
+  for (const w of [changed, team, gone, noArticle, moved]) { assert.equal(w.calls.length, 0); assert.equal(w.basePylon.patches.length, 0); }
+  // the same service checks the review asks when linking / saving
+  const ok = world(t, { library: { Demo: MOTION_SHARED() } }); ok.put('FILE1', OLD_MOTION);
+  const lesson = lessonFromScript('Demo', MOTION_SHARED(), { motion: { ok: true, motion: { publishId: 'old-publish', driveFileId: 'FILE1', driveMd5: md5(OLD_MOTION), bundleSha256: null } } }).lesson;
+  assert.deepEqual(await ok.pub.checkMotionLesson('Demo', lesson), { ok: true });
+  ok.put('FILE1', Buffer.from('replaced'));
+  assert.equal((await ok.pub.checkMotionLesson('Demo', lesson)).code, 'drive_changed');
+  assert.equal((await ok.pub.checkMotionLesson('Demo', { ...lesson, driveVideoId: 'NOPE' })).code, 'lesson_video_missing');
+  ok.put('FILE1', OLD_MOTION);
+  assert.equal((await ok.pub.checkMotionLesson('Demo', { ...lesson, pylonArticleId: 'ART9' })).code, 'lesson_article_missing');
+  await ok.store.putManifest('Demo', { contentSha256: 'c'.repeat(64), savedBy: 'benhuber' });
+  const tm = await ok.pub.checkMotionLesson('Demo', lesson);
+  assert.equal(tm.code, 'teammate_edits'); assert.match(tm.message, /benhuber saved a different version/);
+});
+
+test('Studio reads "live" from the article the shared script names now (a repointed lesson), else from the baseline', async (t) => {
+  const x = world(t, { library: { Demo: MOTION_SHARED({ pylonArticleId: 'ART1' }) } });
+  const mp4 = x.render();
+  x.w(`${x.P}/baseline.json`, JSON.stringify({ schema: 1, engine: 'motion', name: 'Demo', status: 'live', publishId: '11111111-1111-4111-8111-111111111111', publishedAt: '2026-12-01T09:00:00.000Z',
+    mp4: { sha256: mp4.sha256 }, drive: { fileId: 'FILE1', md5: mp4.md5 }, pylon: { articleId: 'ART-OLD', mode: 'video_src' } }));
+  assert.equal((await x.pub.status('Demo', { light: true })).published.article.live, true, 'ART1 (published) is the article now');
+  const y = world(t, { library: { Demo: MOTION_SHARED({ pylonArticleId: undefined }) } });
+  const m2 = y.render();
+  y.w(`${y.P}/baseline.json`, JSON.stringify({ schema: 1, engine: 'motion', name: 'Demo', status: 'live', publishId: '11111111-1111-4111-8111-111111111111', publishedAt: '2026-12-01T09:00:00.000Z',
+    mp4: { sha256: m2.sha256 }, drive: { fileId: 'FILE1', md5: m2.md5 }, pylon: { articleId: 'ART1', mode: 'video_src' } }));
+  y.basePylon.article.is_published = false;
+  assert.equal((await y.pub.status('Demo', { light: true })).published.article.live, false, 'no article in the shared script: the baseline one');
+});

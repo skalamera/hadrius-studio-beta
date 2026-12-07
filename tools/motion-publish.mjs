@@ -264,11 +264,14 @@ export function createMotionPublisher(deps) {
     // "Replace lesson" (tools/motion-replace.mjs): until its first publish, a project linked to a classic lesson replaces
     // exactly the Drive video and Pylon article recorded when the owner linked it. Nothing is looked up by title and
     // nothing is created: a lesson that moved, a missing video or a missing article stops the publish.
+    // A re-shoot of the lesson's OWN published Motion video (lesson.engine 'motion') is the same in-place replace; its
+    // published project was moved aside on Save, and the ids are the lesson's current ones from the shared script.
     const lesson = english && !p.baseline ? p.replaces : null;
+    const ownMotion = lesson?.engine === 'motion';
     if (lesson) {
       const lessonTitle = lesson.title || name;
       const moved = (cur, was) => !!cur && cur !== was;
-      if (shared?.script?.engine === 'motion') no('lesson_is_motion', `"${lessonTitle}" is already a Motion video in the shared library (someone published one). Open it from the Library instead.`);
+      if (shared?.script?.engine === 'motion' && !ownMotion) no('lesson_is_motion', `"${lessonTitle}" is already a Motion video in the shared library (someone published one). Open it from the Library instead.`);
       else if (moved(ids?.driveVideoId, lesson.driveVideoId) || moved(ids?.pylonArticleId, lesson.pylonArticleId || null))
         no('lesson_moved', `The lesson "${lessonTitle}" now points at a different Google Drive video or Pylon article than when this draft was linked to it, so it was not replaced. Nothing was changed.`);
       base.replaces = replacesSummary(lesson);
@@ -300,6 +303,7 @@ export function createMotionPublisher(deps) {
     }
     if (live && base.review && live.md5Checksum === base.review.md5) no('already_on_drive', 'This exact video is already the one on Google Drive.');
     else if (live && p.baseline?.drive?.fileId === live.id && live.md5Checksum !== p.baseline.drive.md5) no('drive_changed', 'The video on Google Drive is not the one this project last published: someone replaced it since. Open the video again before publishing over it.');
+    else if (live && ownMotion && lesson.motion?.driveMd5 && live.md5Checksum !== lesson.motion.driveMd5) no('drive_changed', `The video on Google Drive is not the one "${lesson.title || name}" last published as Motion: someone replaced it since. Nothing was changed.`);
     if (lesson) confirm.unshift({ code: 'replaces_lesson', message: lesson.pylonArticleId
       ? `This replaces the published lesson "${lesson.title || name}" (same Drive link, same Pylon article).`
       : `This replaces the published lesson "${lesson.title || name}" (same Drive link; the lesson has no Pylon article).` });
@@ -307,7 +311,9 @@ export function createMotionPublisher(deps) {
     const livePermissions = live ? await drive.listPermissions(live.id).catch(hold('drive_unreadable', 'The sharing of the video on Google Drive')) : [];
     if (livePermissions === undefined) return base;
     // A linked lesson's article always gets the new video (whatever the draft's output setting), and only that article.
-    const wantsArticle = english && (lesson ? !!lesson.pylonArticleId : p.spec.output === 'video+article');
+    // A video published before with an article (baseline.pylon) keeps updating the article the shared script names NOW
+    // (it may have been repointed to another article since), so the article never keeps showing an older video.
+    const wantsArticle = english && (lesson ? !!lesson.pylonArticleId : (p.spec.output === 'video+article' || !!(p.baseline?.pylon?.articleId && ids?.pylonArticleId)));
     let swap = null, prepared = null;
     if (wantsArticle) {
       const py = await pylonConnected().catch((e) => ({ connected: false, detail: String(e?.message || e) }));
@@ -334,7 +340,10 @@ export function createMotionPublisher(deps) {
     if (!english) notices.push('Spanish videos are published as a video only: no Pylon article and no Academy sheet link.');
     const head = await store.head(name).catch(hold('bundle_unreadable', 'The shared project on Google Drive'));
     if (head === undefined) return base;
-    if (head && head.manifest?.contentSha256 !== p.bundle?.contentSha256) confirm.push({ code: 'overwrite_bundle', message: `${head.manifest?.savedBy || 'Someone'} saved a different version of this project for the team${head.manifest?.savedAt ? ` (${head.manifest.savedAt})` : ''}. Publishing replaces it with yours; theirs is kept on Google Drive.` });
+    if (head && ownMotion) {
+      // The shared project of the published version this re-shoot replaces is expected; anything else is a teammate's.
+      if (head.manifest?.contentSha256 !== lesson.motion?.bundleSha256) no('teammate_edits', `${head.manifest?.savedBy || 'Someone'} saved a different version of "${lesson.title || name}" for the team${head.manifest?.savedAt ? ` (${head.manifest.savedAt})` : ''} since it was last published here. Open it from the Library and publish or discard that version first. Nothing was changed.`);
+    } else if (head && head.manifest?.contentSha256 !== p.bundle?.contentSha256) confirm.push({ code: 'overwrite_bundle', message: `${head.manifest?.savedBy || 'Someone'} saved a different version of this project for the team${head.manifest?.savedAt ? ` (${head.manifest.savedAt})` : ''}. Publishing replaces it with yours; theirs is kept on Google Drive.` });
     const plan = { title, module, language: lang, output: wantsArticle ? 'video+article' : 'video', drive: live ? 'replace' : 'create', driveTitle, driveFileId: live?.id || null,
       ...(lesson ? { replaces: replacesSummary(lesson) } : {}),
       article: !wantsArticle ? 'none' : !swap ? 'create' : swap.plan.mode === 'drive_link' ? 'unchanged' : 'swap', articleId: swap?.article.id || null,
@@ -696,8 +705,21 @@ export function createMotionPublisher(deps) {
   // Studio uploads the video and creates or updates the Pylon article as a DRAFT; the article goes live only when someone
   // publishes it in Pylon. The light status says which (one Pylon read per article, cached 60 s; unknown on any error).
   const articleLive = new Map();
+  // The article whose state is "live": the one the shared script names NOW (a lesson can be repointed to another
+  // article after its publish), else the one the baseline recorded. One library read per video, cached 60 s.
+  const sharedArticle = new Map();
+  async function currentArticleId(p) {
+    const recorded = p?.baseline?.pylon?.articleId || null;
+    if (!recorded || !library?.get || p.spec?.language === 'es') return recorded;
+    const hit = sharedArticle.get(p.name);
+    if (hit && Date.now() - hit.at < 60000) return hit.id;
+    let id = recorded;
+    try { const cur = (await library.get(p.name))?.script?.pylonArticleId; if (typeof cur === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(cur)) id = cur; } catch { id = recorded; }
+    sharedArticle.set(p.name, { at: Date.now(), id });
+    return id;
+  }
   async function pylonLive(p) {
-    const id = p?.baseline?.pylon?.articleId;
+    const id = await currentArticleId(p);
     if (!id || !pylon?.getArticle) return null;
     const hit = articleLive.get(id);
     if (hit && Date.now() - hit.at < (hit.live === false ? 30000 : 60000)) return hit.live;
@@ -722,6 +744,33 @@ export function createMotionPublisher(deps) {
       article: manifest ? { mode: manifest.value.article.mode, template: manifest.value.article.template, sha256: manifest.value.article.sha256, preparedAt: f.prepared?.preparedAt || null, model: f.prepared?.modelEvidence || null } : null,
       script: manifest ? { before: f.shared?.script || null, after: f.script } : null,
       published: f.published, interrupted: readInterrupted(name), job: publicJob(name) };
+  }
+
+  // Re-shoot over the lesson's own published Motion video (tools/motion-replace.mjs ownMotionLesson; asked by the review
+  // when linking and on Save): what only the services can tell. Reads only. -> { ok: true } | { ok: false, code, message }
+  async function checkMotionLesson(name, lesson) {
+    assertMotionName(name);
+    const title = lesson?.title || name, m = lesson?.motion || {};
+    const fail = (code, message) => ({ ok: false, code, message: `${message} Nothing was changed.` });
+    const unreadable = (what) => (e) => { throw Object.assign(new Error(`${what} could not be read (${String(e?.message || e).slice(0, 160)})`), { unreadable: true }); };
+    try {
+      const interrupted = readInterrupted(name);
+      if (interrupted.length) return fail('recovery_required', `An earlier publish of "${title}" did not finish (${interrupted.map((i) => i.status).join(', ')}). Undo it in the Editor first.`);
+      const head = await store.head(name).catch(unreadable('The shared project on Google Drive'));
+      if (head && head.manifest?.contentSha256 !== m.bundleSha256) return fail('teammate_edits', `${head.manifest?.savedBy || 'Someone'} saved a different version of "${title}" for the team${head.manifest?.savedAt ? ` (${head.manifest.savedAt})` : ''} that is not the one published from this Mac. Open it from the Library and publish or discard that version first.`);
+      let live = null;
+      try { live = await drive.getFile(lesson.driveVideoId); } catch (e) { if (!/\b404\b|not found/i.test(String(e?.message || e))) unreadable('The video on Google Drive')(e); }
+      if (!live || live.trashed) return fail('lesson_video_missing', `The Google Drive video of the lesson "${title}" is gone${live?.trashed ? ' (in the trash)' : ''}, so it cannot be replaced in place.`);
+      if (m.driveMd5 && live.md5Checksum !== m.driveMd5) return fail('drive_changed', `The video on Google Drive is not the one "${title}" last published as Motion: someone replaced it since.`);
+      if (lesson.pylonArticleId) {
+        const article = await pylon.getArticle(lesson.pylonArticleId).catch(unreadable('The Pylon article'));
+        if (!article) return fail('lesson_article_missing', `The Pylon article of the lesson "${title}" is gone, so its video cannot be swapped.`);
+      }
+      return { ok: true };
+    } catch (e) {
+      if (e?.unreadable) return { ok: false, code: 'lesson_unreadable', message: `${e.message}. Nothing was changed; try again in a moment.` };
+      throw e;
+    }
   }
 
   const stop = (error, extra = {}) => ({ code: 409, body: { ok: false, error: `${error} Nothing was published.`, ...extra } });
@@ -1017,5 +1066,5 @@ export function createMotionPublisher(deps) {
       return true;
     }
   }
-  return { handle, owns, preflight, status, prepare, publish, unpublish, publishCertified, promoteCertified, undoCertified, job: publicJob };
+  return { handle, owns, preflight, status, prepare, publish, unpublish, checkMotionLesson, publishCertified, promoteCertified, undoCertified, job: publicJob };
 }

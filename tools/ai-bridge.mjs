@@ -2308,6 +2308,9 @@ const motionReview = createMotionReview({
   nameExists: (name) => fs.existsSync(path.join(REPO_ROOT, 'scripts', `${name}.script.json`)),
   getLesson: async (name) => (await motionLibraryGet(name))?.script || motionSavedScript(name),
   lessons: () => localLessons(REPO_ROOT),
+  // Re-shoot over a lesson's own published Motion video: the publisher's read-only service checks (motionPublish is
+  // declared further down and only called per request).
+  checkMotionLesson: (name, lesson) => motionPublish.checkMotionLesson(name, lesson),
 });
 // M4 Edit tab (tools/motion-open.mjs): GET/POST /motion/open and GET/POST /motion/:id/revoice-all, sharing the one studio
 // gate and the one review writer. Opening reads the saved script from the shared library first WITHOUT the /library route

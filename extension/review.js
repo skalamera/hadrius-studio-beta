@@ -603,7 +603,7 @@
       q('titleText').disabled = q('kicker').disabled = !title || saving;
       const name = st.spec.name || id;
       // A draft linked to the lesson it replaces (GET .replaces, tools/motion-replace.mjs) keeps that lesson's name.
-      q('nameHint').textContent = draft ? (st.replaces?.name === name ? `Saves on this Mac as ${name}, replacing the lesson “${st.replaces.title || name}”.`
+      q('nameHint').textContent = draft ? (st.replaces?.name === name ? (st.replaces.engine === 'motion' ? `Saves on this Mac as ${name}, replacing the current Motion video of “${st.replaces.title || name}” (kept aside, can be restored).` : `Saves on this Mac as ${name}, replacing the lesson “${st.replaces.title || name}”.`)
         : st.spec.language && st.spec.language !== 'en'
           ? `Saves on this Mac as ${name}.` : `Saves on this Mac as ${name}. Change the title to save it under another name.`) : `Saved on this Mac as ${id}.`;
       q('nameError').hidden = !nameError; q('nameError').textContent = nameError;

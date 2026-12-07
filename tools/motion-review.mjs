@@ -25,7 +25,7 @@ import { spawn, execFile } from 'node:child_process';
 import { stepKey, sourceHash, titleHash } from './translation.mjs';
 import { specVersion, validateSpecEdit, narrationEdits, applyTake } from './motion-spec.mjs';
 import { recordSpend, DRAFT_ID, draftsDir } from './motion-build.mjs';
-import { readReplaces, writeReplaces, removeReplaces, resolveLesson, replacesRecord, replacesSummary, suggestLesson, localMotionCopy, supersededPath, supersededFolder, SUPERSEDED_FILE } from './motion-replace.mjs';
+import { readReplaces, writeReplaces, removeReplaces, resolveLesson, replacesRecord, replacesSummary, suggestLesson, localMotionCopy, ownMotionLesson, reshootSentence, supersededPath, supersededFolder, SUPERSEDED_FILE } from './motion-replace.mjs';
 
 export const HISTORY_LIMIT = 30;
 const OPERATIONS_LIMIT = 300;
@@ -305,6 +305,11 @@ export function createMotionReview(deps) {
   // [{name,title,engine}] for the suggestion. Without getLesson a draft cannot be linked (the route says so).
   const getLesson = deps.getLesson || null;
   const lessons = deps.lessons || (() => []);
+  // Re-shoot over the lesson's OWN published Motion video: checkMotionLesson(name, lesson) -> {ok} | {ok:false, code,
+  // message} asks the services (shared project bundle, Drive file + md5, Pylon article; the publisher implements it).
+  // Without it a published Motion lesson cannot be linked.
+  const checkMotionLesson = deps.checkMotionLesson || null;
+  const ownMotion = (name) => ownMotionLesson(REPO_ROOT, name, { whoami: author });
   const safeName = deps.safeName || safeFolderName;
   const now = deps.now || (() => new Date().toISOString());
   const author = typeof deps.whoami === 'function' ? deps.whoami : () => deps.whoami || null;
@@ -377,7 +382,8 @@ export function createMotionReview(deps) {
       replaces: linkedView(readReplaces(dir, p.spec.name)),
     };
   }
-  const linkedView = (r) => (r ? { ...replacesSummary(r), module: r.module || '', driveVideoUrl: r.driveVideoUrl || null, pylonArticleUrl: r.pylonArticleUrl || null, linkedAt: r.linkedAt || null, linkedBy: r.linkedBy || null } : null);
+  const linkedView = (r) => (r ? { ...replacesSummary(r), module: r.module || '', driveVideoUrl: r.driveVideoUrl || null, pylonArticleUrl: r.pylonArticleUrl || null, linkedAt: r.linkedAt || null, linkedBy: r.linkedBy || null,
+    ...(r.engine === 'motion' ? { engine: 'motion', reshoot: { sentence: reshootSentence(r.title || r.name), publishedAt: r.motion?.publishedAt || null, publishedBy: r.motion?.publishedBy || null } } : {}) } : null);
   const ok = (id, extra = {}) => ({ status: 200, body: { ...view(id), ...extra } });
 
   // ---- the shared guarded-mutation wrapper ----
@@ -745,7 +751,9 @@ export function createMotionReview(deps) {
   function nameProblem(name, draftDir = null) {
     if (typeof name !== 'string' || !SAVED_NAME.test(name) || name.includes('..') || DRAFT_ID.test(name)) return 'Nothing was saved: the video name cannot be used as a folder name.';
     if (/^(chat|drafts|fonts|open)$/i.test(name)) return `Nothing was saved: ${name} is a name Studio keeps for itself. Give the video another title.`;   // /motion/<name> routes
-    if (draftDir && readReplaces(draftDir, name)) {
+    const linkedTo = draftDir ? readReplaces(draftDir, name) : null;
+    if (linkedTo?.engine === 'motion') return ownMotionProblem(name, linkedTo);
+    if (linkedTo) {
       // An older conversion of the lesson's classic render (old screenshots, never published as Motion) is set aside
       // on Save (promote); a real Motion project of that name never is.
       const copy = localMotionCopy(REPO_ROOT, name, { whoami: author });
@@ -754,6 +762,16 @@ export function createMotionReview(deps) {
     if (fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', name)) || fs.existsSync(path.join(REPO_ROOT, 'out', name)) || nameExists(name)) {
       return `Nothing was saved: a video named ${name} already exists on this Mac. Nothing was overwritten.`;
     }
+    return null;
+  }
+  // A re-shoot linked to the lesson's own published Motion video: the project of that name must still be THAT published
+  // version (same publish), with no unfinished publish and no teammate's unpublished edits. Its absence is fine.
+  function ownMotionProblem(name, linked) {
+    if (!fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', name))) return null;
+    const own = ownMotion(name), title = linked.title || name;
+    if (!own) return `Nothing was saved: the Motion video named ${name} on this Mac is no longer the published version this re-shoot was linked to. Nothing was overwritten.`;
+    if (!own.ok) return `Nothing was saved: ${own.message.replace(/<title>/g, title).replace(/ Nothing was linked\.$/, '')} Nothing was overwritten.`;
+    if (linked.motion?.publishId && own.motion.publishId !== linked.motion.publishId) return `Nothing was saved: "${title}" was published again after this re-shoot was linked to it. Link it again so the newest version is the one kept aside. Nothing was overwritten.`;
     return null;
   }
   function finishPromotionIfDone(draftId, target, operationId) {
@@ -790,7 +808,16 @@ export function createMotionReview(deps) {
     // never deleted, under the lesson's own reservation, and the receipts name where it went.
     let aside = null, hold = null;
     const linked = readReplaces(src, name);
-    if (linked && fs.existsSync(dest)) {
+    if (linked && fs.existsSync(dest) && linked.engine === 'motion') {
+      // Re-shoot over its own published Motion video: the published project is moved aside (kept, restorable).
+      const why = ownMotionProblem(name, linked);
+      if (why) throw new Error(why.replace(/^Nothing was saved: /, '').replace(/ Nothing was overwritten\.$/, ''));
+      try { hold = studio.reserve(name, 'supersede'); }
+      catch (e) { if (e?.code === 'BUSY') throw new Error(`the current Motion video of ${name} is busy (${e.held}); try again when that finishes`); throw e; }
+      const own = ownMotion(name).motion, at = now();
+      aside = { ...supersededPath(REPO_ROOT, name, at), how: 'published', at, kind: 'published-motion', motion: own };
+      rec = { ...rec, supersedes: { name, path: aside.rel, how: 'published', publishId: own.publishId, publishedAt: own.publishedAt, at } };
+    } else if (linked && fs.existsSync(dest)) {
       const copy = localMotionCopy(REPO_ROOT, name, { whoami: author });
       if (!copy?.replaceable) throw new Error(`a Motion video named ${name} already exists on this Mac${copy?.why ? ` (${copy.why})` : ''}`);
       try { hold = studio.reserve(name, 'supersede'); }
@@ -824,8 +851,12 @@ export function createMotionReview(deps) {
         fs.mkdirSync(path.dirname(aside.abs), { recursive: true });
         fs.renameSync(dest, aside.abs);
         try {
-          put(path.join(aside.abs, SUPERSEDED_FILE), { schema: 1, name, kind: 'converted-copy', how: aside.how, convertedAt: aside.convertedAt, supersededAt: aside.at,
-            by: author() || null, replacedBy: { draftId, operationId }, lesson: replacesSummary(linked) });
+          put(path.join(aside.abs, SUPERSEDED_FILE), aside.kind === 'published-motion'
+            ? { schema: 1, name, kind: 'published-motion', how: 'published', publishId: aside.motion.publishId, publishedAt: aside.motion.publishedAt, publishedBy: aside.motion.publishedBy,
+              driveFileId: aside.motion.driveFileId, driveMd5: aside.motion.driveMd5, articleId: aside.motion.articleId, supersededAt: aside.at,
+              by: author() || null, replacedBy: { draftId, operationId }, lesson: replacesSummary(linked) }
+            : { schema: 1, name, kind: 'converted-copy', how: aside.how, convertedAt: aside.convertedAt, supersededAt: aside.at,
+              by: author() || null, replacedBy: { draftId, operationId }, lesson: replacesSummary(linked) });
           fs.renameSync(staging, dest);
         } catch (e) {                                                      // put the older copy back exactly where it was
           if (!fs.existsSync(dest)) { fs.rmSync(path.join(aside.abs, SUPERSEDED_FILE), { force: true }); fs.renameSync(aside.abs, dest); }
@@ -854,7 +885,14 @@ export function createMotionReview(deps) {
       if (draft) { const problem = nameProblem(name, dir); if (problem) return fail(409, 'name_taken', problem); }
       else if (name !== id) return fail(409, 'invalid_edit', 'Nothing was saved: the video name does not match its folder.');
       const linked = draft ? readReplaces(dir, name) : null;
-      if (linked && studio.held(name)) return fail(409, 'project_busy', `Nothing was saved: the older converted copy of ${name} on this Mac is busy (${studio.held(name)}). Try again when that finishes.`);
+      if (linked && studio.held(name)) return fail(409, 'project_busy', `Nothing was saved: the ${linked.engine === 'motion' ? 'current Motion video' : 'older converted copy'} of ${name} on this Mac is busy (${studio.held(name)}). Try again when that finishes.`);
+      if (linked?.engine === 'motion' && fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', name))) {
+        // The published version is about to go aside: ask the services again (teammate's shared version, Drive, Pylon).
+        if (!checkMotionLesson) return fail(409, 'unavailable', 'Nothing was saved: re-shooting a published Motion video is not available on this Mac.');
+        let c;
+        try { c = await checkMotionLesson(name, linked); } catch (e) { c = { ok: false, code: 'lesson_unreadable', message: `The lesson could not be checked (${String(e?.message || e).slice(0, 160)}). Try again in a moment.` }; }
+        if (!c?.ok) return fail(409, c?.code || 'lesson_unreadable', `Nothing was saved: ${String(c?.message || 'the lesson could not be checked.').replace(/ Nothing was (linked|changed)\.$/, '')} Nothing was overwritten.`);
+      }
       const rec = { kind: 'save', hash, status: 'started', at: now(), revision: cur.revision, version: cur.version, ...(draft ? { target: name } : {}), ...(linked ? { replaces: replacesSummary(linked) } : {}) };
       writeMeta(dir, withReceipt(cur.meta, operationId, rec));
       keep();
@@ -912,12 +950,19 @@ export function createMotionReview(deps) {
     if (draft && english && !linked) {
       let list = [];
       try { list = lessons() || []; } catch { list = []; }
-      const s = suggestLesson({ title, name: p.spec.name }, list);
-      const copy = s ? localMotionCopy(REPO_ROOT, s.name, { whoami: author }) : null;
-      if (s && (!copy || copy.replaceable)) suggestion = copy ? { ...s, supersedes: supersedeView(copy) } : s;
+      const s = suggestLesson({ title, name: p.spec.name }, list, { motionOk: (n) => !!checkMotionLesson && ownMotion(n)?.ok === true });
+      if (s?.engine === 'motion') suggestion = { ...s, reshoot: { sentence: reshootSentence(s.title) } };
+      else {
+        const copy = s ? localMotionCopy(REPO_ROOT, s.name, { whoami: author }) : null;
+        if (s && (!copy || copy.replaceable)) suggestion = copy ? { ...s, supersedes: supersedeView(copy) } : s;
+      }
     }
     const linkedOut = linkedView(linked);
-    if (linkedOut && draft) {
+    if (linkedOut && draft && linked.engine === 'motion') {
+      const why = ownMotionProblem(linked.name, linked);
+      linkedOut.supersedes = why ? { replaceable: false, why, sentence: why.replace(/^Nothing was saved: /, 'This draft cannot be saved yet: ') }
+        : fs.existsSync(path.join(REPO_ROOT, 'out', '_motion', linked.name)) ? { replaceable: true, how: 'published', sentence: RESHOOT_ASIDE_SENTENCE } : null;
+    } else if (linkedOut && draft) {
       const copy = localMotionCopy(REPO_ROOT, linked.name, { whoami: author });
       if (copy) linkedOut.supersedes = copy.replaceable ? supersedeView(copy) : { replaceable: false, why: copy.why, sentence: `A Motion video named ${linked.name} is already on this Mac (${copy.why}), so this draft cannot be saved under the lesson's name.` };
     }
@@ -925,6 +970,7 @@ export function createMotionReview(deps) {
       ...(draft ? {} : { superseded: supersededView(id, dir, p.meta) }) };
   }
   const SUPERSEDE_SENTENCE = 'An older converted copy of this lesson (old screenshots) will be kept aside and replaced.';
+  const RESHOOT_ASIDE_SENTENCE = 'On Save, the current Motion video is moved aside (kept, not deleted) and can be put back until this re-shoot is published.';
   const supersedeView = (copy) => ({ replaceable: true, how: copy.how, convertedAt: copy.at, sentence: SUPERSEDE_SENTENCE });
   // The older copy a saved project's Save set aside (its newest save receipt with `supersedes`), and whether it can go back.
   function lastSuperseded(meta) {
@@ -941,8 +987,10 @@ export function createMotionReview(deps) {
     const s = lastSuperseded(meta);
     if (!s) return null;
     const why = restoreProblem(id, dir, s);
+    const published = s.how === 'published';
     return { path: s.path, how: s.how || null, convertedAt: s.convertedAt || null, at: s.at || null, canRestore: !why, why: why || null,
-      sentence: 'An older converted copy of this lesson (old screenshots) was kept aside when this video was saved.' };
+      ...(published ? { publishId: s.publishId || null, publishedAt: s.publishedAt || null } : {}),
+      sentence: published ? 'The previously published Motion video of this lesson was kept aside when this re-shoot was saved.' : 'An older converted copy of this lesson (old screenshots) was kept aside when this video was saved.' };
   }
   // ---- POST /motion/:name/superseded/restore : Undo the take-over (puts the older converted copy back) ----
   // { revision, version, operationId } of the saved project. Only before it is published. Nothing is deleted: this
@@ -989,11 +1037,19 @@ export function createMotionReview(deps) {
         lastError.delete(id);
         return ok(id, { changed: true });
       }
-      const r = await resolveLesson(want, { getScript: getLesson });
+      const r = await resolveLesson(want, { getScript: getLesson, ownMotion: checkMotionLesson ? () => ownMotion(want) : null });
       if (!r.ok) return fail(409, r.code, r.message);
-      // An older conversion of the classic render (never published as Motion) may be taken over: Save sets it aside.
-      const copy = localMotionCopy(REPO_ROOT, want, { whoami: author });
-      if (copy && !copy.replaceable) return fail(409, 'lesson_is_motion', `A Motion version of "${r.lesson.title}" is already on this Mac (${copy.why}). Open it in the Editor instead. Nothing was linked.`);
+      if (r.lesson.engine === 'motion') {
+        // Re-shoot over its own published Motion video: the services must agree too (no teammate's newer shared
+        // version, the Drive file is there and unchanged since that publish, the Pylon article is there).
+        let c;
+        try { c = await checkMotionLesson(want, r.lesson); } catch (e) { c = { ok: false, code: 'lesson_unreadable', message: `The lesson could not be checked (${String(e?.message || e).slice(0, 160)}). Nothing was linked; try again in a moment.` }; }
+        if (!c?.ok) return fail(409, c?.code || 'lesson_unreadable', /Nothing was linked/.test(String(c?.message)) ? c.message : `${String(c?.message || 'The lesson could not be checked.').replace(/ Nothing was changed\.$/, '')} Nothing was linked.`);
+      } else {
+        // An older conversion of the classic render (never published as Motion) may be taken over: Save sets it aside.
+        const copy = localMotionCopy(REPO_ROOT, want, { whoami: author });
+        if (copy && !copy.replaceable) return fail(409, 'lesson_is_motion', `A Motion version of "${r.lesson.title}" is already on this Mac (${copy.why}). Open it in the Editor instead. Nothing was linked.`);
+      }
       const record = replacesRecord(r.lesson, { at: now(), by: author() });
       writeReplaces(dir, record, put);                                     // inert until the draft carries the lesson's name
       if (cur.spec.name === want) writeMeta(dir, withReceipt(cur.meta, operationId, receipt('replaces', hash, { replaces: replacesSummary(record) })));

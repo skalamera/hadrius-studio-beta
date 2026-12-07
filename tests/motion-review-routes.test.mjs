@@ -99,7 +99,7 @@ async function app(t, over = {}) {
     duration: async () => { if (state.durationFails) throw new Error('no duration'); return 2.5; },
     verifyRender: async (f) => { verified.push(f); return { ok: true, duration: 9 }; },
     imageSize: () => ({ width: 1600, height: 900 }), nameExists: over.nameExists || (() => false), ...(over.whoami ? { whoami: over.whoami } : {}),
-    ...(over.getLesson ? { getLesson: over.getLesson } : {}), ...(over.lessons ? { lessons: over.lessons } : {}) });
+    ...(over.getLesson ? { getLesson: over.getLesson } : {}), ...(over.lessons ? { lessons: over.lessons } : {}), ...(over.checkMotionLesson ? { checkMotionLesson: over.checkMotionLesson } : {}) });
   const server = http.createServer(async (req, res) => { const u = new URL(req.url, 'http://x'); if (await review.handle(req, res, u)) return; studio.handle(req, res, u); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(async () => { await new Promise((r) => server.close(r)); fs.rmSync(root, { recursive: true, force: true }); });
@@ -998,4 +998,109 @@ test('applyLineTake: no take before -> max(voice delay + take + 1.9, the slide\'
   const voiced = { id: 's', narration: 'New.', audio: 'old.mp3', audioDur: 2, audioText: 'Old.', dur: 8 };
   assert.equal(applyLineTake(voiced, { audio: 'b.mp3', audioDur: 3 }).dur, 9, 'an existing take: length moves by the difference');
   assert.deepEqual([applyLineTake({ ...voiced }, null).dur, applyLineTake({ ...voiced }, null).audio], [6, null]);
+});
+
+// ---------------------------------------------------------------- Re-shoot over the lesson's OWN published Motion video
+// A fresh draft may be linked to a lesson that is already a published Motion video (its project here): Save moves that
+// published project aside (kept, restorable until the re-shoot is published) and the draft takes the lesson's name.
+const RESHOOT_SENTENCE = 'This re-shoot replaces the current Motion video of "Demo lesson" (the current version is kept aside and can be restored).';
+const OWN_PUBLISH = '22222222-2222-4222-8222-222222222222';
+function publishedCopy(root, name = 'Demo', { ops = {}, journal = { startedAt: '2026-12-01T09:00:00Z', finished: { status: 'published' } }, driveFileId = '1jXXKANxlDi4LwTcUyX1C-NPOC_lFMgy1' } = {}) {
+  const dir = path.join(root, 'out/_motion', name);
+  const w = (p, data) => { fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true }); fs.writeFileSync(path.join(dir, p), typeof data === 'string' ? data : JSON.stringify(data, null, 1)); };
+  const specText = JSON.stringify({ version: 2, engine: 'motion', name, scenes: [{ id: 'title', type: 'title', title: 'Published Motion' }] }, null, 1);
+  w('spec.json', specText);
+  w('script.json', { name, title: 'Demo lesson', engine: 'motion', steps: [] });
+  w('review.json', { schema: 1, revision: 2, nextScene: 1, history: [], operations: { 'aaaaaaaa-0000-4000-8000-000000000001': { kind: 'save', status: 'done', at: '2026-12-01T08:59:00.000Z', by: 'stephen' }, ...ops } });
+  w('baseline.json', { schema: 1, engine: 'motion', name, status: 'live', publishId: OWN_PUBLISH, publishedAt: '2026-12-01T09:00:00.000Z', publishedBy: 'stephen',
+    spec: { version: specVersion(specText), sha256: crypto.createHash('sha256').update(specText).digest('hex') }, mp4: { sha256: 'f'.repeat(64) },
+    drive: { fileId: driveFileId, md5: 'ba83281cda23e1e6b9a8a5b348ceb2bc' }, pylon: { articleId: '1b35b6e7-old', mode: 'video_src' } });
+  w('bundle.json', { schema: 1, contentSha256: 'e'.repeat(64) });
+  w('drive-live.json', { schema: 1, name });
+  if (journal) w(`publish/${OWN_PUBLISH}/journal.json`, journal);
+  w('assets/slides/s01.png', 'PUBLISHED MOTION SLIDE');
+  w(`${name}.motion.mp4`, 'published motion mp4');
+  return dir;
+}
+const MOTION_LESSON = () => LESSON('Demo', { engine: 'motion', pylonArticleId: 'e20affa9-183f-4916-b2c5-74fd064e62b0' });
+
+test('Re-shoot over its own published Motion lesson: suggested, linked (card sentence), Save moves the published project aside, and Undo puts it back byte for byte', async (t) => {
+  const asked = [];
+  const a = await app(t, { nameExists: (n) => n === 'Demo', whoami: 'stephen', getLesson: async (n) => (n === 'Demo' ? MOTION_LESSON() : null),
+    lessons: () => [{ name: 'Demo', title: 'Demo lesson', engine: 'motion' }], checkMotionLesson: async (n, l) => { asked.push([n, l.engine, l.pylonArticleId, l.motion.publishId]); return { ok: true }; } });
+  const old = publishedCopy(a.root), before = tree(old);
+  let info = (await a.call('GET', '/replaces')).body;
+  assert.deepEqual([info.suggestion?.name, info.suggestion?.engine, info.suggestion?.reshoot?.sentence], ['Demo', 'motion', RESHOOT_SENTENCE]);
+  let r = await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Demo' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(asked, [['Demo', 'motion', 'e20affa9-183f-4916-b2c5-74fd064e62b0', OWN_PUBLISH]], 'the service checks ran with the lesson\'s CURRENT article id');
+  const link = JSON.parse(fs.readFileSync(path.join(a.dir, 'replaces.json'), 'utf8'));
+  assert.deepEqual([link.engine, link.pylonArticleId, link.motion.publishId, link.motion.driveMd5, link.motion.bundleSha256, link.motion.localEdits], ['motion', 'e20affa9-183f-4916-b2c5-74fd064e62b0', OWN_PUBLISH, 'ba83281cda23e1e6b9a8a5b348ceb2bc', 'e'.repeat(64), false]);
+  info = (await a.call('GET', '/replaces')).body;
+  assert.deepEqual([info.linked.engine, info.linked.reshoot.sentence, info.linked.supersedes.replaceable, info.linked.supersedes.how], ['motion', RESHOOT_SENTENCE, true, 'published']);
+  assert.deepEqual(tree(old), before, 'linking moves nothing');
+  r = await a.call('POST', '/save', await a.tokens());
+  assert.equal(r.status, 202, JSON.stringify(r.body));
+  assert.equal(asked.length, 2, 'Save asked the services again');
+  assert.equal((await a.waitSave(DRAFT)).redirect, 'Demo');
+  const [aside, ...more] = asides(a.root);
+  assert.deepEqual(more, []); assert.match(aside, /^Demo-\d{14}$/);
+  const asideDir = path.join(a.root, 'out/_motion/_superseded', aside), moved = tree(asideDir);
+  const note = JSON.parse(fs.readFileSync(path.join(asideDir, 'superseded.json'), 'utf8'));
+  delete moved['superseded.json'];
+  assert.deepEqual(moved, before, 'the published project is kept byte for byte (baseline, bundle, publish journal included)');
+  assert.deepEqual([note.kind, note.how, note.publishId, note.driveFileId, note.driveMd5, note.articleId, note.replacedBy.draftId, note.lesson.engine], ['published-motion', 'published', OWN_PUBLISH, '1jXXKANxlDi4LwTcUyX1C-NPOC_lFMgy1', 'ba83281cda23e1e6b9a8a5b348ceb2bc', '1b35b6e7-old', DRAFT, 'motion']);
+  const saved = path.join(a.root, 'out/_motion/Demo');
+  assert.equal(fs.existsSync(path.join(saved, 'baseline.json')), false, 'the re-shoot has no baseline: Publish replaces the lesson in place');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(saved, 'replaces.json'), 'utf8')).engine, 'motion');
+  const rel = `out/_motion/_superseded/${aside}`;
+  const receipt = JSON.parse(fs.readFileSync(path.join(a.root, 'out/_motion/_receipts', `${DRAFT}.json`), 'utf8'));
+  assert.deepEqual([receipt.supersedes.path, receipt.supersedes.how, receipt.supersedes.publishId, receipt.replaces.engine], [rel, 'published', OWN_PUBLISH, 'motion']);
+  info = (await a.call('GET', '/replaces', undefined, 'Demo')).body;
+  assert.deepEqual([info.superseded.path, info.superseded.canRestore, info.superseded.how, info.superseded.publishId], [rel, true, 'published', OWN_PUBLISH]);
+  assert.match(info.superseded.sentence, /previously published Motion video of this lesson was kept aside/);
+  r = await a.call('POST', '/superseded/restore', await a.tokens('Demo'), 'Demo');
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(tree(saved), before, 'the published version is back exactly as it was');
+  const back = asides(a.root);
+  assert.equal(back.length, 1); assert.match(back[0], /^Demo-\d{14}-replacement$/);
+});
+
+test('Re-shoot over its own Motion lesson refuses to link: no service check, a teammate\'s unpublished edits, an unfinished publish, Drive changed / video or article gone / teammate\'s shared version, a moved Drive file', async (t) => {
+  const cases = [
+    ['no service check', {}, {}, null, 'lesson_is_motion', /already a Motion video/],
+    ['ben edited after the publish', { ops: { 'aaaaaaaa-0000-4000-8000-000000000009': { kind: 'edit', status: 'done', at: '2026-12-02T10:00:00.000Z', by: 'ben' } } }, {}, { ok: true }, 'unpublished_edits', /ben changed the Motion video "Demo lesson" after it was last published/],
+    ['unfinished publish', { journal: { startedAt: '2026-12-01T09:00:00Z' } }, {}, { ok: true }, 'recovery_required', /did not finish \(interrupted\)/],
+    ['drive changed', {}, {}, { ok: false, code: 'drive_changed', message: 'The video on Google Drive is not the one "Demo lesson" last published as Motion: someone replaced it since. Nothing was changed.' }, 'drive_changed', /someone replaced it since\. Nothing was linked\./],
+    ['video gone', {}, {}, { ok: false, code: 'lesson_video_missing', message: 'The Google Drive video of the lesson "Demo lesson" is gone, so it cannot be replaced in place. Nothing was changed.' }, 'lesson_video_missing', /is gone/],
+    ['article gone', {}, {}, { ok: false, code: 'lesson_article_missing', message: 'The Pylon article of the lesson "Demo lesson" is gone, so its video cannot be swapped. Nothing was changed.' }, 'lesson_article_missing', /Pylon article/],
+    ['teammate shared', {}, {}, { ok: false, code: 'teammate_edits', message: 'benhuber saved a different version of "Demo lesson" for the team. Nothing was changed.' }, 'teammate_edits', /benhuber saved a different version/],
+    ['drive file moved', { driveFileId: 'SomeOtherFileId' }, {}, { ok: true }, 'lesson_moved', /different Google Drive video/],
+  ];
+  for (const [label, copyOpts, , check, code, words] of cases) {
+    const a = await app(t, { whoami: 'stephen', getLesson: async () => MOTION_LESSON(), ...(check ? { checkMotionLesson: async () => check } : {}) });
+    const d = publishedCopy(a.root, 'Demo', copyOpts), before = tree(d), draftBefore = onDisk(a.dir);
+    const r = await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Demo' });
+    assert.deepEqual([r.status, r.body.code], [409, code], `${label}: ${JSON.stringify(r.body)}`); assert.match(r.body.error, words, label);
+    assert.deepEqual(tree(d), before, label); assert.deepEqual(onDisk(a.dir), draftBefore, label);
+    assert.equal(fs.existsSync(path.join(a.dir, 'replaces.json')), false, label); assert.deepEqual(asides(a.root), [], label);
+  }
+});
+
+test('Re-shoot over its own Motion lesson is re-checked at Save: a service refusal or a newer publish since the link stops it and nothing is moved', async (t) => {
+  let answer = { ok: true };
+  const a = await app(t, { nameExists: () => true, whoami: 'stephen', getLesson: async () => MOTION_LESSON(), checkMotionLesson: async () => answer });
+  const old = publishedCopy(a.root);
+  assert.equal((await a.call('POST', '/replaces', { ...(await a.tokens()), name: 'Demo' })).status, 200);
+  const before = tree(old);
+  answer = { ok: false, code: 'drive_changed', message: 'The video on Google Drive is not the one "Demo lesson" last published as Motion: someone replaced it since. Nothing was changed.' };
+  let r = await a.call('POST', '/save', await a.tokens());
+  assert.deepEqual([r.status, r.body.code], [409, 'drive_changed']); assert.match(r.body.error, /^Nothing was saved: .*someone replaced it since\. Nothing was overwritten\.$/);
+  assert.deepEqual(tree(old), before); assert.deepEqual(asides(a.root), []); assert.equal(a.state.renders.length, 0);
+  answer = { ok: true };
+  const b = JSON.parse(fs.readFileSync(path.join(old, 'baseline.json'), 'utf8')); b.publishId = '33333333-3333-4333-8333-333333333333';
+  fs.writeFileSync(path.join(old, 'baseline.json'), JSON.stringify(b));
+  r = await a.call('POST', '/save', await a.tokens());
+  assert.deepEqual([r.status, r.body.code], [409, 'name_taken']); assert.match(r.body.error, /published again after this re-shoot was linked/);
+  assert.deepEqual(asides(a.root), []); assert.equal(a.state.renders.length, 0);
 });
