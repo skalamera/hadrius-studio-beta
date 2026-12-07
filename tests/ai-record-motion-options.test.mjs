@@ -48,7 +48,7 @@ test('the tenant fence, company switcher and sign-in guards are untouched by the
 test('a slide observer is told only after its PNG is written, and cannot break the take', () => {
   const cap = src.slice(src.indexOf('const captureSlide = async'), src.indexOf('let settledFrame = null;'));
   assert.ok(cap.indexOf('fs.writeFileSync(path.join(recordingDir, filename)') < cap.indexOf('onCapture({'));
-  assert.match(cap, /catch \(e\) \{\n\s+onLog\(`  \(slide capture warning: \$\{e\.message\}\)`\);\n\s+return;/);
+  assert.match(cap, /catch \(e\) \{\n\s+captureFails \+= 1;\n\s+onLog\(`  \(slide capture warning: \$\{e\.message\}\)`\);\n\s+return;/);   // counted: a run of failures stops the take
   assert.match(cap, /try \{ onCapture\(/);
 });
 
