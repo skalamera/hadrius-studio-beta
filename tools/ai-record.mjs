@@ -562,12 +562,21 @@ export function BRING_INTO_VIEW_FN(id) {
   const vis = () => { const r = t.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; };
   const r = t.getBoundingClientRect();
   if (r.top < 40 || r.bottom > innerHeight - 40 || r.left < 0 || r.right > innerWidth) t.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+  // Boxes a person cannot scroll that a script scrolled anyway (scrollIntoView here, or the spotlight's earlier smooth
+  // scroll): the document, <body>, and any overflow hidden/clip ancestor of the target as big as half the viewport (the
+  // app's 100vh shell wrappers). Each one left scrolled shifts the whole shell up in the screenshot.
+  const shifted = [];
   const se = document.scrollingElement || document.documentElement;
-  if (!se || (!se.scrollTop && !se.scrollLeft)) return { reset: false };
-  const top = se.scrollTop, left = se.scrollLeft;
-  se.scrollTop = 0; se.scrollLeft = 0;
+  const consider = (el) => { if (el && (el.scrollTop || el.scrollLeft) && !shifted.some((x) => x.el === el)) shifted.push({ el, top: el.scrollTop, left: el.scrollLeft }); };
+  consider(se); consider(document.body);
+  for (let p = t.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+    const cs = getComputedStyle(p);
+    if (/^(hidden|clip)$/.test(cs.overflowY) && p.clientHeight >= innerHeight / 2 && p.clientWidth >= innerWidth / 2) consider(p);
+  }
+  if (!shifted.length) return { reset: false };
+  for (const x of shifted) { x.el.scrollTop = 0; x.el.scrollLeft = 0; }
   if (!vis()) {
-    // Scroll only the target's own scroll container (never the document) to it.
+    // Scroll only the target's own scroll container (one a person can scroll) to it.
     let p = t.parentElement;
     while (p && p !== document.body && p !== document.documentElement) {
       const cs = getComputedStyle(p);
@@ -579,8 +588,8 @@ export function BRING_INTO_VIEW_FN(id) {
       p.scrollTop += (tr.top + tr.height / 2) - (pr.top + pr.height / 2);
     }
   }
-  if (!vis()) { se.scrollTop = top; se.scrollLeft = left; return { reset: false, kept: top }; }
-  return { reset: true, was: top };
+  if (!vis()) { for (const x of shifted) { x.el.scrollTop = x.top; x.el.scrollLeft = x.left; } return { reset: false, kept: shifted.length }; }
+  return { reset: true, boxes: shifted.length, was: shifted[0].top };
 }
 
 // Full fingerprint for one element (by the id assigned in SNAPSHOT_FN), matching the shape

@@ -40,6 +40,28 @@ test('a target inside the shell\'s own scroll container: the document is not lef
   assert.equal(await page.evaluate(() => document.scrollingElement.scrollTop), 0);
 });
 
+const HIDDEN_WRAPPER = `<!doctype html><html><body style="margin:0">
+  <div id="root" style="height:100vh;overflow:hidden">
+    <div id="shell" style="height:100vh;display:flex">
+      <nav style="width:200px;background:#eee">Sidebar top</nav>
+      <main style="flex:1;overflow-y:auto"><div style="height:1400px"></div><select data-kb-ai-id="t3"><option>Monthly</option></select><div style="height:120px"></div></main>
+    </div>
+    <div style="height:250px"></div>
+  </div>
+</body></html>`;
+
+test('a 100vh overflow:hidden wrapper that a script scrolled (the app\'s shell, e.g. after the spotlight\'s smooth scroll) is put back too', async (t) => {
+  const browser = await chromium.launch({ headless: true }); t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+  await page.setContent(HIDDEN_WRAPPER);
+  const old = await page.evaluate(() => { document.querySelector('[data-kb-ai-id="t3"]').scrollIntoView({ behavior: 'instant', block: 'center' }); return { root: document.querySelector('#root').scrollTop, doc: document.scrollingElement.scrollTop, shell: document.querySelector('#shell').getBoundingClientRect().top }; });
+  assert.ok(old.root > 0 && old.doc === 0 && old.shell < 0, `scrollIntoView scrolls the overflow:hidden wrapper, not the document: ${JSON.stringify(old)}`);
+  const r = await page.evaluate(BRING_INTO_VIEW_FN, 't3');
+  assert.equal(r.reset, true, JSON.stringify(r));
+  const st = await page.evaluate(() => { const b = document.querySelector('[data-kb-ai-id="t3"]').getBoundingClientRect(); return { root: document.querySelector('#root').scrollTop, shell: document.querySelector('#shell').getBoundingClientRect().top, top: b.top, bottom: b.bottom }; });
+  assert.deepEqual([st.root, st.shell], [0, 0]); assert.ok(st.top >= 0 && st.bottom <= 900, JSON.stringify(st));
+});
+
 test('a page that really scrolls as a document keeps its scroll; a missing target changes nothing', async (t) => {
   const browser = await chromium.launch({ headless: true }); t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
