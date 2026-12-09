@@ -31,7 +31,7 @@ and don't use the similarly named `pylon-webhook-service` project (that one is t
 Either in the dashboard: Vercel → webhook-service → **Settings → Environment Variables**
 (Production), or from Terminal (each command prompts for the value without showing it):
 
-    cd ~/webhook-service
+    cd ~/Documents/Projects/pylon-webhook-service
     vercel env add SLACK_STUDIO_BOT_TOKEN production
     vercel env add SLACK_STUDIO_SIGNING_SECRET production
 
@@ -52,7 +52,7 @@ Then restart the bridge (Studio panel → Update, or `launchctl kickstart -k gui
 
 The new endpoints (`/api/studio-drift`, `/api/studio-drift-slack`) go live with the next
 production deploy of the **webhook-service** Vercel project (`vercel --prod` from
-`~/webhook-service`, or a push if that project is git-connected). They're not deployed yet — that
+`~/Documents/Projects/pylon-webhook-service`, or a push if that project is git-connected). They're not deployed yet — that
 happens after review. No new database setup is needed: the `studio_drift_jobs` table is created
 on the first request (uses the existing `DATABASE_URL`; auth uses the existing `STUDIO_SHARED_SECRET`).
 

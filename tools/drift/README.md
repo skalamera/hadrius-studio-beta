@@ -1370,7 +1370,7 @@ Version 1 never updates a video without a human. Each weekly finding becomes a *
   jobs" below (`DRIFT_JOBS_EXECUTE=1`; the old `DRIFT_JOBS_POLL` logging stub is gone). Service missing/unconfigured → 503 with a plain message.
 
 Tests: `tests/drift/jobs.test.mjs`, `tests/drift/slack.test.mjs` (no network; fake fetch). Service tests:
-`cd ~/webhook-service && npm test` (`test/studio-drift.test.ts`: signatures, channel restriction, CAS races, transitions,
+`cd ~/Documents/Projects/pylon-webhook-service && npm test` (`test/studio-drift.test.ts`: signatures, channel restriction, CAS races, transitions,
 idempotent create, Slack message rebuild).
 
 ## Weekly schedule, bridge run/submit and PR-triggered early checks (`weekly-runner.mjs`, `weekly-submit.mjs`, `schedule/`)
