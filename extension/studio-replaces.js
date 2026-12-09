@@ -187,7 +187,7 @@
     if (draft && i.linked) want = { text: `Save (replaces ${quoted(i.linked.title || i.linked.name, 28)})` };
     else if (undecided(i)) {
       const t = quoted(i.suggestion.title || i.suggestion.name, 28);
-      want = { text: `Save as replacement for ${t}`, title: TIP.saveReplace(`“${i.suggestion.title || i.suggestion.name}”`), alt: { text: 'Save as a new video', title: TIP.saveNew } };
+      want = { text: `Save as replacement for ${t}`, hint: `Save as replacement for “${i.suggestion.title || i.suggestion.name}” (same Drive link and Pylon article). Or choose Save as a new video to keep it separate.`, title: TIP.saveReplace(`“${i.suggestion.title || i.suggestion.name}”`), alt: { text: 'Save as a new video', title: TIP.saveNew } };
     }
     const sig = JSON.stringify(want);
     if (sig !== st.label) { st.label = sig; try { st.handle?.labelSave?.(want); } catch { /* the review is gone */ } }

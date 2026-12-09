@@ -452,6 +452,8 @@ test('Replace lesson: a suggested lesson turns Save into "Save as replacement" (
   assert.match(await draft.getAttribute(SAVE, 'title'), /^Links this draft to “Add a new employee”, then saves it on this Mac\. Publish later updates the same Drive video and Pylon article\. Nothing is published now\.$/);
   assert.equal(await draft.locator(SAVE_ALT).isVisible(), true);
   assert.equal(await text(draft, SAVE_ALT), 'Save as a new video');
+  // the line under the title says the same as Save
+  assert.equal(await text(draft, '[data-rv="nameHint"]'), 'Save as replacement for “Add a new employee” (same Drive link and Pylon article). Or choose Save as a new video to keep it separate.');
   assert.equal(await draft.getAttribute(SAVE_ALT, 'title'), 'Publish will create a new Drive video and a new Pylon article.');
   // the card only explains, with the two ways out
   assert.equal(await text(draft, '#edReplacesTitle'), 'Looks like a re-shoot');
