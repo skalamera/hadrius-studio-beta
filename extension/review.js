@@ -32,6 +32,7 @@
   const TITLE_FIELDS = ['title', 'kicker'];
   const BLOCKING = new Set(['conflict', 'damaged', 'operation_mismatch', 'operation_running']);
 
+  const SAVE_TIP = 'Saves this draft as a video on this Mac. Nothing is published until you click Publish.';
   const SHELL = `
 <section class="rv-review" aria-label="Slide review">
   <header class="rv-head" data-rv="head"><strong class="rv-heading">Review your video</strong><span data-rv="state" class="rv-state" role="status"></span></header>
@@ -91,11 +92,11 @@
         <label>Voice delay in seconds<input data-rv="voiceDelay" type="number" min="0" max="10" step="0.1" placeholder="Auto"></label>
       </div>
     </details>
-    <div class="rv-row rv-structure" data-rv="structure"><button data-rv="clone" class="secondary" type="button">Add a copy</button><button data-rv="remove" class="secondary" type="button">Remove slide</button><button data-rv="up" class="secondary" type="button">Move earlier</button><button data-rv="down" class="secondary" type="button">Move later</button><button data-rv="undo" class="secondary" type="button">Undo</button></div>
+    <div class="rv-row rv-structure" data-rv="structure"><button data-rv="clone" class="secondary" type="button">Add a copy</button><button data-rv="remove" class="secondary" type="button">Remove slide</button><button data-rv="up" class="secondary" type="button">Move earlier</button><button data-rv="down" class="secondary" type="button">Move later</button><button data-rv="undo" class="secondary" type="button" title="Undoes your last change to this video.">Undo</button></div>
     <p data-rv="source" class="rv-muted"></p>
   </div>
   <p data-rv="cost" class="rv-muted"></p>
-  <footer class="rv-row rv-foot" data-rv="foot"><button data-rv="save" class="primary" type="button">Save on this Mac</button><button data-rv="dismiss" class="secondary" type="button">Dismiss draft</button><button data-rv="close" class="secondary" type="button" hidden>Close</button><button data-rv="rendered" class="secondary" type="button" hidden>Watch saved video</button></footer>
+  <footer class="rv-row rv-foot" data-rv="foot"><button data-rv="save" class="primary" type="button" title="${SAVE_TIP}">Save on this Mac</button><button data-rv="saveAlt" class="secondary rv-save-alt" type="button" hidden></button><button data-rv="dismiss" class="secondary" type="button" title="Throws away this draft. The published lesson is not touched.">Dismiss draft</button><button data-rv="close" class="secondary" type="button" hidden>Close</button><button data-rv="rendered" class="secondary" type="button" hidden>Watch saved video</button></footer>
   <div data-rv="boxModal" class="rv-modal" role="dialog" aria-modal="true" aria-label="Adjust highlight" hidden>
     <div class="rv-modal-card">
       <p data-rv="boxLead">Drag on the screenshot to draw the highlight. Press Escape to cancel.</p>
@@ -129,6 +130,7 @@
     const voiceNotes = new Map();           // sceneId -> sentence about its last voicing
     let notice = { text: '', retry: false, reload: false }, nameError = '', savedNote = '';
     let lockText = '';                      // the bridge's narration lock sentence (M4); no line is voiced while set
+    let saveGuard = null, saveLabel = null; // host hooks (Studio page "Replace lesson"): run before Save; what Save says
     const player = { ready: false, timeline: null, t: 0, playing: false, scene: null, version: null, blocked: false, lastPlay: null, bounded: false, showVideo: false };
 
     host.innerHTML = SHELL;
@@ -682,7 +684,12 @@
         ? ` ${unsure.length === 1 ? 'One charge' : `${unsure.length} charges`} could not be confirmed (${unsure.map((u) => u.sceneId || 'a line').join(', ')}), so ${unsure.length === 1 ? 'it is' : 'they are'} shown as unknown, not zero. Save stays off until that is checked.` : ''}`;
       // footer
       q('save').disabled = busyNow || !!blocked || unsure.length > 0;
-      q('save').textContent = saving ? 'Saving…' : 'Save on this Mac';
+      const lbl = draft ? saveLabel : null;                 // { text, title?, alt?: { text, title } } from the host
+      q('save').textContent = saving ? 'Saving…' : lbl?.text || 'Save on this Mac';
+      q('save').title = lbl?.title || SAVE_TIP;
+      q('saveAlt').hidden = !lbl?.alt || saving;
+      if (lbl?.alt) { q('saveAlt').textContent = lbl.alt.text; q('saveAlt').title = lbl.alt.title || ''; }
+      q('saveAlt').disabled = q('save').disabled;
       q('dismiss').hidden = !draft; q('dismiss').disabled = saving;
       q('close').hidden = draft;
       const r = st.render;
@@ -808,7 +815,19 @@
       structural('move', before);
     }, 'drop');
     field('strip', () => { dragging = null; }, 'dragend');
-    field('save', save, 'click');
+    // A host may act first (studio-replaces.js: "Save as replacement" links the lesson; "Save as a new video" records
+    // that choice); its guard resolves true to go on with the Save.
+    const guarded = (which) => async () => {
+      if (saving || !st) return;
+      if (saveGuard && mode === 'draft') {
+        let go = false;
+        try { go = await saveGuard(q(which === 'alt' ? 'saveAlt' : 'save'), which); } catch (e) { console.warn('save guard failed', e); go = false; }
+        if (!go || disposed) return;
+      }
+      save();
+    };
+    field('save', guarded('main'), 'click');
+    field('saveAlt', guarded('alt'), 'click');
     field('dismiss', dismiss, 'click');
     field('close', close, 'click');
     field('rendered', () => {
@@ -840,6 +859,8 @@
       field('describeSend', submit, 'click');
     }
     const handle = { flush, dispose, select: (sceneId) => select(sceneId), reload, pause, save, lock, describe,
+      guardSave: (fn) => { saveGuard = typeof fn === 'function' ? fn : null; },
+      labelSave: (label) => { saveLabel = label && label.text ? label : null; if (!disposed) paint(); },
       get id() { return id; }, get mode() { return mode; }, get state() { return st; }, get selected() { return selected; } };
     mounts.set(host, handle);
 

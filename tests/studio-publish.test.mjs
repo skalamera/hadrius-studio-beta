@@ -162,12 +162,13 @@ function fakeBridge(variant = 'create') {
       const sup = s.supersede ? { supersedes: { replaceable: true, how: 'converted', convertedAt: '2026-12-02T23:56:41.794Z', sentence: 'An older converted copy of this lesson (old screenshots) will be kept aside and replaced.' } } : {};
       const own = s.reshoot ? { engine: 'motion', reshoot: { sentence: RESHOOT_SENT } } : {};
       const ownAside = s.reshoot ? { supersedes: { replaceable: true, how: 'published', sentence: 'On Save, the current Motion video is moved aside (kept, not deleted) and can be put back until this re-shoot is published.' } } : {};
-      return { body: { ok: true, id, revision: p.revision, version: p.version, name: 'Demo', draft: true, canLink: true, linked: s.linked ? { ...s.linked, ...sup, ...ownAside } : null, suggestion: s.linked ? null : { name: NAME, title: 'Add a new employee', why: 'same title', ...sup, ...own } } };
+      return { body: { ok: true, id, revision: p.revision, version: p.version, name: 'Demo', draft: true, canLink: true, linked: s.linked ? { ...s.linked, ...sup, ...ownAside } : null, suggestion: s.linked || s.noSuggest ? null : { name: NAME, title: 'Add a new employee', why: 'same title', ...(s.noLinks ? {} : { driveVideoUrl: 'https://drive.google.com/file/d/drv1/view', pylonArticleUrl: 'https://app.usepylon.com/kb/x/articles/art-77' }), ...sup, ...own } } };
     }
     // a saved video whose Save set an older converted copy aside (only when the test turns it on)
-    if (action === 'replaces' && id === NAME && method === 'GET' && s.superseded !== undefined) {
+    if (action === 'replaces' && id === NAME && method === 'GET' && (s.superseded !== undefined || s.savedLinked)) {
       const p = s.projects[NAME];
-      return { body: { ok: true, id, revision: p.revision, version: p.version, name: NAME, draft: false, canLink: false, linked: null, suggestion: null, superseded: s.superseded } };
+      const linked = s.savedLinked ? { name: NAME, title: 'Add a new employee', driveVideoId: 'drv1', pylonArticleId: 'art-77', module: 'People', driveVideoUrl: 'https://drive.google.com/file/d/drv1/view', pylonArticleUrl: 'https://app.usepylon.com/kb/x/articles/art-77' } : null;
+      return { body: { ok: true, id, revision: p.revision, version: p.version, name: NAME, draft: false, canLink: false, linked, suggestion: null, superseded: s.superseded ?? null } };
     }
     if (action === 'superseded' && sub === 'restore' && id === NAME && method === 'POST') {
       const p = s.projects[NAME];
@@ -215,6 +216,20 @@ async function launch(t, bridge) {
 const until = (page, fn, arg, timeout = 20000) => page.waitForFunction(fn, arg, { timeout });
 const text = (page, sel) => page.evaluate((s) => document.querySelector(s)?.innerText || '', sel);
 const pubPosts = (env) => env.muts().filter((m) => /\/(publish|unpublish)(\/|$)/.test(m.path));
+const UX = path.join(os.homedir(), '.hermes/projects/replace-ux');
+const SAVE = '#svTopReview [data-rv="save"]', SAVE_ALT = '#svTopReview [data-rv="saveAlt"]';
+// "Replace a different lesson…" with the lesson's name: links without saving (the card has no Save-like button)
+async function linkByName(page, name) {
+  await page.click('.ed-replaces-pick');
+  await page.fill('#edReplacesName', name);
+  await page.click('.ed-replaces-link');
+  await until(page, () => document.querySelector('#edReplaces')?.dataset.state === 'linked');
+}
+async function themed(page, file) {
+  for (const theme of ['light', 'dark']) { await page.evaluate((th) => window.studioTheme.set(th), theme); await sleep(300); await page.screenshot({ path: path.join(SHOTS, `${file}-${theme}.png`) }); }
+  await page.evaluate(() => window.studioTheme.set('light'));
+}
+const stepsOf = (page) => page.$$eval('#edReplaces .ed-steps li', (l) => l.map((li) => [li.querySelector('.ed-step-label').textContent, li.dataset.state]));
 async function openEditor(env) {
   const studio = await env.page('studio.html#library');
   await until(studio, () => window.studioEdit?.enabled);
@@ -428,30 +443,64 @@ test('a failed publish shows the error and what was put back in plain words; "Un
   assert.ok(env.escaped.filter((x) => x.includes('127.0.0.1:8787')).length === 0, `escaped ${env.escaped}`);
 });
 
-test('Replace lesson: the draft Editor suggests the lesson, links it only when pressed, shows where it publishes, and can unlink; the Publish sheet says it replaces the lesson', async (t) => {
+test('Replace lesson: a suggested lesson turns Save into "Save as replacement" (links, then saves, in one click) plus "Save as a new video"; the card explains, the linked draft shows Save → Publish; the Publish sheet says it replaces the lesson', async (t) => {
   const bridge = fakeBridge('lesson'), env = await launch(t, bridge);
   const draft = await env.page(`studio.html#editor=${DRAFT}`);
-  await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-go'));
-  assert.equal(await text(draft, '.ed-replaces-go'), 'Replace lesson “Add a new employee”');
-  assert.match(await text(draft, '#edReplaces'), /looks like a re-shoot of the published lesson “Add a new employee”/);
-  assert.equal(env.muts().filter((m) => m.path.endsWith('/replaces')).length, 0, 'a suggestion links nothing');
-  for (const theme of ['light', 'dark']) { await draft.evaluate((th) => window.studioTheme.set(th), theme); await sleep(300); await draft.screenshot({ path: path.join(SHOTS, `replaces-suggest-${theme}.png`) }); }
-  await draft.evaluate(() => window.studioTheme.set('light'));
-  await draft.click('.ed-replaces-go');
-  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'linked');
-  const posts = env.muts().filter((m) => m.path === `/motion/${DRAFT}/replaces`);
-  assert.equal(posts.length, 1); assert.equal(posts[0].body.name, NAME);
+  await until(draft, (sel) => document.querySelector('#edReplaces')?.hidden === false && /^Save as replacement/.test(document.querySelector(sel)?.textContent || ''), SAVE);
+  // the choice lives in Save itself
+  assert.equal(await text(draft, SAVE), 'Save as replacement for “Add a new employee”');
+  assert.match(await draft.getAttribute(SAVE, 'title'), /^Links this draft to “Add a new employee”, then saves it on this Mac\. Publish later updates the same Drive video and Pylon article\. Nothing is published now\.$/);
+  assert.equal(await draft.locator(SAVE_ALT).isVisible(), true);
+  assert.equal(await text(draft, SAVE_ALT), 'Save as a new video');
+  assert.equal(await draft.getAttribute(SAVE_ALT, 'title'), 'Publish will create a new Drive video and a new Pylon article.');
+  // the card only explains, with the two ways out
+  assert.equal(await text(draft, '#edReplacesTitle'), 'Looks like a re-shoot');
+  assert.match(await text(draft, '#edReplaces'), /looks like a re-shoot of the published lesson “Add a new employee” \(Watch video · Pylon article\)\. Saving will replace it \(same Drive link and Pylon article; the current version is kept aside and can be restored\)\./);
+  assert.equal(await draft.locator('#edReplaces button.primary').count(), 0, 'no second primary button in the card');
+  assert.equal(await text(draft, '.ed-replaces-new'), 'Save as a new video instead');
+  // “X” and the small links open the published video and article in a new tab
+  const lessonLinks = (page) => page.$$eval('#edReplaces .ed-replaces-text a.ed-replaces-title-link, #edReplaces .ed-replaces-lesson-links a', (l) => l.map((a) => [a.className.split(' ').pop(), a.textContent, a.getAttribute('href'), a.target, a.rel]));
+  const WANT_LINKS = [['ed-replaces-title-link', '“Add a new employee”', 'https://drive.google.com/file/d/drv1/view', '_blank', 'noopener noreferrer'],
+    ['ed-replaces-watch', 'Watch video', 'https://drive.google.com/file/d/drv1/view', '_blank', 'noopener noreferrer'],
+    ['ed-replaces-article', 'Pylon article', 'https://app.usepylon.com/kb/x/articles/art-77', '_blank', 'noopener noreferrer']];
+  assert.deepEqual(await lessonLinks(draft), WANT_LINKS);
+  // tooltips
+  assert.equal(await draft.getAttribute('#svTopReview [data-rv="dismiss"]', 'title'), 'Throws away this draft. The published lesson is not touched.');
+  assert.match(await draft.getAttribute('[data-rv="undo"]', 'title'), /^Undoes your last change/);
+  assert.equal(await draft.getAttribute('.ed-replaces-pick', 'title'), 'Choose another published lesson for this draft to replace.');
+  assert.match(await draft.getAttribute('.ed-replaces-new', 'title'), /Publish will create a new Drive video and a new Pylon article\./);
+  for (const a of await draft.$$eval('#edReplaces button, #svTopReview button', (l) => l.map((b) => b.title || ''))) assert.ok(!a.includes('—'), `no em dash: ${a}`);
+  assert.equal(env.muts().length, 0, 'a suggestion links and saves nothing');
+  await themed(draft, 'replaces-suggest');
+  // linking from the card (another lesson by name) without saving: Save names the lesson, the card shows Save → Publish
+  await linkByName(draft, NAME);
+  assert.equal(env.muts().filter((m) => m.path === `/motion/${DRAFT}/replaces`).at(-1).body.name, NAME);
+  await until(draft, (sel) => /^Save \(replaces/.test(document.querySelector(sel)?.textContent || ''), SAVE);
+  assert.equal(await text(draft, SAVE), 'Save (replaces “Add a new employee”)');
+  assert.equal(await draft.getAttribute(SAVE, 'title'), 'Saves this draft as a video on this Mac. Nothing is published until you click Publish.');
+  assert.equal(await draft.locator(SAVE_ALT).isVisible(), false);
+  assert.deepEqual(await stepsOf(draft), [['Save', 'now'], ['Publish (updates in place)', 'todo']]);
+  assert.equal(await draft.getAttribute('#edReplaces .ed-steps li[data-state="now"]', 'aria-current'), 'step');
   assert.equal(await draft.locator('#edReplacesChip').isVisible(), true);
   assert.match(await text(draft, '#edReplaces'), /This draft replaces the published lesson “Add a new employee”/);
   assert.match(await text(draft, '#edReplaces'), /Same Google Drive link/); assert.match(await text(draft, '#edReplaces'), /Same Pylon article/);
   assert.equal(await draft.getAttribute('.ed-replaces-where a', 'href'), 'https://drive.google.com/file/d/drv1/view');
+  assert.match(await draft.getAttribute('.ed-replaces-unlink', 'title'), /^Stops replacing this lesson\./);
+  assert.deepEqual(await lessonLinks(draft), WANT_LINKS, 'the linked card links the lesson the same way');
   await until(draft, () => /replacing the lesson “Add a new employee”/.test(document.body.innerText));
   assert.match(await draft.evaluate(() => document.body.innerText), new RegExp(`Saves on this Mac as ${NAME}, replacing the lesson “Add a new employee”\\.`));
-  for (const theme of ['light', 'dark']) { await draft.evaluate((th) => window.studioTheme.set(th), theme); await sleep(300); await draft.screenshot({ path: path.join(SHOTS, `replaces-linked-${theme}.png`) }); }
-  await draft.evaluate(() => window.studioTheme.set('light'));
+  await themed(draft, 'replaces-linked');
   await draft.click('.ed-replaces-unlink');
   await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'suggested');
   assert.equal(env.muts().filter((m) => m.path === `/motion/${DRAFT}/replaces`).at(-1).body.name, null);
+  await until(draft, (sel) => /^Save as replacement/.test(document.querySelector(sel)?.textContent || ''), SAVE);
+  // one click on "Save as replacement": link, then save, in that order
+  const before = env.muts().length;
+  await draft.click(SAVE);
+  for (let i = 0; i < 200 && !env.muts().slice(before).some((m) => m.path.endsWith('/save')); i++) await sleep(50);
+  assert.deepEqual(env.muts().slice(before).map((m) => m.path), [`/motion/${DRAFT}/replaces`, `/motion/${DRAFT}/save`]);
+  assert.equal(env.muts().slice(before)[0].body.name, NAME);
+  assert.equal(bridge.saved, 1);
   await draft.close();
   // the Publish sheet of a linked project
   const studio = await openEditor(env);
@@ -469,15 +518,80 @@ test('Replace lesson: the draft Editor suggests the lesson, links it only when p
   assert.deepEqual(env.errors, []);
 });
 
+test('Replace lesson: "Save as a new video" is remembered per draft (card shrinks to one line, Save is plain again, a reload keeps it, Change undoes it); the top-bar "Save as a new video" saves without linking', async (t) => {
+  const bridge = fakeBridge('lesson'), env = await launch(t, bridge);
+  const KEY = `studioReplacesNew:${DRAFT}`;
+  bridge.noLinks = true;                                             // a suggestion without known URLs: plain title, no links
+  let draft = await env.page(`studio.html#editor=${DRAFT}`);
+  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'suggested' && !!document.querySelector('.ed-replaces-new'));
+  assert.equal(await draft.locator('#edReplaces .ed-replaces-text a').count(), 0);
+  assert.equal(await text(draft, '#edReplaces .ed-replaces-text strong'), '“Add a new employee”');
+  assert.match(await text(draft, '#edReplaces'), /published lesson “Add a new employee”\. Saving will replace it/);
+  await draft.click('.ed-replaces-new');
+  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'new');
+  assert.equal((await text(draft, '#edReplaces')).replace(/\s+/g, ' '), 'Saving as a new video · Change');
+  assert.equal(await draft.locator('#edReplaces .ed-replaces-head').isVisible(), false);
+  await until(draft, (sel) => document.querySelector(sel)?.textContent === 'Save on this Mac', SAVE);
+  assert.equal(await draft.locator(SAVE_ALT).isVisible(), false);
+  assert.equal(await draft.getAttribute(SAVE, 'title'), 'Saves this draft as a video on this Mac. Nothing is published until you click Publish.');
+  assert.ok(await draft.evaluate((k) => localStorage.getItem(k), KEY), 'the choice is stored for this draft');
+  assert.equal(await draft.evaluate(() => window.studioReplaces.state().undecided), false);
+  await themed(draft, 'replaces-new');
+  await draft.close();
+  // a reload keeps the choice
+  draft = await env.page(`studio.html#editor=${DRAFT}`);
+  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'new' && !document.querySelector('#edReplaces').hidden);
+  assert.equal(await text(draft, SAVE), 'Save on this Mac');
+  // Change asks again
+  await draft.click('.ed-replaces-change');
+  await until(draft, (sel) => document.querySelector('#edReplaces')?.dataset.state === 'suggested' && /^Save as replacement/.test(document.querySelector(sel)?.textContent || ''), SAVE);
+  assert.equal(await draft.evaluate((k) => localStorage.getItem(k), KEY), null);
+  // the top-bar "Save as a new video": records the choice and saves, nothing linked
+  await draft.click(SAVE_ALT);
+  for (let i = 0; i < 200 && !bridge.saved; i++) await sleep(50);
+  assert.equal(bridge.saved, 1);
+  assert.deepEqual(env.muts().map((m) => m.path), [`/motion/${DRAFT}/save`]);
+  assert.ok(await draft.evaluate((k) => localStorage.getItem(k), KEY));
+  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'new');
+  assert.deepEqual(env.errors, []);
+});
+
+test('Replace lesson: a draft with no suggestion keeps plain "Save on this Mac" (with its tooltip); a saved re-shoot shows Save ✓ → Publish until that version is published', async (t) => {
+  const bridge = fakeBridge('lesson'), env = await launch(t, bridge);
+  bridge.noSuggest = true;
+  const draft = await env.page(`studio.html#editor=${DRAFT}`);
+  await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-pick'));
+  assert.equal(await text(draft, SAVE), 'Save on this Mac');
+  assert.equal(await draft.getAttribute(SAVE, 'title'), 'Saves this draft as a video on this Mac. Nothing is published until you click Publish.');
+  assert.equal(await draft.locator(SAVE_ALT).isVisible(), false);
+  assert.equal(await text(draft, '#edReplacesTitle'), 'Replaces a lesson');
+  assert.match(await text(draft, '#edReplaces'), /Publishing makes a new lesson\. If this video re-shoots a published one, link it/);
+  await draft.click(SAVE);
+  for (let i = 0; i < 200 && !bridge.saved; i++) await sleep(50);
+  assert.deepEqual(env.muts().map((m) => m.path), [`/motion/${DRAFT}/save`], 'saves at once, nothing asked or linked');
+  await draft.close();
+  // the saved video that replaces the lesson, not published yet
+  bridge.savedLinked = true;
+  const studio = await openEditor(env);
+  await until(studio, () => document.querySelector('#edReplaces')?.dataset.state === 'saved-linked' && !document.querySelector('#edReplaces').hidden);
+  assert.deepEqual(await stepsOf(studio), [['Save', 'done'], ['Publish (updates in place)', 'now']]);
+  assert.match(await text(studio, '#edReplaces'), /Click Publish… at the top to update “Add a new employee”: same Drive link and Pylon article\./);
+  await themed(studio, 'replaces-saved');
+  // published: the steps are done, the card goes away
+  bridge.pub.published = { publishId: 'p1', publishedAt: '2026-12-02T14:05:00Z', by: 'stephen', sha256: SHA, current: true, canUnpublish: true, links: {} };
+  await studio.evaluate((n) => window.studioOpenVideo(n, 'Add a new employee'), NAME);
+  await until(studio, () => window.studioEdit?.publishedKnown === true && document.querySelector('#edReplaces')?.hidden === true);
+  assert.deepEqual(env.errors, []);
+});
+
 test('Replace lesson over an older converted copy: the draft card says it is kept aside; the saved video can put it back (two clicks), then reopens', async (t) => {
   const bridge = fakeBridge('lesson'), env = await launch(t, bridge);
   bridge.supersede = true;
   const SENT = 'An older converted copy of this lesson (old screenshots) will be kept aside and replaced.';
   const draft = await env.page(`studio.html#editor=${DRAFT}`);
-  await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-go'));
+  await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-new'));
   assert.equal(await text(draft, '.ed-replaces-superseded'), SENT);
-  await draft.click('.ed-replaces-go');
-  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'linked');
+  await linkByName(draft, NAME);
   assert.equal(await text(draft, '.ed-replaces-superseded'), SENT);
   for (const theme of ['light', 'dark']) { await draft.evaluate((th) => window.studioTheme.set(th), theme); await sleep(300); await draft.screenshot({ path: path.join(SHOTS, `replaces-superseded-${theme}.png`) }); }
   await draft.close();
@@ -510,13 +624,13 @@ test('Re-shoot over its own published Motion lesson: the draft card says plainly
   const bridge = fakeBridge('lesson'), env = await launch(t, bridge);
   bridge.reshoot = true;
   const draft = await env.page(`studio.html#editor=${DRAFT}`);
-  await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-go'));
-  assert.match(await text(draft, '#edReplaces'), /looks like a re-shoot of “Add a new employee”, which is already a published Motion video/);
+  await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-new'));
+  assert.match(await text(draft, '#edReplaces'), /looks like a re-shoot of “Add a new employee” \(Watch video · Pylon article\), which is already a published Motion video/);
   assert.match(await text(draft, '#edReplaces'), /This re-shoot replaces the current Motion video of "Add a new employee" \(the current version is kept aside and can be restored\)\./);
-  await draft.click('.ed-replaces-go');
-  await until(draft, () => document.querySelector('#edReplaces')?.dataset.state === 'linked' && document.querySelector('#edReplaces')?.dataset.kind === 'reshoot');
+  await linkByName(draft, NAME);
+  await until(draft, () => document.querySelector('#edReplaces')?.dataset.kind === 'reshoot');
   const card = await text(draft, '#edReplaces');
-  assert.match(card, /This re-shoot replaces the current Motion video of “Add a new employee” \(the current version is kept aside and can be restored\)\. Publish updates it in place:/);
+  assert.match(card, /This re-shoot replaces the current Motion video of “Add a new employee” \(Watch video · Pylon article\) \(the current version is kept aside and can be restored\)\. Publish updates it in place:/);
   assert.match(card, /Same Google Drive link/); assert.match(card, /Same Pylon article/);
   assert.match(card, /On Save, the current Motion video is moved aside \(kept, not deleted\)/);
   await until(draft, () => /replacing the current Motion video of “Add a new employee” \(kept aside, can be restored\)/.test(document.body.innerText));

@@ -749,6 +749,21 @@ html[data-theme=dark] .ed-replaces[data-state="linked"]{border-color:var(--purpl
 html[data-theme=dark] .ed-replaces-error{color:#f2a29c}
 html[data-theme=dark] .ed-replaces-superseded{background:#342c14;color:#f6b598;border:1px solid #5a4f30}
 html[data-theme=dark] .pb-replaces{border-color:var(--purple-border);border-left:4px solid var(--purple)}
+html[data-theme=dark] .ed-replaces[data-state="suggested"]{border-color:var(--purple-border);background:var(--purple-soft)}
+html[data-theme=dark] .ed-steps-wrap{border-bottom:1px solid var(--line)}
+html[data-theme=dark] .ed-steps-wrap:last-child{border-bottom:0}
+html[data-theme=dark] .ed-steps li{color:var(--muted)}
+html[data-theme=dark] .ed-steps li + li::before{color:var(--muted)}
+html[data-theme=dark] .ed-step-mark{border:1.5px solid var(--line);background:#1f1e25;color:var(--muted)}
+html[data-theme=dark] .ed-step-note{color:var(--muted)}
+html[data-theme=dark] .ed-replaces-title-link{color:inherit!important;text-decoration:underline;text-decoration-color:var(--purple-border)}
+html[data-theme=dark] .ed-replaces-title-link:hover{color:var(--purple)!important}
+html[data-theme=dark] .ed-replaces-lesson-links{color:var(--muted)}
+html[data-theme=dark] .ed-steps li[data-state="done"] .ed-step-mark{background:#14341e;border-color:#305a3f;color:#a3ebbe}
+html[data-theme=dark] .ed-steps li[data-state="now"]{color:var(--ink)}
+html[data-theme=dark] .ed-steps li[data-state="now"] .ed-step-mark{background:var(--dk-fill);border-color:var(--purple);color:#fff}
+html[data-theme=dark] .ed-steps li[data-state="now"] .ed-step-label{color:var(--purple)}
+html[data-theme=dark] .sr-only{border:0}
 /* draft.css */
 html[data-theme=dark] .md-card{background:#1f1e25;border:1px solid var(--purple-border);border-left:4px solid var(--purple)}
 html[data-theme=dark] .md-grid label{color:var(--muted)}

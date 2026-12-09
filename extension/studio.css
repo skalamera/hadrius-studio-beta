@@ -222,4 +222,30 @@ html[data-theme=dark] .sv-theme-moon{display:none}
 .ed-replaces-superseded{padding:6px 8px;border-radius:6px;background:#fffaeb;color:#93370d;border:1px solid #fedf89}
 .ed-replaces .link-btn{align-self:flex-start;font-size:11.5px}
 .pb-replaces{border-color:var(--purple-border);border-left:4px solid var(--purple)}
+/* Save is always the next step; a suggested lesson only changes what it saves as (studio-replaces.js) */
+.ed-replaces[data-state="suggested"]{border-color:var(--purple-border);background:var(--purple-soft)}
+.ed-replaces[data-state="new"]{padding:8px 14px}
+.ed-replaces-newline{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.ed-replaces-newline .link-btn{font-size:12px}
+.ed-steps-wrap{display:flex;flex-direction:column;gap:5px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.ed-steps-wrap:last-child{padding-bottom:0;border-bottom:0}
+.ed-steps{list-style:none;margin:0;padding:0;display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;font-size:12.5px;line-height:1.4}
+.ed-steps li{display:flex;gap:7px;align-items:center;min-width:0;color:var(--muted)}
+.ed-steps li + li::before{content:"→";color:var(--muted);flex-shrink:0;margin-right:3px}
+.ed-step-mark{flex-shrink:0;width:19px;height:19px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;border:1.5px solid var(--line);background:#fff;color:var(--muted)}
+.ed-step-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ed-step-label{font-weight:600}
+.ed-step-note{margin:0;font-size:11.5px!important;color:var(--muted)}
+.ed-replaces-title-link{color:inherit!important;text-decoration:underline;text-decoration-color:var(--purple-border);text-underline-offset:2px}
+.ed-replaces-title-link:hover{color:var(--purple)!important}
+.ed-replaces-lesson-links{font-size:11.5px;color:var(--muted);white-space:nowrap}
+.ed-replaces-lesson-links a{font-weight:600}
+.ed-replaces-links{display:flex;flex-wrap:wrap;gap:4px 16px}
+.ed-steps li[data-state="done"] .ed-step-mark{background:#f0fdf4;border-color:#86efac;color:#166534}
+.ed-steps li[data-state="now"]{color:var(--ink)}
+.ed-steps li[data-state="now"] .ed-step-mark{background:var(--purple);border-color:var(--purple);color:#fff}
+.ed-steps li[data-state="now"] .ed-step-label{color:var(--purple)}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.rv-s-top .rv-foot .rv-save-alt{font-size:12px;padding:7px 10px}
+.rv-s-top .rv-foot .primary{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pb-replaces #pbReplacesText{font-weight:600}

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { lessonFromScript, resolveLesson, suggestLesson, readReplaces, replacesRecord, replacesSummary, localLessons, isLessonName, ownMotionLesson, reshootSentence, REPLACES_FILE } from '../tools/motion-replace.mjs';
+import { lessonFromScript, lessonLinks, resolveLesson, suggestLesson, readReplaces, replacesRecord, replacesSummary, localLessons, isLessonName, ownMotionLesson, reshootSentence, REPLACES_FILE } from '../tools/motion-replace.mjs';
 
 const SCRIPT = { name: 'How-to-raise-a-corrective-action-during-test-review', title: 'How to raise a corrective action during test review', module: 'Testing program', voice: 'el:ZoiZ8fuDWInAcwPXaVeq',
   driveVideoId: '1jXXKANxlDi4LwTcUyX1C-NPOC_lFMgy1', driveVideoUrl: 'https://drive.google.com/file/d/1vydUwJTkm20BBr4aHUWCZq35HiM5hjDQ/view?usp=drivesdk',
@@ -111,4 +111,25 @@ test('the bridge gives the review the publisher\'s read-only lesson checks, lazi
   const src = fs.readFileSync(new URL('../tools/ai-bridge.mjs', import.meta.url), 'utf8');
   assert.match(src, /checkMotionLesson: \(name, lesson\) => motionPublish\.checkMotionLesson\(name, lesson\),/);
   assert.ok(src.indexOf('checkMotionLesson: (name, lesson)') < src.indexOf('const motionPublish = createMotionPublisher('), 'read only per request, after motionPublish exists');
+});
+
+test('the suggestion carries the lesson\'s published video and article URLs when its script proves them (none invented)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'replace-links-'));
+  try {
+    fs.mkdirSync(path.join(root, 'scripts'));
+    const write = (n, o) => fs.writeFileSync(path.join(root, 'scripts', `${n}.script.json`), JSON.stringify({ steps: [], ...o }));
+    write('Full', { title: 'Full lesson', driveVideoId: 'drv1', driveVideoUrl: 'https://drive.google.com/file/d/drv1/view?usp=x', pylonArticleId: 'art-1', pylonArticleUrl: 'https://app.usepylon.com/kb/x/articles/art-1' });
+    write('Drive-only', { title: 'Drive only', driveVideoId: 'drv2' });
+    write('Bare', { title: 'Bare', pylonArticleUrl: 'https://app.usepylon.com/kb/x/articles/no-id' });
+    write('Bad', { title: 'Bad', driveVideoId: '../x', pylonArticleId: 'art-9', pylonArticleUrl: 'javascript:alert(1)' });
+    const list = localLessons(root);
+    const s = (title) => suggestLesson({ title, name: 'x' }, list);
+    assert.deepEqual(s('Full lesson'), { name: 'Full', title: 'Full lesson', why: 'same title', driveVideoUrl: 'https://drive.google.com/file/d/drv1/view?usp=x', pylonArticleUrl: 'https://app.usepylon.com/kb/x/articles/art-1' });
+    assert.deepEqual(s('Drive only'), { name: 'Drive-only', title: 'Drive only', why: 'same title', driveVideoUrl: 'https://drive.google.com/file/d/drv2/view' }, 'a Drive URL is built from the id; no article URL without an article id');
+    assert.deepEqual(s('Bare'), { name: 'Bare', title: 'Bare', why: 'same title' });
+    assert.deepEqual(s('Bad'), { name: 'Bad', title: 'Bad', why: 'same title' }, 'a bad id or a non-https URL is never shown');
+    // the same URLs a link records for that lesson
+    const linked = lessonFromScript('Full', JSON.parse(fs.readFileSync(path.join(root, 'scripts', 'Full.script.json'), 'utf8'))).lesson;
+    assert.deepEqual(lessonLinks(JSON.parse(fs.readFileSync(path.join(root, 'scripts', 'Full.script.json'), 'utf8'))), { driveVideoUrl: linked.driveVideoUrl, pylonArticleUrl: linked.pylonArticleUrl });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

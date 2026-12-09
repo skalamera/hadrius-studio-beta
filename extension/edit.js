@@ -175,8 +175,9 @@
     let l = null;
     try { l = await ask(url(ed.id, '/publish?light=1')); } catch { l = null; }
     if (!current(gen)) return;
-    ed.published = l?.published || null;
+    ed.published = l?.published || null; ed.publishedKnown = true;
     paintRender();
+    window.studioReplaces?.repaint?.();                            // a saved re-shoot's "Publish (updates in place)" step
   }
   window.addEventListener('studio-publish-changed', () => { refreshPublished(); });
   // The narration notice and the quiet way in (GET revoice-all prices every voice; the lock decides which one shows).
@@ -202,7 +203,7 @@
     clearTimeout(ed.renderPoll); ed.renderPoll = null;
     try { ed.review?.dispose(); } catch { /* gone either way */ }
     if (ed.review) window.studioReplaces?.hide?.();
-    ed.review = null; ed.id = null; ed.voice = null; ed.rendering = false; ed.voicing = false; ed.published = null;
+    ed.review = null; ed.id = null; ed.voice = null; ed.rendering = false; ed.voicing = false; ed.published = null; ed.publishedKnown = false;
     $('#edVoice').hidden = true;
     if ($('#pbSheet') && !$('#pbSheet').hidden) window.studioPublish?.close?.();
     const v = $('#edVideo'); try { v.pause(); } catch { /* none */ } v.removeAttribute('src'); v.hidden = true;
@@ -404,7 +405,7 @@
   // id / title / busy / render(): the Studio page's Publish sheet (studio-publish.js) asks which saved video is open, and
   // its "Render it first" runs the same render as the Render button.
   window.studioEdit = { get enabled() { return ed.enabled; }, open: openVideo, get review() { return ed.review; }, leave: () => { leave(); ed.name = null; },
-    get id() { return ed.id; }, get title() { return ed.title; }, get busy() { return ed.rendering || ed.voicing || !!ed.review?.state?.review?.busy; }, render: renderNow };
+    get id() { return ed.id; }, get title() { return ed.title; }, get published() { return ed.published; }, get publishedKnown() { return !!ed.publishedKnown; }, get busy() { return ed.rendering || ed.voicing || !!ed.review?.state?.review?.busy; }, render: renderNow };
   // The tab and the Recorded tab's Edit buttons exist only when the bridge says the new Studio is on. An unreachable
   // bridge is asked again a few times; it is never taken as "on".
   (async () => {

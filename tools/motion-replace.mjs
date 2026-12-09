@@ -33,6 +33,18 @@ const ARTICLE_ID = /^[A-Za-z0-9_-]{1,200}$/;
 
 export const isLessonName = (name) => typeof name === 'string' && NAME.test(name) && !name.includes('..') && !/^d[0-9a-f]{12}$/.test(name) && !/__es$/.test(name);
 const driveUrlFor = (id, url) => (typeof url === 'string' && url.includes(`/d/${id}`) ? url : `https://drive.google.com/file/d/${id}/view`);
+/**
+ * Where a lesson's published video and article live, read from its script with the same rules as a link (Drive URL from
+ * a valid driveVideoId; the Pylon URL only when the script names both the article id and its https URL). Only the keys
+ * it can prove are present, so the Studio card shows a plain title when one is missing.
+ */
+export function lessonLinks(script) {
+  const out = {};
+  if (!script || typeof script !== 'object') return out;
+  if (typeof script.driveVideoId === 'string' && DRIVE_ID.test(script.driveVideoId)) out.driveVideoUrl = driveUrlFor(script.driveVideoId, script.driveVideoUrl);
+  if (typeof script.pylonArticleId === 'string' && ARTICLE_ID.test(script.pylonArticleId) && typeof script.pylonArticleUrl === 'string' && /^https:\/\//.test(script.pylonArticleUrl)) out.pylonArticleUrl = script.pylonArticleUrl;
+  return out;
+}
 
 /**
  * The lesson a draft may replace, from its shared (or local) script. Never guesses an id that is not in the script.
@@ -181,7 +193,9 @@ const words = (s) => String(s || '').toLowerCase().replace(/&/g, ' and ').replac
 export function suggestLesson({ title, name }, lessons, { motionOk = null } = {}) {
   // A Motion lesson is suggested only when motionOk(name) says its own published project here can be re-shot over.
   const list = (lessons || []).filter((l) => l && isLessonName(l.name) && (l.engine !== 'motion' || (typeof motionOk === 'function' && motionOk(l.name))));
-  const out = (l, why) => ({ name: l.name, title: l.title || l.name.replace(/-/g, ' '), why, ...(l.engine === 'motion' ? { engine: 'motion' } : {}) });
+  const url = (u) => typeof u === 'string' && /^https:\/\//.test(u);
+  const out = (l, why) => ({ name: l.name, title: l.title || l.name.replace(/-/g, ' '), why, ...(l.engine === 'motion' ? { engine: 'motion' } : {}),
+    ...(url(l.driveVideoUrl) ? { driveVideoUrl: l.driveVideoUrl } : {}), ...(url(l.pylonArticleUrl) ? { pylonArticleUrl: l.pylonArticleUrl } : {}) });
   const byName = list.filter((l) => name && l.name.toLowerCase() === String(name).toLowerCase());
   if (byName.length === 1) return out(byName[0], 'same name');
   const t = words(title);
@@ -199,7 +213,7 @@ export function localLessons(root) {
   for (const f of files) {
     const name = f.slice(0, -'.script.json'.length);
     if (!isLessonName(name)) continue;
-    try { const s = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); out.push({ name, title: String(s?.title || ''), engine: s?.engine === 'motion' ? 'motion' : 'classic' }); }
+    try { const s = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); out.push({ name, title: String(s?.title || ''), engine: s?.engine === 'motion' ? 'motion' : 'classic', ...lessonLinks(s) }); }
     catch { /* unreadable: not suggested */ }
   }
   return out;
