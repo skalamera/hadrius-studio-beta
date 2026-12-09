@@ -59,18 +59,124 @@ export function otherCompanyOf(url, companyId) {
  */
 export async function installTenantFence(ctx, companyId, onBreach) {
   let tripped = false;
-  const check = (url, method) => {
+  // The page the request came from, so the stop says where the recording was (not only what it asked for).
+  const pageOf = (req) => { try { const f = req.frame?.(); return f ? f.url() : ''; } catch { return ''; } };
+  const check = (url, method, from) => {
     const other = otherCompanyOf(url, companyId);
     if (!other || tripped) return;
     tripped = true;
-    onBreach(`tenant fence: the browser requested company ${other} (${method} ${pathOf(url).slice(0, 80)}) while recording in company ${companyId}; the run was stopped`);
+    const on = from && /^https?:/.test(from) ? ` on page ${pathOf(from).slice(0, 120)}` : '';
+    onBreach(`tenant fence: the browser requested company ${other} (${method} ${pathOf(url).slice(0, 120)}) while recording in company ${companyId}${on}; the run was stopped`);
   };
   await ctx.route((url) => otherCompanyOf(url.href, companyId) != null, (route) => {
     const req = route.request();
     route.abort('blockedbyclient').catch(() => {});
-    check(req.url(), req.method());
+    check(req.url(), req.method(), pageOf(req));
   });
-  ctx.on('request', (req) => check(req.url(), req.method()));
+  ctx.on('request', (req) => check(req.url(), req.method(), pageOf(req)));
+}
+
+/**
+ * Print windows and popups. A click that prints (window.print(), or a popup window it writes a letter into and then
+ * prints) opens Chrome's print dialog, which blocks the page: every later Playwright call on it waited, and a take hung
+ * for more than 7 minutes ("Download" on a branch exam follow-up letter). The guard:
+ *  - replaces print() in every frame, and in windows the page opens with window.open, with a call that only reports it;
+ *  - `watchPopups(page)` closes any window the page opens (the recording stays on its own page) and reports it.
+ * `onEvent({ kind: 'print'|'popup', url })` is told each time; the recorder hands it to the model as the outcome.
+ */
+export async function installPrintGuard(ctx, onEvent) {
+  await ctx.exposeBinding('__kbPrintBlocked', (source) => { try { onEvent({ kind: 'print', url: source?.frame?.url?.() || '' }); } catch (_) { /* observer only */ } });
+  await ctx.addInitScript(PRINT_GUARD_FN);
+  return {
+    watchPopups(page, { closeAfterMs = 1500 } = {}) {
+      page.on('popup', (popup) => {
+        let url = '';
+        try { url = popup.url(); } catch (_) { /* gone */ }
+        try { onEvent({ kind: 'popup', url }); } catch (_) { /* observer only */ }
+        // A moment for the opener to finish writing into it, then it is closed: nothing in it is recorded.
+        setTimeout(() => { popup.close({ runBeforeUnload: false }).catch(() => {}); }, closeAfterMs);
+      });
+    },
+  };
+}
+// Runs in every frame before the page's own scripts (and is exported so a test can run it on a stand-in window).
+export function PRINT_GUARD_FN() {
+  const w = typeof window !== 'undefined' ? window : globalThis;
+  const report = () => { try { w.__kbPrintBlocked?.(); } catch (_) { /* binding gone with the page */ } };
+  const quiet = function print() { report(); };
+  try { w.print = quiet; } catch (_) { /* read-only */ }
+  const open = w.open;
+  if (typeof open === 'function' && !open.__kbGuarded) {
+    const guarded = function (...args) {
+      const child = open.apply(this, args);
+      try { if (child) child.print = function print() { report(); }; } catch (_) { /* another origin: its own init script guards it */ }
+      return child;
+    };
+    guarded.__kbGuarded = true;
+    try { w.open = guarded; } catch (_) { /* read-only */ }
+  }
+}
+// What the model is told after a print or popup (see installPrintGuard).
+export function printGuardNote(e) {
+  if (e?.kind === 'print') return 'the page asked to print; the print window was blocked so the recording could go on (nothing was printed). Treat the print/download as done.';
+  if (e?.kind === 'popup') { let where = ''; try { const u = new URL(e.url); where = u.protocol.startsWith('http') ? ` (${u.host}${u.pathname})` : ''; } catch (_) { /* about:blank */ } return `the page opened a new window${where}; it was closed and the recording stays on this page. Treat that window as opened.`; }
+  return '';
+}
+
+// A page call that does not answer in time: the page is stuck (a print or other system dialog, an endless script).
+// Rejects with code 'page_stuck' and a plain message, so the take stops fast instead of hanging.
+export function withDeadline(promise, ms, message) {
+  let timer;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error(message), { code: 'page_stuck' })), ms); });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+export const PAGE_STUCK_MS = 45000;
+const pageStuck = (what) => `the page stopped responding for ${PAGE_STUCK_MS / 1000} s ${what} (a print window or another system dialog may have opened); the take was stopped`;
+
+/**
+ * Studio v2 chat: may a plan step that sets a switch, checkbox, radio or option be left as it is, because the control
+ * already shows that state? Seen live: "turn on Send email invite" with the switch already on; the recorder did
+ * nothing, so the step got no slide and the build failed as unmapped. Returns null when it may (the recorder then
+ * captures the slide showing the control as it is), else the reason it may not.
+ * `el`: the snapshot element ({ role, tag, name, value, state }); `step`: the approved plan step; `value`: for an
+ * option, the text the model says is already chosen.
+ */
+const CHECKABLE = new Set(['checkbox', 'switch', 'radio', 'menuitemcheckbox', 'menuitemradio']);
+// The step asks for OFF only when it says so as an action ("turn it off", "untick"); a condition such as "click it only
+// if it is off" is not a target state.
+const OFF_WORDS = /\b(?:turn\s+(?:it\s+|this\s+|that\s+)?off|switch\s+(?:it\s+|this\s+|that\s+)?off|toggle\s+(?:it\s+|this\s+|that\s+)?off|untick|uncheck|unselect|deselect|disable|leave\s+(?:it\s+)?off)\b/i;
+export function alreadySetReason(el, step, value = '') {
+  if (!el) return 'that element is not on the page';
+  if (!step || !['click', 'check', 'select'].includes(step.action)) return `step ${step?.id || ''} is not a switch, checkbox or option step, so it has to be performed`.replace('  ', ' ');
+  const role = String(el.role || '').toLowerCase(), state = String(el.state ?? '').toLowerCase();
+  if (CHECKABLE.has(role) || (el.tag === 'input' && ['checkbox', 'radio'].includes(role))) {
+    const on = ['true', 'checked', 'on', 'active'].includes(state), off = ['false', 'unchecked', 'off', 'inactive'].includes(state);
+    if (!on && !off) return `the state of "${el.name}" cannot be read, so it has to be clicked`;
+    const wantOff = OFF_WORDS.test(`${step.instruction || ''}`);
+    if (wantOff ? on : off) return `"${el.name}" is ${on ? 'on' : 'off'}, not the state step ${step.id} asks for, so click it`;
+    return null;
+  }
+  if (['combobox', 'listbox', 'select'].includes(role) || el.tag === 'select') {
+    const want = String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!want) return 'say which option is already chosen ("text")';
+    const shown = `${el.name || ''} ${el.value || ''}`.replace(/\s+/g, ' ').toLowerCase();
+    if (!shown.includes(want)) return `"${el.name}" does not show "${value}" as chosen, so open it and pick the option`;
+    return null;
+  }
+  return `"${el.name}" is not a switch, checkbox, radio or dropdown, so it has to be performed`;
+}
+
+/**
+ * Studio v2 chat: a plan step whose label is supplied by the server (evidence kind "server", recorderStep `expect`) is
+ * acted on only when the chosen control reads like that label on the live page. Returns null when it does, else the
+ * refusal the model is shown.
+ */
+export function expectedLabelReason(el, step) {
+  const want = String(step?.expect || '').replace(/\s+/g, ' ').trim();
+  if (!want) return null;
+  const norm = (t) => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  if (el && norm(`${el.name || ''} ${el.value || ''}`).includes(norm(want))) return null;
+  return `refused — step ${step.id}'s label "${want}" is supplied by the server, so it is checked on the live page: "${String(el?.name || '').slice(0, 60)}" does not read like it. Choose the control that reads "${want}", or "fail" and say it is not on this page.`;
 }
 
 /**
@@ -217,8 +323,10 @@ async function isSignedIn(page, stagingBase) {
   if (LOGIN_PATH_RE.test(new URL(url).pathname)) return false;
   // A password field alone isn't the sign-in page: in-app forms have them too (integration
   // credentials). Only a password field with no app navigation around it means "signed out".
-  const looksLikeLogin = await page.evaluate(() => !!document.querySelector('input[type="password"]')
-    && !document.querySelector('a[href*="/overview"], a[href*="/settings"], nav a[href*="/people"]')).catch(() => true);
+  // Bounded: a page stuck behind a print or system dialog stops the take with a reason instead of hanging it.
+  const looksLikeLogin = await withDeadline(page.evaluate(() => !!document.querySelector('input[type="password"]')
+    && !document.querySelector('a[href*="/overview"], a[href*="/settings"], nav a[href*="/people"]')), PAGE_STUCK_MS, pageStuck('while checking the sign-in'))
+    .catch((e) => { if (e?.code === 'page_stuck') throw e; return true; });
   return !looksLikeLogin;
 }
 // The SPA paints the requested route FIRST and only then bounces to /auth/sign-in once its token
@@ -836,12 +944,12 @@ async function clearSpotlight(page) {
 async function handleTakeOverPause(page, onLog) {
   let logged = false;
   while (true) {
-    const status = await page.evaluate(() => ({
+    const status = await withDeadline(page.evaluate(() => ({
       paused: !!window.__hadrius_takeover_paused__,
       skip: !!window.__hadrius_skip_step__,
       cancel: !!window.__hadrius_cancel_record__,
       finish: !!window.__hadrius_finish_now__
-    })).catch(() => ({ paused: false, skip: false, cancel: false, finish: false }));
+    })), PAGE_STUCK_MS, pageStuck('after the last action')).catch((e) => { if (e?.code === 'page_stuck') throw e; return { paused: false, skip: false, cancel: false, finish: false }; });
 
     if (status.cancel) {
       onLog('✕ Recording cancelled by user via on-screen HUD.');
@@ -878,9 +986,11 @@ async function handleTakeOverPause(page, onLog) {
 const REHEARSAL_NOTE = `REHEARSAL MODE: this is a dry run that must not change any data. Perform every step for real EXCEPT the click that would save, submit, create, approve, delete, send, publish, assign, import, archive, restore, withdraw or otherwise commit a change. For that click, add "commits": true to your JSON; the driver will confirm the control is present and enabled WITHOUT pressing it, and you should then finish with "done". Do everything up to that point exactly as the real workflow would (fill fields, pick options, set sliders, attach files). If any step cannot be done with the actions available, "fail" and say which step and why.`;
 const COMMIT_LABEL = /^(save|submit|create|approve|publish|send|delete|remove|archive|confirm|invite|import|withdraw|restore|reject|assign|apply|finish|complete|upload new version|bulk approve|mark as|yes,? |connect|disconnect|reconnect|test connection|sync|deactivate|activate|reactivate|enable|disable|generate|run |request|share|revoke|reset|transfer)/i;
 
-function buildTurnPrompt(item, snap, history, turnsLeft, guidance = null) {
+export function buildTurnPrompt(item, snap, history, turnsLeft, guidance = null) {
+  // Studio v2 chat only: a switch/checkbox/radio shows its state, so the model can see a step is already satisfied.
+  const showState = (e) => (guidance?.planStepIds === true && e.state !== undefined && CHECKABLE.has(String(e.role)) ? ` state=${e.state}` : '');
   const elLines = snap.elements
-    .map((e) => `${e.id}: <${e.tag}${e.role ? ' role=' + e.role : ''}${e.disabled ? ' disabled' : ''}${e.inDialog ? ' in-dialog' : ''}> "${e.name}"${e.value !== undefined ? (e.value ? ` value="${e.value}"` : ' (empty)') : ''}`)
+    .map((e) => `${e.id}: <${e.tag}${e.role ? ' role=' + e.role : ''}${e.disabled ? ' disabled' : ''}${e.inDialog ? ' in-dialog' : ''}${showState(e)}> "${e.name}"${e.value !== undefined ? (e.value ? ` value="${e.value}"` : ' (empty)') : ''}`)
     .join('\n');
   const histLines = history.length
     ? history.slice(-10).map((h, i) => `${i + 1}. ${h.action}${h.name ? ` "${h.name}"` : ''}${h.text ? ` = "${h.text}"` : ''}${h.error ? ` — FAILED: ${h.error}` : ` — ok${h.outcome ? ` → ${h.outcome}` : ''}`}`).join('\n')
@@ -950,7 +1060,7 @@ Rules:
   // Studio v2 chat (opt-in, guidance.planStepIds): each action names the approved plan step it performs, so the
   // approved narration is attached to that step's slide by data, never by position. Other plans are unchanged.
   if (guidance?.planStepIds === true) {
-    return `${prompt}\n- Add "planStep" to your JSON on every click, type, press, upload and hover: the [id] of the plan step that action performs (for example "p03"), or "" for a helper action that is not one of the plan's steps.`
+    return `${prompt}\n- Add "planStep" to your JSON on every click, type, press, upload and hover: the [id] of the plan step that action performs (for example "p03"), or "" for a helper action that is not one of the plan's steps.\n- A plan step that turns a switch, checkbox or radio on or off, or chooses an option, may find the control ALREADY in that state (switches and checkboxes show state=true/false in the list). Then do not click it (that would undo it) and never skip the step silently: reply {"action":"already","elementId":<id>,"planStep":"<plan step id>","text":"<for a dropdown: the option already chosen, else empty>","reason":"why"}. Nothing is clicked; the slide shows the control as it is, and you go on with the next step.`
       .replace(/^(- \{"action":"(?:click|type|press|upload|hover)".*?),"reason":"why"\}/gm, '$1,"planStep":"<plan step id, or empty>","reason":"why"}');
   }
   return prompt;
@@ -1228,6 +1338,9 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
     // Each toast the app shows gets a frame (see toastFrame below), for the take's closing slide.
     let onToastShown = () => {};
     await installToastWatcher(ctx, () => onToastShown());
+    // Print windows and popups (see installPrintGuard): blocked or closed, and told to the model as the outcome.
+    const guardNotes = [];
+    const printGuard = await installPrintGuard(ctx, (e) => { const note = printGuardNote(e); if (note) { guardNotes.push(note); onLog(`  ! ${note.slice(0, 160)}`); } });
     // Always record with the app sidebar expanded. Its collapsed state persists in localStorage
     // ("sidebar_minimized", packages/ui expanded_state_provider.tsx), and an icon-only sidebar hides
     // every subtab label (Risks, Controls, ...), so the agent concluded those pages didn't exist.
@@ -1238,6 +1351,7 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
     signal?.addEventListener('abort', onAbort, { once: true });
     const page = ctx.pages()[0] || (await ctx.newPage());
     await page.setViewportSize(VIEWPORT);
+    printGuard.watchPopups(page);
 
     // Native dialogs are auto-dismissed by the driver and leave no trace in the DOM, the
     // accessibility tree, or a screenshot — so a page that reports failure through window.alert()
@@ -1408,7 +1522,9 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
     for (let turn = 0; turn < maxSteps; turn++) {
       throwIfCancelled();
       settledFrame = null;
-      const pauseStatus = await handleTakeOverPause(page, onLog);
+      let pauseStatus;
+      try { pauseStatus = await handleTakeOverPause(page, onLog); }
+      catch (e) { if (e?.code !== 'page_stuck') throw e; onLog(`  ✗ ${e.message}`); failReason = e.message; break; }
       if (pauseStatus === 'finish') { finished = true; break; }
       if (pauseStatus === 'skip') {
         onLog(`⏭ Turn ${turn + 1} skipped by user via HUD control.`);
@@ -1458,8 +1574,13 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       }
       const totalPlanSteps = (guidance?.steps?.length) || 10;
       const currentPlanStep = Math.min(turn + 1, totalPlanSteps);
-      await ensureVisualHud(page, { title: item.title, stepNum: currentPlanStep, totalSteps: totalPlanSteps });
-      const snap = await page.evaluate(SNAPSHOT_FN);
+      let snap;
+      try {
+        snap = await withDeadline((async () => {
+          await ensureVisualHud(page, { title: item.title, stepNum: currentPlanStep, totalSteps: totalPlanSteps });
+          return page.evaluate(SNAPSHOT_FN);
+        })(), PAGE_STUCK_MS, pageStuck('after the last action'));
+      } catch (e) { if (e?.code !== 'page_stuck') throw e; onLog(`  ✗ ${e.message}`); failReason = e.message; break; }
       if (endFrame && turn > 0) {
         const buf = await grabFrame().catch(() => null);
         settledFrame = buf ? { buf, url: snap.url, title: snap.title } : null;
@@ -1473,6 +1594,10 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
         const said = pendingDialogs.splice(0).join(' | ');
         if (last && !last.error) last.outcome = `alert: ${said}${last.outcome ? ` (page otherwise: ${last.outcome})` : ''}`;
         onLog(`  ! page said: ${said.slice(0, 160)}`);
+      }
+      if (guardNotes.length) {
+        const said = guardNotes.splice(0).join(' | ');
+        if (last && !last.error) last.outcome = `${said}${last.outcome ? ` (page otherwise: ${last.outcome})` : ''}`;
       }
       prevSnap = snap;
       if (reshooting()) guidance.progressNote = reshootNote(guidance, progress);
@@ -1581,9 +1706,29 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
         continue;
       }
 
+      // Studio v2 chat: a switch/checkbox/option step whose control already shows the asked state (alreadySetReason).
+      // Nothing is clicked (that would undo it); the slide shows the control as it is, tied to that plan step.
+      if (decision.action === 'already' && planStepMode()) {
+        const elA = Number.isInteger(elementId) ? snap.elements.find((e) => e.id === elementId) : null;
+        const ps = approvedStep ? guidance.steps.find((st) => st?.id === approvedStep) : null;
+        const why = !ps ? '"already" must name the planStep it satisfies' : alreadySetReason(elA, ps, decision.text);
+        if (why) { history.push({ action: 'already', name: elA?.name, error: `refused — ${why}` }); onLog(`  ! already refused: ${why.slice(0, 160)}`); continue; }
+        await page.evaluate(BRING_INTO_VIEW_FN, elementId).catch(() => {});
+        await page.waitForTimeout(150);
+        const fpA = await page.evaluate(FINGERPRINT_FN, elementId).catch(() => null);
+        await pushStep(snap, { action: 'view', target: fpA, alreadySet: true, aiReason: decision.reason || undefined });
+        history.push({ action: 'already', name: elA.name, outcome: 'left as it is: it already shows the state the step asks for (slide captured)' });
+        onLog(`  = "${elA.name}" already in the asked state: captured, not clicked`);
+        continue;
+      }
       const el = Number.isInteger(elementId) ? snap.elements.find((e) => e.id === elementId) : null;
       if (!el) { history.push({ action: decision.action, error: `elementId ${decision.elementId} is not in the list` }); continue; }
       if (!['click', 'type', 'upload', 'hover'].includes(decision.action)) { history.push({ action: decision.action, error: 'unknown action' }); continue; }
+      // Studio v2 chat: a server-supplied label (plan evidence kind "server") is confirmed on the live page first.
+      if (planStepMode() && approvedStep) {
+        const exp = expectedLabelReason(el, guidance.steps.find((st) => st?.id === approvedStep));
+        if (exp) { history.push({ action: decision.action, name: el.name, error: exp }); onLog(`  ! ${exp.slice(0, 160)}`); continue; }
+      }
       // The company switcher is refused before the click (see companySwitcherReason): the recording stays in
       // the company it started in.
       const offLimits = companySwitcherReason(snap.elements, el, companyId, decision.action);
@@ -1750,99 +1895,103 @@ export async function runAiRecord(item, { onLog = () => {}, signal, profileDir =
       const restoreHud = () => page.evaluate(() => { const hud = document.getElementById('__hadrius_hud__'); if (hud) hud.style.display = ''; }).catch(() => {});
 
       try {
-        if (decision.action === 'click') {
-          let clicked = false;
-          // Sliders: click the TRACK about a third of the way along, like a person would. A slider
-          // with no starting value (e.g. Create risk's Inherent risk Impact, value [null]) has a thumb
-          // that clicks and arrow keys can't move, but a pointer press on the track still sets it.
-          if (el.role === 'slider') {
-            const tb = await page.evaluate((id) => {
-              let n = document.querySelector(`[data-kb-ai-id="${id}"]`);
-              for (let i = 0; n && i < 6; i++, n = n.parentElement) {
-                const r = n.getBoundingClientRect();
-                if (r.width > 60) return { x: r.x, y: r.y, w: r.width, h: r.height };
+        // A page that stops answering mid-action (a print window, a system dialog) stops the take fast, with a reason.
+        await withDeadline((async () => {
+          if (decision.action === 'click') {
+            let clicked = false;
+            // Sliders: click the TRACK about a third of the way along, like a person would. A slider
+            // with no starting value (e.g. Create risk's Inherent risk Impact, value [null]) has a thumb
+            // that clicks and arrow keys can't move, but a pointer press on the track still sets it.
+            if (el.role === 'slider') {
+              const tb = await page.evaluate((id) => {
+                let n = document.querySelector(`[data-kb-ai-id="${id}"]`);
+                for (let i = 0; n && i < 6; i++, n = n.parentElement) {
+                  const r = n.getBoundingClientRect();
+                  if (r.width > 60) return { x: r.x, y: r.y, w: r.width, h: r.height };
+                }
+                return null;
+              }, elementId).catch(() => null);
+              if (tb) {
+                await page.mouse.click(tb.x + tb.w * 0.35, tb.y + tb.h / 2);
+                clicked = true;
+                onLog(`  slider "${el.name}": clicked its track at 35%`);
               }
-              return null;
-            }, elementId).catch(() => null);
-            if (tb) {
-              await page.mouse.click(tb.x + tb.w * 0.35, tb.y + tb.h / 2);
-              clicked = true;
-              onLog(`  slider "${el.name}": clicked its track at 35%`);
             }
-          }
-          if (!clicked && activateWithKeyboard) {
-            // Focus + key: menu items, options and buttons activate on Enter, and it sidesteps
-            // pointer-event quirks (e.g. a menu closing on pointerdown before the item's own handler).
-            // Radios, checkboxes and switches activate on SPACE — Enter does nothing to them (or
-            // submits the surrounding form), which made every keyboard retry on a radio a no-op.
-            await loc.focus({ timeout: 2500 });
-            await page.keyboard.press(['radio', 'checkbox', 'switch', 'menuitemradio', 'menuitemcheckbox'].includes(el.role) ? 'Space' : 'Enter');
-            clicked = true;
-          }
-          let clickErr = null;
-          try {
-            if (!clicked) { await loc.click({ timeout: 2500 }); clicked = true; }
-          } catch (e) { clickErr = String(e.message || e).split('\n')[0].slice(0, 160); }
-          if (clickErr) onLog(`  (click "${el.name}" did not complete normally: ${clickErr} — falling back)`);
-          // A menu item that is still in the DOM after being clicked means the menu didn't act on the
-          // click; give it the keyboard path right away rather than reporting "no visible change".
-          // NOT for menuitemradio/menuitemcheckbox: a checkbox-style menu item is commonly built to
-          // stay open after selection (multi-select pickers keep the menu up so you can pick several
-          // without reopening it) — "still in the DOM" there is the normal, successful outcome, not
-          // evidence the click failed. Retrying with Enter anyway (the wrong key for these roles to
-          // begin with — they toggle on Space, see below) could re-fire selection and toggle a
-          // genuinely-successful check right back off, which is indistinguishable from the click
-          // having done nothing at all. This exact pattern made every reviewer in an
-          // "Add reviewer step" checkbox picker read as unresponsive even though the first click on
-          // each one had actually worked.
-          if (clicked && !activateWithKeyboard && ['menuitem', 'option'].includes(el.role)) {
-            await page.waitForTimeout(300);
-            const stillThere = await loc.count().catch(() => 0);
-            if (stillThere) {
-              try { await loc.focus({ timeout: 1000 }); await page.keyboard.press('Enter'); onLog(`  menu item "${el.name}" ignored the click — activated with Enter`); } catch (_) {}
-            }
-          }
-
-          // Native element.click() next — it bypasses hit-testing entirely, so it still lands on the
-          // right element when some unrelated overlay (e.g. a still-open search-results dropdown from
-          // an earlier field) visually sits on top of the target. This used to run AFTER the
-          // coordinate-based mouse click below, but that click is real hit-testing: aimed at a radio
-          // covered by a stray dropdown, it silently clicks the dropdown instead, doesn't throw, and
-          // got marked `clicked = true` — so this far more reliable fallback never ran. That exact
-          // sequence (an open representative-search dropdown overlapping the amendment-type radios
-          // below it) is what made every retry on the U4 amendment radios a no-op.
-          if (!clicked) {
-            const hit = await page.evaluate((id) => {
-              const target = document.querySelector(`[data-kb-ai-id="${id}"]`);
-              if (!target) return false;
-              target.scrollIntoView({ block: 'nearest' });
-              target.click();
-              target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-              return true;
-            }, elementId).catch(() => false);
-            if (hit) clicked = true;
-          }
-
-          if (!clicked) {
-            const b = await loc.boundingBox().catch(() => null);
-            if (b && b.width > 0 && b.height > 0) {
-              await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
+            if (!clicked && activateWithKeyboard) {
+              // Focus + key: menu items, options and buttons activate on Enter, and it sidesteps
+              // pointer-event quirks (e.g. a menu closing on pointerdown before the item's own handler).
+              // Radios, checkboxes and switches activate on SPACE — Enter does nothing to them (or
+              // submits the surrounding form), which made every keyboard retry on a radio a no-op.
+              await loc.focus({ timeout: 2500 });
+              await page.keyboard.press(['radio', 'checkbox', 'switch', 'menuitemradio', 'menuitemcheckbox'].includes(el.role) ? 'Space' : 'Enter');
               clicked = true;
             }
+            let clickErr = null;
+            try {
+              if (!clicked) { await loc.click({ timeout: 2500 }); clicked = true; }
+            } catch (e) { clickErr = String(e.message || e).split('\n')[0].slice(0, 160); }
+            if (clickErr) onLog(`  (click "${el.name}" did not complete normally: ${clickErr} — falling back)`);
+            // A menu item that is still in the DOM after being clicked means the menu didn't act on the
+            // click; give it the keyboard path right away rather than reporting "no visible change".
+            // NOT for menuitemradio/menuitemcheckbox: a checkbox-style menu item is commonly built to
+            // stay open after selection (multi-select pickers keep the menu up so you can pick several
+            // without reopening it) — "still in the DOM" there is the normal, successful outcome, not
+            // evidence the click failed. Retrying with Enter anyway (the wrong key for these roles to
+            // begin with — they toggle on Space, see below) could re-fire selection and toggle a
+            // genuinely-successful check right back off, which is indistinguishable from the click
+            // having done nothing at all. This exact pattern made every reviewer in an
+            // "Add reviewer step" checkbox picker read as unresponsive even though the first click on
+            // each one had actually worked.
+            if (clicked && !activateWithKeyboard && ['menuitem', 'option'].includes(el.role)) {
+              await page.waitForTimeout(300);
+              const stillThere = await loc.count().catch(() => 0);
+              if (stillThere) {
+                try { await loc.focus({ timeout: 1000 }); await page.keyboard.press('Enter'); onLog(`  menu item "${el.name}" ignored the click — activated with Enter`); } catch (_) {}
+              }
+            }
+
+            // Native element.click() next — it bypasses hit-testing entirely, so it still lands on the
+            // right element when some unrelated overlay (e.g. a still-open search-results dropdown from
+            // an earlier field) visually sits on top of the target. This used to run AFTER the
+            // coordinate-based mouse click below, but that click is real hit-testing: aimed at a radio
+            // covered by a stray dropdown, it silently clicks the dropdown instead, doesn't throw, and
+            // got marked `clicked = true` — so this far more reliable fallback never ran. That exact
+            // sequence (an open representative-search dropdown overlapping the amendment-type radios
+            // below it) is what made every retry on the U4 amendment radios a no-op.
+            if (!clicked) {
+              const hit = await page.evaluate((id) => {
+                const target = document.querySelector(`[data-kb-ai-id="${id}"]`);
+                if (!target) return false;
+                target.scrollIntoView({ block: 'nearest' });
+                target.click();
+                target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                return true;
+              }, elementId).catch(() => false);
+              if (hit) clicked = true;
+            }
+
+            if (!clicked) {
+              const b = await loc.boundingBox().catch(() => null);
+              if (b && b.width > 0 && b.height > 0) {
+                await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
+                clicked = true;
+              }
+            }
+          } else if (decision.action === 'upload') {
+            const { how, file } = await attachFile(page, loc, text);
+            onLog(`  attached ${path.basename(file)} (${how})`);
+          } else {
+            // Focus, don't click, to start typing: a pointer click on a field bubbles to whatever the
+            // field sits inside — in a dialog rendered within a clickable table row, that click reached
+            // the row's own handler and navigated away mid-rename. Focus has no such side effects.
+            try { await loc.focus({ timeout: 2500 }); } catch (_) { try { await loc.click({ timeout: 2500 }); } catch (_) {} }
+            try { await loc.fill(text); } catch (_) { await loc.type(text, { delay: 15 }); }
+            await loc.dispatchEvent('input').catch(() => {});
+            await loc.dispatchEvent('change').catch(() => {});
           }
-        } else if (decision.action === 'upload') {
-          const { how, file } = await attachFile(page, loc, text);
-          onLog(`  attached ${path.basename(file)} (${how})`);
-        } else {
-          // Focus, don't click, to start typing: a pointer click on a field bubbles to whatever the
-          // field sits inside — in a dialog rendered within a clickable table row, that click reached
-          // the row's own handler and navigated away mid-rename. Focus has no such side effects.
-          try { await loc.focus({ timeout: 2500 }); } catch (_) { try { await loc.click({ timeout: 2500 }); } catch (_) {} }
-          try { await loc.fill(text); } catch (_) { await loc.type(text, { delay: 15 }); }
-          await loc.dispatchEvent('input').catch(() => {});
-          await loc.dispatchEvent('change').catch(() => {});
-        }
+        })(), PAGE_STUCK_MS, pageStuck(`after ${decision.action} "${String(el.name || '').slice(0, 60)}"`));
       } catch (e) {
+        if (e?.code === 'page_stuck') { steps.pop(); onLog(`  ✗ ${e.message}`); failReason = e.message; break; }   // no more page calls: they would hang too
         if (hudHidden) await restoreHud();
         await clearSpotlight(page);
         if (signal?.aborted) throw new Error('cancelled');

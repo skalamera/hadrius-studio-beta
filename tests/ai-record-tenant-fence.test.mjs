@@ -93,6 +93,6 @@ test('a request naming another company is blocked before it leaves the browser, 
     assert.deepEqual(fenced.results, ['sent 200', 'not sent', 'not sent', 'not sent']);
     assert.deepEqual(fenced.server, ['GET /api/company/1150/announcements/'], 'the other company never received anything, the write included');
     assert.equal(fenced.breaches.length, 1, 'reported once, for the first of them');
-    assert.match(fenced.breaches[0], /^tenant fence: the browser requested company 5 \(POST \/api\/company\/5\/items\/\) while recording in company 1150; the run was stopped$/);
+    assert.match(fenced.breaches[0], /^tenant fence: the browser requested company 5 \(POST \/api\/company\/5\/items\/\) while recording in company 1150 on page \/; the run was stopped$/, 'it names the request, both companies and the page it came from');
   } finally { await browser.close(); srv.close(); }
 });
