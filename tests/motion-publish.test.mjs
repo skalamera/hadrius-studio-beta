@@ -858,3 +858,40 @@ test('Studio reads "live" from the article the shared script names now (a repoin
   y.basePylon.article.is_published = false;
   assert.equal((await y.pub.status('Demo', { light: true })).published.article.live, false, 'no article in the shared script: the baseline one');
 });
+
+test('while a publish runs (minutes), its own unfinished journal is not reported as an interrupted publish: no false recovery_required', async (t) => {
+  let release; const gate = new Promise((r) => { release = r; });
+  let reached; const atDrive = new Promise((r) => { reached = r; });
+  const x = world(t, { fail: { uploadVideo: async () => { reached(); await gate; } } });
+  x.render();
+  let st = await x.pub.status('Demo');
+  const pr = await x.pub.prepare('Demo', { revision: st.revision, version: st.version, sha256: st.review.sha256 });
+  assert.equal(pr.code, 200, JSON.stringify(pr.body));
+  st = await x.pub.status('Demo');
+  const r = await x.pub.publish('Demo', { revision: st.revision, version: st.version, sha256: st.review.sha256, reviewSha256: st.reviewManifest.sha256, reviewedOutputs: true, confirm: x.tokens(st) });
+  assert.equal(r.code, 200, JSON.stringify(r.body));
+  await atDrive;                                                   // the journal is written; the Drive upload is in flight
+  const journals = fs.readdirSync(path.join(x.dir, 'publish'));
+  assert.equal(journals.length, 1, 'the running publish has its journal on disk');
+  const during = await x.pub.status('Demo');
+  assert.equal(during.job.status, 'publishing');
+  assert.deepEqual(during.interrupted, [], 'the live publish is not an interrupted one');
+  assert.equal(during.refusals.some((f) => f.code === 'recovery_required'), false, JSON.stringify(during.refusals));
+  const light = await x.pub.status('Demo', { light: true });
+  assert.deepEqual(light.interrupted, []);
+  release(); await r.done;
+  const after = await x.pub.status('Demo');
+  assert.equal(after.job.status, 'published', after.job.error);
+  assert.deepEqual(after.interrupted, []);
+});
+
+test('an unfinished journal that is NOT the live publish still requires recovery (after a restart the job is forgotten)', async (t) => {
+  const x = world(t);
+  x.render();
+  const id = crypto.randomUUID();
+  fs.mkdirSync(path.join(x.dir, 'publish', id), { recursive: true });
+  fs.writeFileSync(path.join(x.dir, 'publish', id, 'journal.json'), JSON.stringify({ startedAt: '2026-12-01T11:00:00.000Z', publishId: id }));
+  const st = await x.pub.status('Demo');
+  assert.deepEqual(st.interrupted.map((i) => [i.publishId, i.status]), [[id, 'interrupted']]);
+  assert.ok(st.refusals.some((f) => f.code === 'recovery_required'));
+});

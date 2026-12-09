@@ -185,7 +185,14 @@ export function createMotionPublisher(deps) {
   const libraryConfigured = deps.libraryConfigured || (() => true);
   const pylonConnected = deps.pylonConnected || (async () => ({ connected: true }));
   const writerAllowed = deps.writerAllowed || (() => true);
-  const readInterrupted = deps.readInterrupted || ((name) => listInterruptedMotionPublishes(REPO_ROOT, name));
+  const readJournals = deps.readInterrupted || ((name) => listInterruptedMotionPublishes(REPO_ROOT, name));
+  // The publish running right now has an unfinished journal too: it is in progress, not interrupted. Reporting it as
+  // "recovery required" while it ran (about 5 minutes) misled the operator, so only journals of publishes that are
+  // NOT live in this bridge count (jobs below is the live record; a restart forgets it, and then they do count).
+  const readInterrupted = (name) => {
+    const live = jobs.get(name)?.status === 'publishing' ? jobs.get(name).publishId : null;
+    return readJournals(name).filter((i) => !live || i.publishId !== live);
+  };
   const { drive, uploadVideo, findVideo = async () => null, trashFile, pylon, library, scriptPath, sheet } = deps;
   const uploadRecordings = deps.uploadRecordings || (async () => ({ files: 0 }));
   const resolveModule = deps.resolveModule || (async (n, s) => s?.module || '');
