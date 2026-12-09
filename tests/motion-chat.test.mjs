@@ -80,7 +80,8 @@ async function harness(t, over = {}) {
     }
     if (rec.mode === 'tenant') throw new Error('tenant fence: the browser requested company 7 (GET /x) while recording in company 1150; the run was stopped');
     shot({ action: 'click', target: { name: 'Item' } });                       // a helper action: silent
-    shot({ action: 'click', target: { name: 'Assign risk' }, planStepId: rec.mode === 'unmapped' ? undefined : 'p02' });
+    // 'already': the recorder found the control already in the asked state and captured it without clicking.
+    shot({ action: rec.mode === 'already' ? 'view' : 'click', target: { name: 'Assign risk' }, planStepId: rec.mode === 'unmapped' ? undefined : 'p02', ...(rec.mode === 'already' ? { alreadySet: true } : {}) });
     shot({ action: 'view', endFrame: true });
     return { script: { name: item.title, title: item.title, recording: { id, recordedAt: 'x' }, environment: { startUrl: 'https://app.hadrius.com/marketing?company_id=1150' }, steps } };
   };
@@ -1726,4 +1727,57 @@ test('activity: slide chat entries and drawn screens keep their own activity', a
   const done = await approveAndWait(h2);
   assert.equal(done.state, 'ready', JSON.stringify(done.error));
   assert.deepEqual(done.activity.items.map((i) => [i.text, i.purpose]), [['Searching the code for “Assign risk dialog”', 'draw'], ['Drawing the dialog.', 'draw-repair']]);
+});
+
+// ---------------------------------------------------------------- the 34-video re-shoot defects
+test('a clarifying question over 300 characters is shortened and asked, never a failed chat', async (t) => {
+  const h = await harness(t);
+  const long = 'The current code no longer matches the saved lesson. Clicking "New group" opens a "Create new group" sheet with Name, Category, Description and a people picker, and nothing else. ' + 'There is no Group name field and no Onboarding checklist step any more, so the old steps cannot be followed. '.repeat(2) + 'Should the video show the new sheet instead?';
+  assert.ok(long.length > 300);
+  h.replies.push({ text: JSON.stringify({ kind: 'clarify', questions: [long, 'Admin or employee?'] }) });
+  const a = await h.call('POST', '/motion/chat', { message: 'Re-shoot Creating Groups and Custom Permissions.', requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('clarifying', 'failed'));
+  assert.equal(g.state, 'clarifying', JSON.stringify(g.error));
+  const [q1, q2] = g.messages.at(-1).questions;
+  assert.ok(q1.length <= 300 && q1.startsWith('The current code no longer matches the saved lesson.'), q1);
+  assert.equal(q2, 'Admin or employee?');
+});
+
+test('steps the person listed that the plan leaves out are named on the plan and in the chat, never dropped silently', async (t) => {
+  const h = await harness(t);
+  h.replies.push({ text: planReply() });
+  const message = ['Steps (narration exactly as given):', '1. navigate /marketing. "Start on the marketing list."', '2. click "Assign risk". "Click Assign risk to score the item."',
+    '3. view the "Risk score" field. "The score goes here, from one to five."', '4. click "Save score". "Saving records the score on the item."'].join('\n');
+  const a = await h.call('POST', '/motion/chat', { message, requestId: rid() });
+  const g = await h.until(a.body.id, h.stateIs('awaiting_approval', 'failed'));
+  assert.equal(g.state, 'awaiting_approval', JSON.stringify(g.error));
+  assert.deepEqual(g.droppedSteps.map((d) => d.n), [3, 4]);
+  assert.match(g.messages.at(-1).text, /Your message listed 4 steps, and this plan leaves out 2 of them: 3 \(view the "Risk score" field.*\); 4 \(click "Save score".*\)\. Reply to ask Claude to add them back, or approve the plan without them\./);
+  assert.match(h.asks[0].prompt, /keep every listed step as its own plan step/);
+  // A plan that covers every listed step says nothing extra.
+  const h2 = await harness(t);
+  h2.replies.push({ text: planReply() });
+  const b = await h2.call('POST', '/motion/chat', { message: message.split('\n').slice(0, 3).join('\n'), requestId: rid() });
+  const g2 = await h2.until(b.body.id, h2.stateIs('awaiting_approval', 'failed'));
+  assert.equal(g2.droppedSteps, null);
+  assert.doesNotMatch(g2.messages.at(-1).text, /leaves out/);
+});
+
+test('a switch step the recorder found already in the asked state gets its own slide and line; the build is not unmapped', async (t) => {
+  const h = await harness(t);
+  h.rec.mode = 'already';
+  const done = await toReady(h);
+  assert.equal(done.state, 'ready');
+  const script = JSON.parse(fs.readFileSync(path.join(h.root, 'out', '_motion', '_drafts', done.projectId, 'script.json'), 'utf8'));
+  const slide = script.steps.find((st) => st.planStepId === 'p02');
+  assert.equal(slide.alreadySet, true);
+  assert.equal(slide.narration, 'Click Assign risk to score the item.');
+});
+
+test('a tenant-fence stop names the request, the other company and the page in the chat', async (t) => {
+  const h = await harness(t);
+  h.rec.mode = 'tenant';
+  const done = await approveAndWait(h);
+  assert.equal(done.state, 'failed');
+  assert.match(done.error.message, /the recording tried to leave the Hadrius Academy company, so it was stopped \(a GET request to \/x named company 7 instead of 1150\)\. Nothing was built\./);
 });

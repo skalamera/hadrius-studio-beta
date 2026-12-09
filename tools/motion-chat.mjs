@@ -43,6 +43,7 @@ import { planPrompt, replyFormatPrompt, planRepairPrompt, routeRepairPrompt, ste
 import {
   MOTION_MODEL, MOTION_EFFORT, ACADEMY, DRAW_UNAVAILABLE, PolicyError, modelEvidence, modelRefusal, checkMessage, validatePlan, validateQuestions,
   planVersionOf, approvalVersionOf, validateSettings, stepRepairProblem, rejectedPlanOf, recorderStep, attachNarration, applyOneSlide, applyAllSlides, slideAnswer, captureFallback, holdSentence, drawingPhase,
+  droppedSteps, listedSteps, droppedSentence,
   drawingEvent, DRAW_LIMIT, DRAW_LIMIT_LIFTED, drawLimitMessage, drawLimitHard, isDrawAnyway, changesState, appRoute,
 } from './motion-chat-policy.mjs';
 import { pngSize } from './motion-drawn.mjs';
@@ -254,7 +255,7 @@ export function createMotionChat(deps) {
     const events = after === null ? c.events.slice(-100) : c.events.filter((e) => e.seq > after);
     const truncated = after !== null && (events.length > 100 || (c.events.length && c.events[0].seq > after + 1));
     return {
-      ok: true, id: c.id, kind: c.kind, revision: c.revision, state: c.state, messages: c.messages, plan: c.plan, planVersion: c.planVersion,
+      ok: true, id: c.id, kind: c.kind, revision: c.revision, state: c.state, messages: c.messages, plan: c.plan, planVersion: c.planVersion, droppedSteps: c.droppedSteps || null,
       settings: c.approval?.settings || null, approval: c.approval ? { planVersion: c.approval.planVersion, approvalVersion: c.approval.approvalVersion, at: c.approval.at } : null,
       progress: c.progress, events: events.slice(-100), eventsTruncated: !!truncated, lastSeq: c.nextSeq - 1,
       projectId: c.projectId, sceneId: c.sceneId, projectRevision: c.baseRevision, projectVersion: c.baseVersion,
@@ -367,7 +368,11 @@ export function createMotionChat(deps) {
         return finish(id, opId, withEvidence((x) => {
           if (extra.length) x.modelEvidence = [...x.modelEvidence, ...extra].slice(-50);
           x.state = 'awaiting_approval'; x.error = null; x.rejectedPlan = null; x.plan = plan; x.planVersion = planVersion; x.planEvidence = ev;
-          x.messages.push({ role: 'assistant', kind: 'plan', text: 'Here is the plan. Check the steps and narration, choose the settings, then approve it to start the capture in Hadrius Academy.', at: now() });
+          // Steps the person listed that the plan leaves out are said out loud, never dropped silently.
+          const dropped = droppedSteps(x.messages, plan);
+          x.droppedSteps = dropped.length ? dropped : null;
+          const intro = 'Here is the plan. Check the steps and narration, choose the settings, then approve it to start the capture in Hadrius Academy.';
+          x.messages.push({ role: 'assistant', kind: 'plan', text: dropped.length ? `${intro} ${droppedSentence(dropped, listedSteps(x.messages).length)}` : intro, ...(dropped.length ? { dropped } : {}), at: now() });
           x.progress = { phase: 'Waiting for your approval', steps: plan.steps.map((s) => ({ id: s.id, instruction: s.instruction, status: 'pending' })) };
           pushEvent(x, now(), { kind: 'phase', message: 'Waiting for your approval' });
         }));
@@ -894,7 +899,7 @@ export function createMotionChat(deps) {
         c.requests[body.requestId.toLowerCase()] = { fingerprint: fp, ack };
         return c;
       }
-      Object.assign(c, { state: 'thinking', plan: null, planVersion: null, planEvidence: null, approval: null, error: null, result: null, projectId: null, build: null, drawPending: null, drawLimitLifted: false });
+      Object.assign(c, { state: 'thinking', plan: null, planVersion: null, planEvidence: null, droppedSteps: null, approval: null, error: null, result: null, projectId: null, build: null, drawPending: null, drawLimitLifted: false });
       c.operation = { id: uuid(), epoch: c.operation.epoch + 1, owner: bootId, cancelRequested: false };
       c.progress = { phase: 'Reading your answer', steps: [] };
       pushEvent(c, now(), { kind: 'phase', message: 'Reading your answer' });

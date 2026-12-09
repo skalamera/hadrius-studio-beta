@@ -840,6 +840,7 @@ html[data-theme=dark] .cc-state-ready{color:#9fefbd}
 html[data-theme=dark] .cc-pill{background:var(--purple-soft);color:var(--purple2,#b4ace1);border:1px solid var(--purple-border)}
 html[data-theme=dark] .cc-pill-soft{background:var(--soft);color:var(--muted);border-color:var(--line)}
 html[data-theme=dark] .cc-summary{color:var(--ink)}
+html[data-theme=dark] .cc-dropped{background:#342d14;border:1px solid #5a5130;color:#f5bc99}
 html[data-theme=dark] .cc-step{border-top:1px solid var(--line)}
 html[data-theme=dark] .cc-step:first-child{border-top:0}
 html[data-theme=dark] .cc-n{background:var(--purple-soft);color:var(--purple2,#b4ace1)}

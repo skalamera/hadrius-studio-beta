@@ -135,6 +135,10 @@
 .cc-summary{color:var(--ink);font-size:13px}
 .cc-pre strong{font-size:12px}
 .cc-pre ul{margin:4px 0 0;padding-left:18px;font-size:12.5px;line-height:1.5}
+.cc-dropped{margin:10px 0;padding:8px 10px;border-radius:8px;background:#fffbeb;border:1px solid #fde68a;color:#92400e}
+.cc-dropped strong{font-size:12px}
+.cc-dropped ul{margin:4px 0 0;padding-left:18px;font-size:12.5px;line-height:1.5}
+.cc-dropped p{margin:4px 0 0;font-size:12px}
 .cc-steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
 .cc-step{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-top:1px solid var(--line)}
 .cc-step:first-child{border-top:0}

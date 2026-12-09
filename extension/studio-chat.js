@@ -703,6 +703,14 @@
     head.append(meta);
     card.append(head);
     if (p.summary) card.append(el('p', 'cc-summary', p.summary));
+    // Steps the person listed that this plan leaves out (the bridge's droppedSteps): said on the card, never silent.
+    if (Array.isArray(c.droppedSteps) && c.droppedSteps.length) {
+      const box = el('div', 'cc-dropped'); box.setAttribute('role', 'note');
+      box.append(el('strong', '', c.droppedSteps.length === 1 ? 'One step you listed is not in this plan' : `${c.droppedSteps.length} steps you listed are not in this plan`));
+      const ul = el('ul'); for (const d of c.droppedSteps) ul.append(el('li', '', `${d.n}. ${d.text}`));
+      box.append(ul, el('p', '', 'Reply to ask Claude to add them back, or approve without them.'));
+      card.append(box);
+    }
     if (Array.isArray(p.prerequisites) && p.prerequisites.length) {
       const pre = el('div', 'cc-pre'); pre.append(el('strong', '', 'Before it starts'));
       const ul = el('ul'); for (const x of p.prerequisites) ul.append(el('li', '', typeof x === 'string' ? x : x?.text || JSON.stringify(x)));

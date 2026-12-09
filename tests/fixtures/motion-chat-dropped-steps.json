@@ -1,0 +1,148 @@
+{
+ "claude": {
+  "message": "Title (keep exactly): How to Connect Claude or Archiving\nModule: Communications. Hadrius Academy (1150) only. View-only lesson: never type an API key, never click \"Save and verify\", never open external links (View instructions / Open in help center open other sites; only show them).\n\nVerified live: /settings/product (Settings: Product, Account, Notifications, Email templates, Exports, Firms & FINRA, \"Integrations\") -> /settings/integrations (sections incl. AI assistants with a Claude card and \"Connect\") -> /settings/integrations?integration=anthropic shows \"Claude\", \"Set up Claude\", \"Before you begin\" (Claude Enterprise plan required), \"Get a Compliance API key from Claude\" with \"View instructions\", \"Add the values to Hadrius\" with \"API key\", \"Capture activity feed\", \"Save and verify\".\n\nSteps (narration exactly as given):\n1. navigate /settings/product. \"Let's set up Claude archiving, so your firm's Claude conversations are captured for review. Everything starts in Settings.\"\n2. click \"Integrations\". \"Connections to outside tools like Claude are managed under Integrations.\"\n3. view the Claude card in the AI assistants section. \"Claude sits with the AI assistants, and shows Not connected until setup is finished.\"\n4. click \"Connect\" on the Claude card. \"Let's start the connection for Claude.\"\n5. view \"Before you begin\". \"This connector needs a Claude Enterprise plan, because it uses the Claude Compliance API.\"\n6. view \"View instructions\" (do not click). \"Setup has two parts. First, the instructions show how to create a Compliance API key in your Claude organization.\"\n7. view the \"API key\" field (do not type). \"Then the key goes here, under Add the values to Hadrius.\"\n8. view \"Capture activity feed\". \"Turning this on also brings your Claude organization's activity feed into Event Watch.\"\n9. view \"Save and verify\" (do not click). Final slide, nothing after. \"Save and verify checks the key with Claude, then confirms your conversations will be archived.\"",
+  "steps": [
+   {
+    "id": "p01",
+    "action": "navigate",
+    "label": "",
+    "instruction": "Navigate to /settings/product.",
+    "narration": "Let's set up Claude archiving, so your firm's Claude conversations are captured for review. Everything starts in Settings.",
+    "route": "/settings/product"
+   },
+   {
+    "id": "p02",
+    "action": "click",
+    "label": "Integrations",
+    "instruction": "Click the \"Integrations\" tab in the Settings tabs.",
+    "narration": "Connections to outside tools like Claude are managed under Integrations.",
+    "route": "/settings/integrations"
+   },
+   {
+    "id": "p03",
+    "action": "view",
+    "label": "Claude",
+    "instruction": "View the Claude card under the \"AI assistants\" section heading. Do not click anything yet.",
+    "narration": "Claude sits with the AI assistants, and its card offers Connect until setup has started.",
+    "route": ""
+   },
+   {
+    "id": "p04",
+    "action": "click",
+    "label": "Connect",
+    "instruction": "Click the \"Connect\" button on the Claude card.",
+    "narration": "Let's start the connection for Claude.",
+    "route": "/settings/integrations?integration=anthropic"
+   },
+   {
+    "id": "p05",
+    "action": "view",
+    "label": "Before you begin",
+    "instruction": "On the Claude page, view the \"Before you begin\" note at the top of the \"Set up Claude\" section.",
+    "narration": "This connector needs a Claude Enterprise plan, because it uses the Claude Compliance API.",
+    "route": ""
+   },
+   {
+    "id": "p06",
+    "action": "view",
+    "label": "View instructions",
+    "instruction": "View the \"View instructions\" button under the step \"Get a Compliance API key from Claude\". Do not click it, because it opens an external help-center page.",
+    "narration": "Setup has two parts. First, the instructions show how to create a Compliance API key in your Claude organization.",
+    "route": ""
+   }
+  ]
+ },
+ "disclosures": {
+  "message": "Title (keep exactly): Assigning Disclosures\nModule: People oversight. Hadrius Academy (1150) only. End on the final state; no navigating afterwards.\n\nRecipient: ONLY the demo employee \"Optimus Prime\" (never a whole group, never select all). Reviewer: \"Stephen Skalamera\". Template: \"Outside business activity\".\nVerified, do not re-read more than the wizard file: /people-oversight/disclosures toolbar \"Assign disclosures\" (src/features/disclosures/approvals/index.tsx 465-485) opens src/features/disclosures/assign_wizard/dialog_assign_disclosures.tsx (panels with \"Next\"; last panel button \"Assign disclosures\" 851; summary \"1 disclosure will be created\"). Add the silent \"Next\" clicks the wizard needs between the steps below.\n\nSteps (narration exactly as given; Next clicks have no line):\n1. navigate /people-oversight/disclosures. \"We're in People oversight, where disclosure requests get sent out and tracked.\"\n2. click \"Assign disclosures\". \"Disclosures are usually reported ad hoc by employees, but here we assign a fresh round to the team.\"\n3. tick the recipient \"Optimus Prime\". \"First, we choose who needs to file. This can be an individual employee.\"\n4. click the \"Groups\" tab of the recipient picker (select no group). \"Switching to groups lets you pull in whole teams at once.\"\n5. tick the template \"Outside business activity\". \"Now we pick the template, the questionnaire employees will fill out.\"\n6. tick the reviewer \"Stephen Skalamera\". \"Here we name the final reviewer, who signs off once the filing comes back.\"\n7. click \"Assign disclosures\" (final button, summary \"1 disclosure will be created\"). \"Assigning creates one disclosure per recipient, per template, and notifies everyone.\"\n8. view the disclosures list with the new request. Final slide, nothing after. \"Back in the list, the new request is ready to track.\"",
+  "steps": [
+   {
+    "id": "p01",
+    "action": "navigate",
+    "label": "",
+    "instruction": "Navigate to /people-oversight/disclosures.",
+    "narration": "We're in People oversight, where disclosure requests get sent out and tracked.",
+    "route": "/people-oversight/disclosures"
+   },
+   {
+    "id": "p02",
+    "action": "click",
+    "label": "Assign disclosures",
+    "instruction": "Click the \"Assign disclosures\" button in the disclosures toolbar to open the New disclosures wizard.",
+    "narration": "Disclosures are usually reported ad hoc by employees, but here we assign a fresh round to the team.",
+    "route": ""
+   },
+   {
+    "id": "p03",
+    "action": "check",
+    "label": "Optimus Prime (recipient)",
+    "instruction": "On the \"Assign recipients\" panel, click \"Add employees\" on the Employees card and tick the checkbox for the employee Optimus Prime only.",
+    "narration": "First, we choose who needs to file. This can be an individual employee.",
+    "route": ""
+   },
+   {
+    "id": "p05",
+    "action": "click",
+    "label": "Next",
+    "instruction": "Click \"Next\" to go to the \"Select templates\" panel.",
+    "narration": "",
+    "route": ""
+   },
+   {
+    "id": "p06",
+    "action": "check",
+    "label": "Outside business activity (template)",
+    "instruction": "Tick the template Outside business activity.",
+    "narration": "Now we pick the template, the questionnaire employees will fill out.",
+    "route": ""
+   },
+   {
+    "id": "p07",
+    "action": "click",
+    "label": "Next",
+    "instruction": "Click \"Next\" to go to the \"Initial reviewer\" panel.",
+    "narration": "",
+    "route": ""
+   },
+   {
+    "id": "p08",
+    "action": "click",
+    "label": "Next",
+    "instruction": "Leave the \"Initial reviewer\" panel unchanged and click \"Next\" to go to the \"Final reviewer\" panel.",
+    "narration": "",
+    "route": ""
+   },
+   {
+    "id": "p09",
+    "action": "check",
+    "label": "Stephen Skalamera (final reviewer)",
+    "instruction": "On the \"Final reviewer\" panel, click \"Add employees\" on the Employees card and tick Stephen Skalamera.",
+    "narration": "Here we name the final reviewer, who signs off once the filing comes back.",
+    "route": ""
+   },
+   {
+    "id": "p10",
+    "action": "click",
+    "label": "Next",
+    "instruction": "Click \"Next\" to go to the \"Summary\" panel.",
+    "narration": "",
+    "route": ""
+   },
+   {
+    "id": "p11",
+    "action": "click",
+    "label": "Assign disclosures",
+    "instruction": "Check that the summary reads \"1 disclosure will be created\", then click the final \"Assign disclosures\" button.",
+    "narration": "Assigning creates one disclosure per recipient, per template, and notifies everyone.",
+    "route": ""
+   },
+   {
+    "id": "p12",
+    "action": "view",
+    "label": "Disclosures assigned",
+    "instruction": "The dialog closes and the \"Disclosures assigned\" toast reads \"1 disclosure created.\" View the disclosures list with the new request. Do nothing after this.",
+    "narration": "Back in the list, the new request is ready to track.",
+    "route": ""
+   }
+  ]
+ }
+}

@@ -100,7 +100,9 @@ export function appRoute(route, { allowEmpty = false } = {}) {
 const ACTIONS = new Set(['navigate', 'click', 'type', 'select', 'check', 'upload', 'hover', 'view', 'other']);
 const STEP_ID = /^p\d{2,}$/;
 const HTMLISH = /<\s*[a-z!/?]/i;
-const SOURCE_FILE = /^apps\/hadrius-app\/[A-Za-z0-9_./@()[\]-]+$/;
+// A step may be proven by the app's own source or by the shared design-system packages it renders (the DataTable's
+// row checkbox "Select row" lives in packages/pantheon, seen live). The start route keeps its own, stricter rule.
+const SOURCE_FILE = /^(?:apps\/hadrius-app|packages\/(?:pantheon|ui))\/[A-Za-z0-9_./@()[\]-]+$/;
 const str = (v, max, what, { empty = false } = {}) => {
   if (typeof v !== 'string') no('invalid_plan', `${what} is missing`);
   const t = v.trim();
@@ -141,7 +143,11 @@ export const QUOTE_KEPT = 500;
 //    shows the choices rendered from data (.map over records / options={records}); `dataNote` says which record to
 //    pick. The step is flagged liveCheck: the recorder confirms the record in Academy, and a missing record is a
 //    blocked screen (drawn), never a guess.
-export const EVIDENCE_KINDS = Object.freeze(['literal', 'computed', 'data']);
+//  - server: the label is supplied by the server at run time (an integration's setup fields, a configured form), so it
+//    is in no source file. The quote shows the code rendering that value ({fieldLabel(field.name)}, label={f.label});
+//    `serverNote` says where it comes from. The step is flagged liveCheck with `expect` = the label: the recorder only
+//    acts on a control on the live page that reads like it, and otherwise stops (never a guess).
+export const EVIDENCE_KINDS = Object.freeze(['literal', 'computed', 'data', 'server']);
 const flat = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // A needle found in source text: case-insensitive, any whitespace run matches any whitespace run (JSX collapses it).
@@ -176,7 +182,7 @@ function sourceRef(e, who) {
   if (!e || typeof e !== 'object' || Array.isArray(e)) no('ungrounded', `${who} is missing`);
   const file = typeof e.file === 'string' ? e.file.trim() : '';
   if (!file) no('ungrounded', `${who} names no source file`);
-  if (!SOURCE_FILE.test(file) || file.split('/').some((p) => p === '..' || p === '.')) no('ungrounded', `${who} cites a file outside the Hadrius app source (${file.slice(0, 80)})`);
+  if (!SOURCE_FILE.test(file) || file.split('/').some((p) => p === '..' || p === '.')) no('ungrounded', `${who} cites a file outside the Hadrius app and design-system source (${file.slice(0, 80)})`);
   if (!Number.isSafeInteger(e.startLine) || !Number.isSafeInteger(e.endLine) || e.startLine < 1 || e.endLine < e.startLine) no('ungrounded', `${who} cites invalid line numbers (${String(e.startLine).slice(0, 12)} to ${String(e.endLine).slice(0, 12)})`);
   if (e.endLine - e.startLine > 400) no('ungrounded', `${who} cites more than 400 lines`);
   const quote = typeof e.quote === 'string' ? e.quote.trim() : '';
@@ -250,14 +256,21 @@ export function assembleLabel(quote, label, partQuotes) {
   return { ok: false, problem: `its label "${want.slice(0, 60)}" cannot be built from the template in its quote` };
 }
 // The quote of a data choice must show the choices being rendered from data, not written in the code.
-const DATA_LIST = /\.(?:map|flatMap)\s*\(|\b(?:options|items|choices|rows|data|records)\s*=\s*\{\s*[A-Za-z_$]/;
+// A table column's cell renderer (cell: ({ row }) => row.original.name, getValue()) renders each row from data too: a
+// click on a row of a data list is a data choice (seen live: an entity-name cell was refused as "not rendered from data").
+const DATA_LIST = /\.(?:map|flatMap)\s*\(|\b(?:options|items|choices|rows|data|records)\s*=\s*\{\s*[A-Za-z_$]|\brow\??\.original\b|\bcell\s*:\s*\(\s*\{[^}]*\brow\b|\b(?:getValue|renderValue)\s*\(\s*\)/;
+// A value rendered from a runtime expression, in JSX text or a prop: {fieldLabel(field.name)}, label={f.label}.
+const SERVER_VALUE = /\{\s*[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\([^(){}]*\))+\s*\}/;
+// A free-text note the owner reads (dataNote, serverNote): over-long is shortened, never a reason to drop the plan.
+const NOTE_MAX = 300;
+const noteOf = (v, what) => { const n = typeof v === 'string' ? flat(unmark(v)) : ''; return n.length > NOTE_MAX ? clip(n, NOTE_MAX, what) : n; };
 
 // A step's evidence, by kind. Returns the evidence kept on the plan; sets step.liveCheck for a data choice.
 // Throws PolicyError('ungrounded', plain problem).
 function stepEvidenceOf(e, step) {
   if (!e || typeof e !== 'object' || Array.isArray(e)) no('ungrounded', 'it has no source evidence');
   const kind = e.kind === undefined || e.kind === null || e.kind === '' ? 'literal' : e.kind;
-  if (!EVIDENCE_KINDS.includes(kind)) no('ungrounded', `its evidence kind "${String(kind).slice(0, 20)}" is not literal, computed or data`);
+  if (!EVIDENCE_KINDS.includes(kind)) no('ungrounded', `its evidence kind "${String(kind).slice(0, 20)}" is not literal, computed, data or server`);
   const ref = sourceRef(e, 'its evidence');
   if (e.verified !== true) no('ungrounded', `Claude could not confirm ${step.label ? `"${step.label.slice(0, 60)}"` : 'this step'} in the code${reasonOf(e)}`);
   if (kind === 'literal') {
@@ -276,13 +289,22 @@ function stepEvidenceOf(e, step) {
     if (!a.ok) no('ungrounded', a.problem);
     return { verified: true, kind, ...kept(ref, [a.template]), parts: parts.map((p) => kept(p, a.values)) };
   }
+  if (kind === 'server') {
+    if (step.action === 'navigate') no('ungrounded', 'a navigation step cannot be a server-supplied label');
+    if (!step.label) no('ungrounded', 'it is marked as a server-supplied label but has no label for the recorder to find on the page');
+    const shown = SERVER_VALUE.exec(ref.quote);
+    if (!shown) no('ungrounded', 'it is marked as a server-supplied label but its quote does not show the label rendered from a runtime value (for example {fieldLabel(field.name)})');
+    const note = noteOf(e.serverNote, 'the serverNote');
+    if (note.length < 3) no('ungrounded', 'it is marked as a server-supplied label but has no serverNote saying where the label comes from');
+    step.liveCheck = true;
+    return { verified: true, kind, ...kept(ref, [shown[0]]), serverNote: note };
+  }
   // data
   if (step.action === 'navigate') no('ungrounded', 'a navigation step cannot be a data choice');
   const shown = DATA_LIST.exec(ref.quote);
   if (!shown) no('ungrounded', 'it is marked as a data choice but its quote does not show the choices rendered from data (for example a .map over the records)');
-  const note = typeof e.dataNote === 'string' ? flat(unmark(e.dataNote)) : '';
+  const note = noteOf(e.dataNote, 'the dataNote');
   if (note.length < 3) no('ungrounded', 'it is marked as a data choice but has no dataNote saying which record to pick');
-  if (note.length > 300) no('ungrounded', 'its dataNote is too long (at most 300 characters)');
   step.liveCheck = true;
   return { verified: true, kind, ...kept(ref, [shown[0]]), dataNote: note };
 }
@@ -293,6 +315,10 @@ function stepEvidenceOf(e, step) {
 export function recorderStep(s) {
   const base = { id: s.id, instruction: s.instruction, label: s.label, action: s.action, route: s.route };
   if (s.liveCheck !== true) return base;
+  if (s.evidence?.kind === 'server') {
+    const from = s.evidence.serverNote ? ` (${s.evidence.serverNote})` : '';
+    return { ...base, liveCheck: true, expect: s.label, instruction: `${s.instruction} [Live check: the label "${s.label}" is supplied by the server${from}, not written in the code. Act only on a control on this page that reads like "${s.label}"; if there is none, reply "fail" and say it is missing.]` };
+  }
   const note = s.evidence?.dataNote || 'the record this step describes';
   const like = s.label ? ` It may read like "${s.label}".` : '';
   return { ...base, label: '', liveCheck: true, instruction: `${s.instruction} [Live check: this is a record of the company, not a fixed label. Pick the one in Hadrius Academy that matches: ${note}.${like} If no such record exists here, reply "fail" and say which record is missing; never pick an unrelated record.]` };
@@ -316,7 +342,7 @@ export function validatePlan(raw, { turns = null } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) no('invalid_plan', 'the plan is not an object');
   const plan = {
     title: clip(raw.title, 120, 'the title'),
-    module: typeof raw.module === 'string' ? str(raw.module, 80, 'the module', { empty: true }) : '',
+    module: typeof raw.module === 'string' ? clip(raw.module, 80, 'the module', { empty: true }) : '',
     start_route: null,
     summary: clip(raw.summary, 600, 'the summary'),
     prerequisites: [],
@@ -415,6 +441,7 @@ export function rejectedPlanOf(raw, err, at) {
   const ev = (e) => (e && typeof e === 'object' && !Array.isArray(e)
     ? { verified: typeof e.verified === 'boolean' ? e.verified : null, ...ref(e), ...(typeof e.reason === 'string' ? { reason: txt(e.reason, 300) } : {}),
       ...(typeof e.kind === 'string' ? { kind: txt(e.kind, 20) } : {}), ...(typeof e.dataNote === 'string' ? { dataNote: txt(e.dataNote, 300) } : {}),
+      ...(typeof e.serverNote === 'string' ? { serverNote: txt(e.serverNote, 300) } : {}),
       ...(Array.isArray(e.parts) ? { parts: e.parts.slice(0, 3).map((p) => (p && typeof p === 'object' && !Array.isArray(p) ? ref(p) : null)) } : {}) }
     : null);
   const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -435,10 +462,80 @@ export function rejectedPlanOf(raw, err, at) {
   return out;
 }
 
-// Clarifying questions: one to three short questions.
+// Clarifying questions: one to three short questions. A question over 300 characters is shortened (at a sentence or
+// word boundary), never a reason to fail the chat: seen live, a 400-character question about a changed workflow
+// failed the whole conversation as "question 1 is too long".
+export const QUESTION_MAX = 300;
 export function validateQuestions(raw) {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 3) no('invalid_reply', 'the reply did not ask one to three questions');
-  return raw.map((q, i) => str(q, 300, `question ${i + 1}`));
+  return raw.map((q, i) => clip(q, QUESTION_MAX, `question ${i + 1}`));
+}
+
+// ---------- steps the person listed that the plan leaves out ----------
+// The person often lists the walkthrough's steps ("1. click \"Integrations\". \"narration\""). A plan that leaves some of
+// them out (Claude merging them, or a step repair removing them) must say so, never drop them silently (seen live: 3
+// of 9 listed view steps vanished). A listed step counts as covered by a plan step that speaks its quoted narration,
+// names one of its short quoted labels, its route, or most of its words. Returns [{ n, text }] (n = the person's own
+// number), in order; [] when the person listed fewer than two steps.
+const STOP = new Set('the a an and or of to in on at for with from into this that then than your you our its it is are be as by not only do does click view tick check select open type navigate show leave next step steps there here what when final slide nothing after before page tab button field'.split(' '));
+const normWords = (t) => String(t || '').toLowerCase().replace(/[‘’]/g, "'").replace(/[^a-z0-9/'?=&_-]+/g, ' ').trim();
+// A rough stem, so "optionally"/"optional" and "setting"/"set" count as the same word when comparing wording.
+const stem = (w) => { let x = w.replace(/(?:ly|ing|ed|es|s)$/, ''); if (x.length < 3) return w; if (/([b-df-hj-np-tv-z])\1$/.test(x)) x = x.slice(0, -1); return x; };
+const contentWords = (t) => [...new Set(normWords(t).split(' ').filter((w) => w.length >= 3 && !STOP.has(w)).map(stem))];
+const share = (words, text) => { if (!words.length) return 0; const have = new Set(normWords(text).split(' ').map(stem)); return words.filter((w) => have.has(w)).length / words.length; };
+export function listedSteps(messages) {
+  const out = [];
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (m?.role !== 'user' || typeof m.text !== 'string') continue;
+    for (const line of m.text.split(/\r?\n/)) {
+      const x = /^\s*(\d{1,2})[.)]\s+(\S.*)$/.exec(line);
+      if (x) out.push({ n: Number(x[1]), text: x[2].trim() });
+    }
+  }
+  // The newest numbered list wins: a later message that lists steps again replaces the earlier list.
+  let start = 0;
+  for (let i = 1; i < out.length; i++) if (out[i].n <= out[i - 1].n) start = i;
+  const list = out.slice(start);
+  return list.length >= 2 ? list : [];
+}
+export function droppedSteps(messages, plan) {
+  const listed = listedSteps(messages);
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  if (!listed.length || !steps.length) return [];
+  const quoted = (t) => [...String(t || '').matchAll(/["“]([^"“”]{1,200})["”]/g)].map((q) => normWords(q[1]));
+  const hay = steps.map((s) => ({ all: normWords([s.instruction, s.label, s.route, s.narration, s.caption].join(' ')), label: normWords(s.label), narration: normWords(s.narration), names: quoted(s.instruction) }));
+  const covered = (item) => {
+    const quotes = [...item.text.matchAll(/["“]([^"“”]{1,600})["”]/g)].map((q) => q[1].trim()).filter(Boolean);
+    for (const q of quotes) {
+      const n = normWords(q);
+      if (!n) continue;
+      if (q.length > 60) {
+        // A spoken line: the same words, or (an \"intent\" Claude rephrased) most of its words in one step's narration.
+        if (hay.some((h) => h.narration && (h.narration === n || h.narration.includes(n) || n.includes(h.narration)))) return true;
+        const qw = contentWords(q).filter((w) => w.length >= 4);
+        if (qw.length >= 3 && hay.some((h) => share(qw, h.narration) >= 0.5)) return true;
+        continue;
+      }
+      // A listed label is covered by a plan step that names that control: its label, or the same quoted name in its
+      // instruction (\"API key\" is not covered by \"Get a Compliance API key from Claude\").
+      if (hay.some((h) => h.label === n || h.names.includes(n))) return true;
+    }
+    const routes = [...item.text.matchAll(/(?:^|\s)(\/[A-Za-z0-9/_?=&.-]+)/g)].map((r) => r[1].replace(/[.,;]+$/, '').toLowerCase());
+    if (routes.some((r) => hay.some((h) => h.all.includes(r)))) return true;
+    const bare = item.text.replace(/["“][^"“”]{61,}["”]/g, ' ');
+    const words = contentWords(bare);
+    if (!words.length) return quotes.length === 0;
+    return hay.some((h) => share(words, h.all) >= 0.5);
+  };
+  // A bare helper click the person listed without a line (\"click \\\"Next\\\". (no line)\") is how the app gets there,
+  // not a step of the lesson: the plan may reach the same screen another way.
+  const helper = (item) => /^click\s+["“](?:next|back|continue|done|close|ok)["”]\.?\s*(?:\((?:no line|silent)\))?\.?$/i.test(item.text.trim());
+  return listed.filter((item) => !helper(item) && !covered(item)).map((item) => ({ n: item.n, text: item.text.length > 160 ? `${item.text.slice(0, 159).replace(/\s+\S*$/, '')}…` : item.text }));
+}
+export function droppedSentence(dropped, listedCount) {
+  if (!dropped.length) return '';
+  const one = dropped.length === 1;
+  return `Your message listed ${listedCount} steps, and this plan leaves out ${one ? 'one of them' : `${dropped.length} of them`}: ${dropped.map((d) => `${d.n} (${d.text.length > 80 ? `${d.text.slice(0, 79).replace(/\s+\S*$/, '')}…` : d.text})`).join('; ')}. Reply to ask Claude to add ${one ? 'it' : 'them'} back, or approve the plan without ${one ? 'it' : 'them'}.`;
 }
 
 // Fingerprints (server-built, fixed property order).
@@ -652,10 +749,19 @@ export function captureFallback(report) {
 }
 
 // ---------- plain sentences for holds ----------
+// What the tenant fence saw (tools/ai-record.mjs installTenantFence): "tenant fence: the browser requested company 7
+// (POST /api/company/7/x/) while recording in company 1150 [on page /people/...]; the run was stopped" -> the
+// request, the other company and the page it came from, so the stop can be diagnosed without the bridge log.
+export function tenantDetail(message) {
+  const m = /requested company (\d+) \((\w+) ([^)\s]*)\)(?: while recording in company (\d+))?(?: on page (\S+?))?(?:;|$)/.exec(String(message || ''));
+  if (!m) return '';
+  const route = m[3].replace(/[\u0000-\u001f]/g, '').slice(0, 120);
+  return ` (a ${m[2]} request to ${route} named company ${m[1]}${m[4] ? ` instead of ${m[4]}` : ''}${m[5] ? `, from the page ${m[5].slice(0, 120)}` : ''})`;
+}
 export function holdSentence(what, err) {
   const m = String(err?.message || err || '');
   if (/^cancelled$/i.test(m) || err?.name === 'AbortError') return `${what}: it was cancelled.`;
-  if (/company|tenant/i.test(m) && /block|another|fence|switch/i.test(m)) return `${what}: the recording tried to leave the Hadrius Academy company, so it was stopped. Nothing was built.`;
+  if (/company|tenant/i.test(m) && /block|another|fence|switch/i.test(m)) return `${what}: the recording tried to leave the Hadrius Academy company, so it was stopped${tenantDetail(m)}. Nothing was built.`;
   if (/not logged in|authenticat|oauth|session expired|claude auth login|isn't connected|not connected/i.test(m)) return `${what}: Claude is not signed in on this Mac. Run claude auth login, then try again.`;
   if (/usage limit|spend limit|rate.?limit|quota|overloaded|credit balance|too many requests/i.test(m)) return `${what}: Claude (${MOTION_MODEL}) is not available right now (usage limit or overload). Try again later.`;
   if (/model.*(not found|not available|unavailable|invalid)|unknown model|not_found_error/i.test(m)) return `${what}: the model ${MOTION_MODEL} is not available on this Mac.`;

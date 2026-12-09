@@ -121,7 +121,7 @@ test('negative: a computed label whose parts do not assemble it is rejected', ()
     'a value no part shows': [(s) => { s.label = 'Add people'; }, /its parts do not show where "people" in the label comes from/],
     'parts missing': [(s) => { delete s.evidence.parts; }, /does not quote 1 to 3 parts/],
     'too many parts': [(s) => { s.evidence.parts = [1, 2, 3, 4].map(() => s.evidence.parts[0]); }, /does not quote 1 to 3 parts/],
-    'a part outside the app': [(s) => { s.evidence.parts[0].file = 'apps/other/x.ts'; }, /its part 1 cites a file outside the Hadrius app source/],
+    'a part outside the app': [(s) => { s.evidence.parts[0].file = 'apps/other/x.ts'; }, /its part 1 cites a file outside the Hadrius app and design-system source/],
     'a part with no quote': [(s) => { s.evidence.parts[0].quote = ' '; }, /its part 1 has no quote from the source/],
     'no template in the quote': [(s) => { s.evidence.quote = '<AddMoreButton picker={picker} />'; }, /its quote does not show how the label is built/],
     'not verified': [(s) => { s.evidence.verified = false; s.evidence.reason = 'the text is computed'; }, /^Claude could not confirm "Add groups" in the code \(the text is computed\)$/],
@@ -151,7 +151,7 @@ test('negative: a data choice without a quote that renders the choices from data
     'no dataNote': [(s) => { delete s.evidence.dataNote; }, /has no dataNote saying which record to pick/],
     'not verified': [(s) => { s.evidence.verified = false; }, /^Claude could not confirm this step in the code$/],
     'a navigation': [(s) => { s.action = 'navigate'; }, /a navigation step cannot be a data choice/],
-    'unknown kind': [(s) => { s.evidence.kind = 'guess'; }, /its evidence kind "guess" is not literal, computed or data/],
+    'unknown kind': [(s) => { s.evidence.kind = 'guess'; }, /its evidence kind "guess" is not literal, computed, data or server/],
   };
   for (const [what, [mutate, re]] of Object.entries(cases)) {
     const p = fixedPlan(); mutate(stepOf(p, 'p04'));
@@ -170,7 +170,7 @@ test('negative: missing evidence pieces get their own honest sentence', () => {
     'no evidence': [(s) => { delete s.evidence; }, /^it has no source evidence$/],
     'no quote': [(s) => { s.evidence.quote = ''; }, /^its evidence has no quote from the source$/],
     'no file': [(s) => { s.evidence.file = ''; }, /^its evidence names no source file$/],
-    'outside the app': [(s) => { s.evidence.file = 'packages/ui/Button.tsx'; }, /^its evidence cites a file outside the Hadrius app source \(packages\/ui\/Button\.tsx\)$/],
+    'outside the app': [(s) => { s.evidence.file = 'packages/print-templates/Letter.tsx'; }, /^its evidence cites a file outside the Hadrius app and design-system source \(packages\/print-templates\/Letter\.tsx\)$/],
     'bad lines': [(s) => { s.evidence.startLine = 9; s.evidence.endLine = 3; }, /^its evidence cites invalid line numbers \(9 to 3\)$/],
     'too many lines': [(s) => { s.evidence.startLine = 1; s.evidence.endLine = 900; }, /^its evidence cites more than 400 lines$/],
   };

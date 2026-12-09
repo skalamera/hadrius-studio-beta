@@ -45,7 +45,7 @@ function fakeBridge() {
   const iso = () => new Date().toISOString();
   const bump = (p) => { p.revision++; p.version = String(p.revision + 1).padStart(16, '0'); p.history = { canUndo: true, count: p.history.count + 1 }; };
   const ev = (c, kind, message, extra = {}) => { c.events.push({ seq: ++c.seq, at: iso(), kind, stepId: null, message, status: null, ...extra }); c.updatedAt = iso(); };
-  const view = (c, after) => ({ ok: true, id: c.id, kind: c.kind, revision: c.revision, state: c.state, messages: c.messages, plan: c.plan, planVersion: c.planVersion, settings: c.settings || null,
+  const view = (c, after) => ({ ok: true, id: c.id, kind: c.kind, revision: c.revision, state: c.state, messages: c.messages, plan: c.plan, planVersion: c.planVersion, droppedSteps: c.droppedSteps || null, settings: c.settings || null,
     approval: c.approval || null, progress: c.progress, events: after === null ? c.events.slice(-100) : c.events.filter((e) => e.seq > after), eventsTruncated: false, lastSeq: c.seq,
     projectId: c.projectId || null, sceneId: c.sceneId || null, projectRevision: c.projectRevision ?? null, projectVersion: c.projectVersion ?? null, result: c.result || null, error: c.error || null,
     modelEvidence: [], cancelRequested: !!c.cancelRequested, model: { name: 'claude-opus-5-5', effort: 'high' }, createdAt: c.createdAt, updatedAt: c.updatedAt, activity: c.activity || null,
@@ -394,6 +394,29 @@ test('an unconfirmed plan step: the error box names the step and its instruction
   assert.match(await text(studio, '#ccLog .cc-err'), /Send a message to continue/);
   assert.equal(await studio.locator('#ccSend').isDisabled(), false);
   await shots(studio, 'unconfirmed-step');
+  assert.deepEqual(env.errors, []);
+});
+
+test('steps the person listed that the plan leaves out are shown on the plan card as text, never markup', async (t) => {
+  const bridge = fakeBridge(), env = await launch(t, bridge);
+  const studio = await env.page('studio.html#create');
+  await until(studio, () => window.studioChat && !document.querySelector('#svCreate').hidden);
+  await studio.fill('#ccText', '1. click "Integrations".\n2. view "API key".\n3. view "Save and verify".');
+  await studio.click('#ccSend');
+  await until(studio, () => document.querySelector('#ccLog .cc-thinking'));
+  const c = bridge.last;
+  bridge.toPlan(c);
+  c.droppedSteps = [{ n: 2, text: `view "API key". ${EVIL}` }, { n: 3, text: 'view "Save and verify".' }];
+  c.updatedAt = new Date().toISOString();
+  await until(studio, () => document.querySelector('.cc-plan .cc-dropped li'));
+  const box = await studio.evaluate(() => ({ head: document.querySelector('.cc-plan .cc-dropped strong').textContent, items: [...document.querySelectorAll('.cc-plan .cc-dropped li')].map((li) => li.textContent),
+    imgs: document.querySelectorAll('.cc-plan img').length, role: document.querySelector('.cc-plan .cc-dropped').getAttribute('role') }));
+  assert.equal(box.head, '2 steps you listed are not in this plan');
+  assert.deepEqual(box.items, [`2. view "API key". ${EVIL}`, '3. view "Save and verify".']);
+  assert.equal(box.imgs, 0, 'the listed text is text, not markup');
+  assert.equal(box.role, 'note');
+  assert.equal(await studio.evaluate(() => window.__xss), undefined);
+  await shots(studio, 'dropped-steps');
   assert.deepEqual(env.errors, []);
 });
 
