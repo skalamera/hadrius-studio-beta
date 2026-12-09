@@ -253,7 +253,7 @@
       p.append(' Saving will replace it (same Drive link and Pylon article; the current version is kept aside and can be restored).');
       body.append(p);
       if (s.supersedes?.sentence) body.append(el('p', 'ed-replaces-superseded', s.supersedes.sentence));
-      if (s.reshoot?.sentence) body.append(el('p', 'ed-replaces-superseded', s.reshoot.sentence));
+      // s.reshoot.sentence says the same as the line above ("already a published Motion video ... kept aside"), so it isn't repeated.
       const inst = btn('Save as a new video instead', 'link-btn ed-replaces-new', () => {
         keepNew(true); st.picking = false; paint();
         if (typeof toast === 'function') toast('Save will keep this as a new video. Nothing was saved or published yet.');

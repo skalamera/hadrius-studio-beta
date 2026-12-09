@@ -628,7 +628,7 @@ test('Re-shoot over its own published Motion lesson: the draft card says plainly
   const draft = await env.page(`studio.html#editor=${DRAFT}`);
   await until(draft, () => document.querySelector('#edReplaces')?.hidden === false && !!document.querySelector('.ed-replaces-new'));
   assert.match(await text(draft, '#edReplaces'), /looks like a re-shoot of “Add a new employee” \(Watch video · Pylon article\), which is already a published Motion video/);
-  assert.match(await text(draft, '#edReplaces'), /This re-shoot replaces the current Motion video of "Add a new employee" \(the current version is kept aside and can be restored\)\./);
+  assert.doesNotMatch(await text(draft, '#edReplaces'), /This re-shoot replaces the current Motion video/, 'the card says it once, not twice');
   await linkByName(draft, NAME);
   await until(draft, () => document.querySelector('#edReplaces')?.dataset.kind === 'reshoot');
   const card = await text(draft, '#edReplaces');
