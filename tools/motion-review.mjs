@@ -23,7 +23,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { stepKey, sourceHash, titleHash } from './translation.mjs';
-import { specVersion, validateSpecEdit, narrationEdits, applyTake } from './motion-spec.mjs';
+import { specVersion, validateSpecEdit, narrationEdits, applyTake, carryTakes, minDurFor } from './motion-spec.mjs';
 import { recordSpend, DRAFT_ID, draftsDir } from './motion-build.mjs';
 import { readReplaces, writeReplaces, removeReplaces, resolveLesson, replacesRecord, replacesSummary, suggestLesson, localMotionCopy, ownMotionLesson, reshootSentence, supersededPath, supersededFolder, SUPERSEDED_FILE } from './motion-replace.mjs';
 
@@ -289,6 +289,8 @@ export function applyLineTake(scene, take) {
     const natural = Math.max(NO_NARRATION_HOLD, (Number(scene.voiceDelay) > 0 ? Number(scene.voiceDelay) : 0) + take.audioDur + TAKE_TAIL);
     scene.dur = Math.round(Math.max(natural, Number.isFinite(before) ? before : 0) * 1000) / 1000;
   }
+  // Never shorter than the take (+ tail), whatever length the slide had (applyTake holds the same floor).
+  if (take) scene.dur = Math.max(scene.dur, minDurFor(scene));
   return scene;
 }
 
@@ -449,6 +451,9 @@ export function createMotionReview(deps) {
       }) };
       const v = validateSpecEdit(cur.spec, next);
       if (!v.ok) return fail(400, 'invalid_edit', `Nothing was saved: ${v.error}.`);
+      // Takes follow their lines: an emptied line drops its take, a line moved to another slide takes its take along
+      // (motion-spec carryTakes). A length the edit itself set is kept (never under the slide's take).
+      carryTakes(cur.spec, v.spec, { explicitDur: new Set(next.scenes.filter((x) => x && typeof x === 'object' && 'dur' in x).map((x) => x.id)) });
       // The highlight (target) and the typing box (typedTarget, where the TYPE chip sits) are checked the same way.
       for (const s of v.spec.scenes) {
         const was = saved.get(s.id);

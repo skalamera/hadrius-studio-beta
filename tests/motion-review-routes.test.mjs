@@ -1104,3 +1104,45 @@ test('Re-shoot over its own Motion lesson is re-checked at Save: a service refus
   assert.deepEqual([r.status, r.body.code], [409, 'name_taken']); assert.match(r.body.error, /published again after this re-shoot was linked/);
   assert.deepEqual(asides(a.root), []); assert.equal(a.state.renders.length, 0);
 });
+
+// ---------------------------------------------------------------- re-shoot clean-up: takes follow their lines
+test('moving a line to another slide (Editor spec route) moves its take: the emptied slide keeps no stale audio and Save is not blocked', async (t) => {
+  const a = await app(t);
+  const before = await a.get();
+  const take = before.spec.scenes[1].audio;                                    // s01 says "One." (take 1 s, slide 4 s)
+  // The mvline.py edit from the run: s01's line goes onto s02 (its own line removed), s02 gets the longer length.
+  const r = await a.edit((s) => { s.scenes[2].narration = 'One.'; s.scenes[2].caption = 'One.'; s.scenes[1].narration = ''; s.scenes[1].caption = ''; });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const [, s01, s02] = r.body.spec.scenes;
+  assert.deepEqual([s01.audio, s01.audioDur, s01.audioText], [null, 0, ''], 'the emptied slide drops its take at once');
+  assert.deepEqual([s02.audio, s02.audioDur, s02.audioText], [take, 1, 'One.'], 'the moved line keeps its take');
+  assert.ok(s02.dur >= 1 + 1.9, `the slide is at least take + tail (${s02.dur})`);
+  assert.equal(a.state.calls.length, 0, 'nothing was voiced: no ElevenLabs characters');
+  const g = await a.get();
+  assert.equal((await a.call('POST', '/render', { revision: g.revision, version: g.version, operationId: op() })).body.code === 'pending_narration', false);
+  const save = await a.call('POST', '/save', await a.tokens());
+  assert.notEqual(save.body.code, 'pending_narration', JSON.stringify(save.body));
+});
+
+test('an emptied line drops its take in the edit itself, even without a voice call; a length the edit set is kept', async (t) => {
+  const a = await app(t);
+  const r = await a.edit((s) => { s.scenes[1].narration = ''; s.scenes[1].dur = 2.5; });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual([r.body.spec.scenes[1].audio, r.body.spec.scenes[1].dur], [null, 2.5]);
+  const plain = await a.edit((s) => { s.scenes[2].narration = ''; });
+  assert.deepEqual([plain.body.spec.scenes[2].audio, plain.body.spec.scenes[2].dur], [null, 3], 'without a set length it shrinks by the dropped take');
+});
+
+test('a slide is never shorter than its take (+ the 1.9 s tail), also after a re-voice: the 1.9 s slide under a 4.3 s take', async (t) => {
+  const a = await app(t);                                                   // the fake take lasts 2.5 s
+  // The live case: a shortened line on a slide whose length had been set to 1.9 s, then voiced again.
+  await a.edit((s) => { s.scenes[1].narration = 'One, shorter.'; s.scenes[1].dur = 1.9; });
+  const r = await a.call('POST', '/voice/s01', await a.tokens());
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const s01 = r.body.spec.scenes[1];
+  assert.equal(s01.audioDur, 2.5);
+  assert.equal(s01.dur, 4.4, 'take 2.5 + tail 1.9, never the 1.9 s it was left at');
+  // A longer hand-set length stays.
+  await a.edit((s) => { s.scenes[2].narration = 'Two, again.'; s.scenes[2].dur = 12; });
+  assert.equal((await a.call('POST', '/voice/s02', await a.tokens())).body.spec.scenes[2].dur, 12 + 2.5 - 1);
+});

@@ -120,15 +120,65 @@ export function narrationEdits(spec) {
 }
 
 // Point a scene at its new take (null = the line was removed). The scene keeps the breathing room it had
-// around the old line: its length changes by exactly the difference between the two takes.
+// around the old line: its length changes by exactly the difference between the two takes. It is never shorter than
+// its take plus the usual tail (voice delay + take + TAKE_TAIL, as a build gives it): seen live, a shortened line
+// re-voiced on a slide whose length had been set to 1.9 s left it at 1.9 s under a 4.3 s take.
 const HOLD_NO_NARRATION = 1.9;
+export const TAKE_TAIL = 1.9;   // renderer/assemble.py PAD_AFTER 1.1 + XF 0.8
+export const minDurFor = (scene) => (scene.audio && scene.audioDur > 0 ? round((Number(scene.voiceDelay) > 0 ? Number(scene.voiceDelay) : 0) + scene.audioDur + TAKE_TAIL) : HOLD_NO_NARRATION);
 export function applyTake(scene, take) {
   const was = scene.audio ? scene.audioDur || 0 : 0, now = take ? take.audioDur : 0;
   scene.dur = round(Math.max(HOLD_NO_NARRATION, scene.dur + now - was));
   scene.audio = take ? take.audio : null;
   scene.audioDur = round(now);
   scene.audioText = take ? (scene.narration || '').trim() : '';
+  if (take) scene.dur = round(Math.max(scene.dur, minDurFor(scene)));
   return scene;
+}
+
+// A narration edit moves takes with their lines (POST /motion/:id/spec). The take belongs to the words, not the slide:
+//  - a slide whose line was emptied drops its take at once (free; it used to keep a stale take until it was voiced
+//    again, and the render refused "edited lines not voiced");
+//  - a line moved to another slide (its exact words now on a slide that did not say them, and gone from the slide
+//    that did) takes that slide's take along, so nothing is voiced twice and nothing stale is left behind.
+// `prev` is the saved spec, `next` the edited one (changed in place). `explicitDur`: ids whose length the edit itself
+// set; those keep it (never under their take). Returns { moved: [{ from, to }], dropped: [ids] }.
+export function carryTakes(prev, next, { explicitDur = new Set() } = {}) {
+  const said = (t) => String(t || '').trim();
+  const before = new Map(prev.scenes.map((s) => [s.id, s]));
+  const steps = next.scenes.filter((s) => s.type === 'step');
+  const moved = [], dropped = [];
+  const free = new Map();   // audioText -> the slide whose take is no longer spoken there (from the saved spec)
+  for (const s of steps) {
+    const was = before.get(s.id);
+    if (was?.audio && said(was.audioText) && said(s.narration) !== said(was.audioText)) free.set(said(was.audioText), s.id);
+  }
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const release = (s) => {
+    const keep = explicitDur.has(s.id) ? s.dur : null;
+    applyTake(s, null);
+    if (keep !== null) s.dur = keep;
+  };
+  for (const s of steps) {
+    const text = said(s.narration);
+    if (!text || (s.audio && text === said(s.audioText))) continue;
+    const fromId = free.get(text);
+    if (!fromId || fromId === s.id) continue;
+    const from = byId.get(fromId), was = before.get(fromId);
+    if (!from || from.audio !== was.audio) continue;
+    const take = { audio: was.audio, audioDur: was.audioDur };
+    free.delete(text);
+    release(from);
+    const keep = explicitDur.has(s.id) ? s.dur : null, silent = !s.audio;
+    applyTake(s, take);
+    if (silent) s.dur = round(Math.max(minDurFor(s), keep ?? (before.get(s.id)?.dur || 0)));
+    if (keep !== null) s.dur = round(Math.max(keep, minDurFor(s)));
+    moved.push({ from: fromId, to: s.id });
+  }
+  for (const s of steps) {
+    if (!said(s.narration) && s.audio) { release(s); dropped.push(s.id); }
+  }
+  return { moved, dropped };
 }
 
 // ---- captions that follow the narration ----
